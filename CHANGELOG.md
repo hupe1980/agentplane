@@ -4,7 +4,7 @@ Release notes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). P
 
 `Assurance` covers changes to verification. `Known` lists shipped limitations. Entries for 0.1.0–0.9.0 were reconstructed from tags and commit history.
 
-## [0.62.0] — unreleased
+## [0.62.0] — 2026-12-05
 
 ### Added
 
@@ -28,6 +28,7 @@ Release notes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). P
 ### Security
 
 - Rust releases obtain a short-lived crates.io token through GitHub Trusted Publishing.
+- The 0.62.0 lockfile has a maintainer-approved exception for the unmaintained `chrono` dependency used by Cedar and A2A. A version or lockfile change expires the exception. [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html)
 - Update the locked curve25519-dalek and URL dependencies to their patched releases. Refresh the yanked pin-project-lite dependency. Upgrade the AWS credential provider and remove the obsolete crypto-bigint audit exception. Tag builds check current dependency advisories and registry state before publication.
 
 ## [0.61.0] — 2026-11-14

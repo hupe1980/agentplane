@@ -486,7 +486,7 @@ release-check:
 
 # Check the lockfile against current advisories and deny warnings.
 audit:
-    cargo audit --deny warnings
+    python3 tools/release/audit.py
 
 # The binding ships a separate lockfile in its source distribution.
 python-bindings-audit:
