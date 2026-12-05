@@ -5630,6 +5630,7 @@ fn serve(manifests: &[Manifest], opts: &ServeArgs) -> Result<ExitCode, Fault> {
             .try_build()
             .map_err(|e| build_fault(&e, manifests))?;
 
+        #[cfg(feature = "mcp-server-http")]
         let mcp = mcp_surface(&runtime, Arc::clone(&auth), manifests, opts)?;
         let security = agentplane::peers::CardSecurity::bearer("bearer", Vec::<String>::new());
         let mut server = A2aServer::new(Arc::clone(&runtime), auth, &security, manifest, url)
@@ -5639,6 +5640,7 @@ fn serve(manifests: &[Manifest], opts: &ServeArgs) -> Result<ExitCode, Fault> {
         serve_until_stopped(
             &runtime,
             server,
+            #[cfg(feature = "mcp-server-http")]
             mcp,
             operator_auth,
             opts,
@@ -5661,7 +5663,7 @@ fn serve(manifests: &[Manifest], opts: &ServeArgs) -> Result<ExitCode, Fault> {
 async fn serve_until_stopped(
     runtime: &Arc<Runtime>,
     server: agentplane::api::a2a::A2aServer,
-    mcp: Option<McpSurface>,
+    #[cfg(feature = "mcp-server-http")] mcp: Option<McpSurface>,
     operator_auth: Arc<dyn agentplane::api::Authenticator>,
     opts: &ServeArgs,
     manifest: &Manifest,
@@ -5699,6 +5701,7 @@ async fn serve_until_stopped(
             spawn_operator_surface(runtime, operator_auth, operator_addr, stop_rx.clone()).await?,
         );
     }
+    #[cfg(feature = "mcp-server-http")]
     if let Some(mcp) = mcp {
         background.push(spawn_mcp_surface(mcp, stop_rx.clone()).await?);
     }
@@ -6129,14 +6132,6 @@ fn loopback_bind(addr: &str) -> bool {
 #[cfg(all(feature = "a2a-server", feature = "cedar", feature = "mcp-server-http"))]
 type McpSurface = (agentplane::tools::serve_http::McpHttp, String);
 
-/// No MCP listener in this build; `refuse_mcp_listener` said so.
-#[cfg(all(
-    feature = "a2a-server",
-    feature = "cedar",
-    not(feature = "mcp-server-http")
-))]
-type McpSurface = std::convert::Infallible;
-
 /// Every agent in the file, as one MCP catalogue, behind the same tokens and
 /// policy as the other listeners.
 #[cfg(all(feature = "a2a-server", feature = "cedar", feature = "mcp-server-http"))]
@@ -6163,21 +6158,6 @@ fn mcp_surface(
     }
     let http = McpHttp::new(server, auth, &config).map_err(|e| format!("--mcp-addr: {e}"))?;
     Ok(Some((http, addr)))
-}
-
-#[cfg(all(
-    feature = "a2a-server",
-    feature = "cedar",
-    not(feature = "mcp-server-http")
-))]
-#[allow(clippy::unnecessary_wraps)]
-fn mcp_surface(
-    _runtime: &Arc<Runtime>,
-    _auth: Arc<dyn agentplane::api::Authenticator>,
-    _manifests: &[Manifest],
-    _opts: &ServeArgs,
-) -> Result<Option<McpSurface>, String> {
-    Ok(None)
 }
 
 /// The agents `--mcp-addr` serves: those `--mcp-agent` names, or every one.
@@ -6236,16 +6216,6 @@ async fn spawn_mcp_surface((http, addr): McpSurface, stop: Stop) -> Result<Task,
             tracing::error!(%error, "the MCP surface stopped");
         }
     }))
-}
-
-#[cfg(all(
-    feature = "a2a-server",
-    feature = "cedar",
-    not(feature = "mcp-server-http")
-))]
-#[allow(clippy::unused_async)]
-async fn spawn_mcp_surface(surface: McpSurface, _stop: Stop) -> Result<Task, String> {
-    match surface {}
 }
 
 /// A peer registry and the transport that reaches every peer in it.
