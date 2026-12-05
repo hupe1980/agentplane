@@ -1,9 +1,6 @@
 name: Release
 
-# Tag-triggered. The tag points at a commit CI has already gated, so this does
-# not re-run the assurance ladder — it checks the two things a tag can get
-# wrong, then publishes: the crate, the GitHub release with prebuilt binaries
-# and the Homebrew formula, and the container images.
+# Recheck the tagged crate before obtaining a publisher identity.
 on:
   push:
     tags: ["v*"]
@@ -12,15 +9,16 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  release:
+  qualify-release:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
 
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: extractions/setup-just@v2
 
@@ -28,9 +26,7 @@ jobs:
       # for, and crates.io is immutable.
       - name: Tag matches Cargo.toml
         run: |
-          # By name, never by index. `--no-deps` lists every workspace member,
-          # and this repo has two — so `.packages[0]` is whichever cargo emits
-          # first, which became the test-only member and its version 0.0.0.
+          # Cargo does not guarantee workspace package order.
           crate=$(cargo metadata --no-deps --format-version 1 \
             | jq -r '.packages[] | select(.name == "agentplane") | .version')
           [ -n "$crate" ] || { echo "::error::no package named agentplane in cargo metadata"; exit 1; }
@@ -38,17 +34,40 @@ jobs:
           echo "tag=$tag crate=$crate"
           [ "$tag" = "$crate" ] || { echo "::error::tag v$tag != Cargo.toml $crate"; exit 1; }
 
-      # Refuses if the internal design document is in the tarball. Cheap here,
-      # impossible to undo once published.
+      - uses: taiki-e/install-action@cargo-audit
+      - run: just audit
       - run: just package
 
-      - run: cargo publish
+  publish-crate:
+    needs: qualify-release
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Authenticate to crates.io
+        id: crates
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish the audited crate
+        run: |
+          cargo publish --locked -p agentplane
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates.outputs.token }}
 
+  release:
+    needs: publish-crate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
       - run: gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
 
   # Prebuilt binaries, for the Homebrew tap. Built with `just`'s
   # FULL_FEATURES — the `:full` image's set — so `brew install` gives the CLI
@@ -362,10 +381,7 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}
-          # The version comes from the tag, which the `release` job has already
-          # checked against Cargo.toml. One source, checked once — a hand-kept
-          # image version would be the same duplicated-fact trap the site's
-          # `agentplane = "X.Y"` lines were.
+          # qualify-release checks the tag against Cargo.toml.
           tags: |
             type=semver,pattern={{version}},suffix=-${{ matrix.variant }}
             type=semver,pattern={{major}}.{{minor}},suffix=-${{ matrix.variant }}
@@ -376,12 +392,14 @@ jobs:
         working-directory: /tmp/digests
         run: |
           set -euo pipefail
-          refs=""
+          refs=()
           for f in ${{ matrix.variant }}-*; do
-            refs="$refs ghcr.io/${{ github.repository }}@sha256:${f##*-}"
+            refs+=("ghcr.io/${{ github.repository }}@sha256:${f##*-}")
           done
-          # shellcheck disable=SC2086
-          docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") $refs
+          tags=$(jq -er '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          args=()
+          while IFS= read -r tag; do args+=(-t "$tag"); done <<< "$tags"
+          docker buildx imagetools create "${args[@]}" "${refs[@]}"
 
       - id: digest
         run: |
