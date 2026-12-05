@@ -983,14 +983,14 @@ async fn a_redact_rule_at_a_prebuilt_sink_refuses() {
 /// A checker answering from a script, one answer per call; it panics if it is
 /// called with nothing scripted, which is what a replay must never do.
 #[derive(Debug)]
-struct Scripted {
+pub(super) struct Scripted {
     answers: std::sync::Mutex<std::collections::VecDeque<Result<Vec<&'static str>, String>>>,
     categories: std::collections::BTreeSet<String>,
     ceiling: agentplane::core::Sensitivity,
 }
 
 impl Scripted {
-    fn new(answers: Vec<Result<Vec<&'static str>, String>>) -> Arc<Self> {
+    pub(super) fn new(answers: Vec<Result<Vec<&'static str>, String>>) -> Arc<Self> {
         Arc::new(Self {
             answers: std::sync::Mutex::new(answers.into()),
             categories: ["S1", "S7"].iter().map(ToString::to_string).collect(),

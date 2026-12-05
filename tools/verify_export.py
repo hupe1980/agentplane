@@ -1053,7 +1053,7 @@ def verify(
     # coverage line on every report is one a reader learns to skip.
     if open_runs:
         report.unchecked.append(
-            f"{open_runs} open run(s) — a run that has not concluded has no position "
+            f"{open_runs} open run(s) — an unsealed run has no position "
             "in the Merkle log, so its chain was verified and records cut from its "
             "tail before the export was taken are undetectable from this file"
         )

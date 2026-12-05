@@ -1,0 +1,21 @@
+# Paths are resolved beside the base compose file written by init --serve.
+services:
+  tickets:
+    build: ../agentplane/examples/frameworks/tickets
+    networks: [tools]
+    read_only: true
+
+  plane:
+    image: ${AGENTPLANE_IMAGE:-agentplane:full}
+    depends_on:
+      tickets: { condition: service_healthy }
+    environment:
+      AGENTPLANE_MCP: tickets=http://tickets:8000/mcp
+    networks: [default, store, tools]
+    volumes:
+      - ../agentplane/examples/served-call.yaml:/work/agent.yaml:ro
+      - ../agentplane/examples/frameworks/tickets/policy.cedar:/work/policy.cedar:ro
+
+networks:
+  tools:
+    internal: true

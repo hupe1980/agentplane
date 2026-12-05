@@ -2,156 +2,58 @@
 {% block content %}
 
 <section class="hero">
-  <p class="eyebrow">Durable execution · Deterministic replay · Policy-governed</p>
-  <h1>The journal <em>is</em> the plan of record.</h1>
+  <h1>Govern tool calls. <em>Replay the run.</em></h1>
   <p class="lede">
-    An agent runtime in Rust where one gate decides all four questions about an
-    outward call — <em>may this principal act</em>, <em>may this value go
-    there</em>, <em>can it be repeated</em>, and <em>what does it leave
-    behind</em>. They are usually answered in four different places, by four
-    systems that cannot see each other's answers.
+    Use a manifest to grant tool access and check arguments before dispatch.
+    The Rust runtime journals each effect so you can resume an interrupted run or replay a completed one.
   </p>
   <p class="cta">
-    <a class="btn primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
-    <a class="btn" href="{{ config.extra.repo }}">View source</a>
+    <a class="btn primary" href="{{ get_url(path='@/docs/getting-started.md') }}#zero-to-governed">Try a governed call</a>
+    <a class="btn" href="{{ get_url(path='@/docs/python.md') }}">Run from Python</a>
   </p>
   <p class="fine">Pre-alpha · Rust 1.94.1+ · <code>#![forbid(unsafe_code)]</code> · MIT OR Apache-2.0</p>
 </section>
 
-<section class="problem">
-  <h2>What goes wrong without it</h2>
-  <ul class="pains">
-    <li>A 40-minute run dies at minute 38, and the retry re-issues every invoice.</li>
-    <li><em>“Why did the agent refund €4,200?”</em> has no answer, because the reasoning was a log line that scrolled away.</li>
-    <li>Untrusted tool output steers the next tool call.</li>
-    <li>A prompt change ships with no way to know what it broke.</li>
-  </ul>
-</section>
-
-<section class="whitespace">
-  <h2>Why the usual answers stop short</h2>
-  <p class="lede">
-    Each of these is a real control, and none of them is careless. The
-    difference is structural, and it is a list you can go and check rather than
-    a claim about who is more serious.
-  </p>
-  <div class="grid">
-    <article>
-      <h3>A gateway or perimeter</h3>
-      <p>Authorizes the calls that <em>cross it</em>. A memory write, a model
-        call, a commission and a case mutation never do. It holds no label on
-        the value, and its audit trail is a second log beside execution rather
-        than the one execution recovers from.</p>
-    </article>
-    <article>
-      <h3>A framework hook</h3>
-      <p>Runs inside the process it is governing, so it is advisory against
-        that process. And it fires at a boundary where the argument has already
-        lost its history — no interceptor can reconstruct where a value came
-        from once it is just a string in a call.</p>
-    </article>
-    <article>
-      <h3>A durable execution engine</h3>
-      <p>Journals whatever activity boundary the SDK happens to expose, which
-        makes the workflow survivable. It has no declaration to check an
-        argument against, no label on a value, and nothing it can refuse.</p>
-    </article>
-  </div>
-  <p class="fine">
-    Recovery is the commodity now — durable agents are a few lines of
-    integration. What a bound layer cannot add afterwards is the part below it:
-    a reviewable declaration, a field-level flow decision, an erasure that
-    reaches every copy, and an audit somebody runs without the runtime.
-    <a href="{{ get_url(path='@/docs/concepts.md') }}">How the pieces fit</a>.
-  </p>
-</section>
-
 <section class="pillars">
-  <h2>What one gate buys</h2>
+  <h2>Follow a tool call</h2>
   <div class="grid">
     <article>
-      <h3>Authorization that sees the arguments</h3>
-      <p>Not <em>may this agent call that tool</em> but <em>may these values
-        populate these fields</em>. A recipient must derive from the tool that
-        looked it up; a value a model chose cannot fill an authority-bearing
-        argument, and the refusal names the field.</p>
+      <h3>Before dispatch</h3>
+      <p>A manifest grants a tool and can restrict where each argument comes from.
+        A payment can require a recipient returned by a reviewed lookup.
+        A refusal identifies the field that failed its rule.</p>
+      <a href="{{ get_url(path='@/docs/manifest.md') }}">Declare tool grants</a>
     </article>
     <article>
-      <h3>Labels that travel with the value</h3>
-      <p>Trust, sensitivity and the sources that shaped it, carried per field
-        and joined on every combination. Untrusted data cannot reach a mutating
-        sink without a typed, policy-authorized, journaled release — scoped to
-        one destination, so it launders nothing else.</p>
+      <h3>After interruption</h3>
+      <p>The journal distinguishes a completed call from one whose outcome is
+        uncertain. Recovery follows the tool’s declared policy. Strict replay
+        reads recorded results without contacting the tool.</p>
+      <a href="{{ get_url(path='@/docs/effects.md') }}">Understand recovery</a>
     </article>
     <article>
-      <h3>Authority that only narrows</h3>
-      <p>Delegation is audience-, time- and depth-bounded, bound at admission
-        and read back on replay. A peer's run executes under <em>its own</em>
-        chain, never the plane's authority, and no downstream card or tool
-        annotation can widen what it holds.</p>
-    </article>
-    <article>
-      <h3>Evidence that is also the recovery mechanism</h3>
-      <p>One log, not two. The record a crash resumes from is the record an
-        auditor reads — append-only, hash-chained, optionally signed, entered in
-        a Merkle log. A separate compliance trail would eventually disagree with
-        execution, and the disagreement would be invisible.</p>
-    </article>
-    <article>
-      <h3>Anchored outside the operator</h3>
-      <p>A checkpoint is cosigned only if it provably extends the last one seen;
-        a shrunken log is rejected, and so is a second history of the same size.
-        The auditor reads the anchor back from the witness rather than from the
-        party being audited — which is the only claim here that survives a
-        dishonest operator.</p>
-    </article>
-    <article>
-      <h3>Erasure that keeps the proof</h3>
-      <p>Drop a payload's bytes and the chain still verifies: it only ever
-        committed to a digest. A later read says <em>expired, on this date, for
-        this reason</em> — never <em>missing</em>. This is the case that decides
-        whether an evidence tier is real, because it is where most of them
-        break.</p>
+      <h3>During review</h3>
+      <p>Export the journal for an independent reader. Verify its hash chain,
+        supply trusted keys to check signatures, and compare an independently
+        obtained checkpoint to detect omissions.</p>
+      <a href="{{ get_url(path='@/docs/security.md') }}">Verify the evidence</a>
     </article>
   </div>
-  <p class="fine">
-    The recovery you would expect is here too and is deliberately not the
-    headline: resume from the last completed effect, exactly-once enforced by
-    the store rather than by a code path someone might forget, and month-long
-    business processes modelled as cases so a deploy never migrates an in-flight
-    workflow.
-  </p>
 </section>
 
 <section class="proof">
-  <h2>Why you should believe any of it</h2>
-  <p class="lede">
-    Every claim above is the kind that is easy to write and hard to keep, so
-    none of them is offered on trust. Each is broken on purpose and the test
-    written for it must fail — a guarantee whose removal nothing notices is
-    treated here as a defect, not as a feature that happens to be untested.
-  </p>
-  {#- Every figure here is checked against the tree by
-      `tests/guards/docs.rs::the_landing_pages_proof_figures_are_the_real_ones`,
-      because the one section of this site claiming the project is falsifiable
-      must not be the part nothing falsifies. Do not update a number by hand
-      without running that guard: it counts the artifacts. -#}
+  <h2>What the tests cover</h2>
   <dl class="stats">
-    <div><dt>14</dt><dd>TLA+ specifications, model-checked on every push</dd></div>
-    <div><dt>78</dt><dd>deliberately broken specs; each must trip its own check</dd></div>
-    <div><dt>1703</dt><dd>code mutations, each naming the one test that must fail</dd></div>
+    <div><dt>14</dt><dd>TLA+ specifications checked in CI</dd></div>
+    <div><dt>78</dt><dd>deliberately broken specs, each with a named check</dd></div>
+    <div><dt>1722</dt><dd>code mutations, each naming the one test that must fail</dd></div>
     <div><dt>0</dt><dd>unsafe blocks — <code>forbid(unsafe_code)</code></dd></div>
   </dl>
-  <p class="fine">
-    A guarantee can be implemented, tested and green while deleting it fails
-    no test. Only removing it shows that, so the sweep removes each one —
-    <a href="{{ get_url(path='@/docs/assurance.md') }}">how this is proven</a>
-    is the long answer.
-  </p>
+  <p class="fine"><a href="{{ get_url(path='@/docs/assurance.md') }}">Read the assurance methods and their limits</a>.</p>
 </section>
 
 <section class="quickstart">
-  <h2>Thirty seconds</h2>
+  <h2>Run and replay</h2>
 
   <pre class="code"><code>cargo add agentplane                   <span class="c"># the library</span>
 brew install hupe1980/tap/agentplane   <span class="c"># the CLI</span></code></pre>
@@ -163,7 +65,7 @@ let runtime = Runtime::builder(Arc::clone(&amp;store)).skill(Triage).build();
 let input = Tainted::trusted(json!({ "text": "printer on fire" }));
 let out = runtime.start("ticket.triage", input).run().await?;
 
-<span class="c">// Re-executes the logic and reads every effect back. Nothing is performed again.</span>
+<span class="c">// Replay reads recorded effects without calling the tool again.</span>
 let replayed = runtime.replay(out.run_id, Mode::Strict).await?;
 assert_eq!(out.output, replayed.output);</code></pre>
 
@@ -173,119 +75,7 @@ assert_eq!(out.output, replayed.output);</code></pre>
   </p>
 </section>
 
-<section class="demo">
-  <h2>What it looks like when it works</h2>
-  <p class="lede">
-    One command, no account, no key. It runs a pipeline, replays it, crashes it
-    mid-run, resumes it, and then replays it against a <em>changed</em> build.
-  </p>
-
-  <pre class="code"><code>cargo run --example durable_pipeline</code></pre>
-
-  <pre class="code"><code>1. live run      → Succeeded
-   external calls: 3
-
-2. strict replay → Succeeded
-   external calls: 3 <span class="c">(unchanged: true)</span>
-
-3. run crashed   → Failed("simulated crash after stage 0")
-   external calls: 1
-   resumed        → Succeeded
-   external calls: 3 <span class="c">— stage 0 was replayed, not repeated</span>
-
-4. changed build → Quarantined("non-determinism at seq 8: expected ek:cf87…")
-
-5. all journals verify — no record was altered after the fact</code></pre>
-
-  <p class="fine">
-    Line 2 is the one to read twice: replaying performed <em>nothing</em>. Line 3
-    is the one that pays for itself. Line 4 is a different build refusing to
-    rewrite history rather than quietly accepting it.
-  </p>
-</section>
-
-<section class="faq">
-  <h2>Questions people ask before adopting it</h2>
-
-  <details>
-    <summary>Does this replace Temporal, Restate or DBOS?</summary>
-    <p>No — it answers a different question, and the two compose. Durable
-      execution engines make a <em>workflow</em> survivable; the recovery unit
-      there is the activity the SDK happens to expose. Here the unit is the
-      <strong>effect</strong>, and the same gate that decides whether a call may
-      be repeated also decides whether it is authorized, what label its result
-      carries, and what evidence it leaves. Governance below framework code is
-      the part a durable backend cannot add later, because it has no declaration
-      to check an argument against.</p>
-  </details>
-
-  <details>
-    <summary>Do I need a database?</summary>
-    <p>No. The default backend is <a href="https://github.com/cberner/redb">redb</a>,
-      embedded and single-node — one file, no server. PostgreSQL implements the
-      same store contract and is what several plane instances share when fencing
-      and exactly-once have to be arbitrated by the database rather than by
-      hoping the writers agree. Both pass the same conformance battery.</p>
-  </details>
-
-  <details>
-    <summary>Is it production ready?</summary>
-    <p>No, and the honest reason is a format rather than a feature: the durable
-      record format is not frozen, so a shape change is a hard cut with no
-      migration. The crate is published and pre-alpha.
-      <a href="{{ get_url(path='@/docs/status.md') }}">Status</a> lists what will
-      move, what is deliberately absent, and the checkable conditions the
-      freeze is waiting on. The workable position today is to treat the export
-      as the long-term artifact and the store as disposable.</p>
-  </details>
-
-  <details>
-    <summary>What does “replay” actually do?</summary>
-    <p>It re-executes your logic and satisfies every effect from the journal.
-      No tool is called again, no clock is read again, no model is asked again.
-      A run that took forty minutes and €40 of inference replays offline, for
-      free, and reaches the same result — or reports precisely where this build
-      disagrees with the recorded one.</p>
-  </details>
-
-  <details>
-    <summary>Does it route or proxy model traffic?</summary>
-    <p>No. It ships drivers for a few providers because a runtime with none
-      cannot be tried, but the seam is the point: a `ModelProvider` you write is
-      a first-class citizen, and metering, retry classification and replay work
-      the same behind any of them. Routing and load-balancing belong to
-      something else.</p>
-  </details>
-
-  <details>
-    <summary>Does using it make a deployment EU AI Act compliant?</summary>
-    <p>No. Compliance is a property of a deployment and its documentation, not
-      of a dependency. What this provides is <em>technical means</em> — an
-      append-only record of what an agent did, human oversight that binds, and
-      erasure that survives the proof — mapped article by article, with the
-      obligations it does not touch named as plainly as the ones it does.
-      <a href="{{ get_url(path='@/docs/regulation.md') }}">The mapping</a> says
-      which is which.</p>
-  </details>
-</section>
-
-<section class="honest">
-  <h2>What it is not</h2>
-  <table>
-    <thead><tr><th>agentplane does not</th><th>Use instead</th></tr></thead>
-    <tbody>
-      <tr><td>Ship a prompt library or IDE</td><td>Your manifests; agentplane hashes and versions them</td></tr>
-      <tr><td>Route or proxy model traffic</td><td>LiteLLM, Bifrost, your own <code>ModelProvider</code></td></tr>
-      <tr><td>Implement a vector database</td><td>LanceDB / pgvector behind a seam</td></tr>
-      <tr><td>Claim regulatory compliance</td><td>It provides technical means; compliance is the deployer's</td></tr>
-    </tbody>
-  </table>
-  <p class="fine">
-    <a href="{{ get_url(path='@/docs/status.md') }}">Status</a> lists what will move
-    and what is deliberately deferred, and
-    <a href="{{ get_url(path='@/docs/security.md') }}">the security model</a> is
-    explicit about what it does not cover.
-  </p>
-</section>
+<p class="fine"><a href="{{ get_url(path='@/docs/status.md') }}">Pre-alpha compatibility</a>
+  · <a href="{{ get_url(path='@/docs/erasure.md') }}">Payload storage and erasure</a></p>
 
 {% endblock content %}

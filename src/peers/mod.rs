@@ -1384,6 +1384,11 @@ impl Effect for PeerCall {
         Some(&self.payload)
     }
 
+    fn rebind(&mut self, arguments: Value) -> bool {
+        self.payload = arguments;
+        true
+    }
+
     fn protected_fields(&self) -> &[ProtectedField] {
         &self.protected
     }

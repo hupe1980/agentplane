@@ -199,11 +199,30 @@ impl Skill for Corpus {
             .provides("corpus.run")
             .provides("corpus.next")
     }
+    fn compensation(&self) -> agentplane::core::Compensation {
+        agentplane::core::Compensation::Compensatable
+    }
+
+    async fn compensate(&self, cx: &mut StepCtx<'_>, _: &Tainted<Value>) -> Result<(), SkillError> {
+        cx.effect(Touch("ledger.refund")).await?;
+        Ok(())
+    }
+
     async fn invoke(
         &self,
         cx: &mut StepCtx<'_>,
-        _input: Tainted<Value>,
+        input: Tainted<Value>,
     ) -> Result<Outcome, SkillError> {
+        if input.peek().get("abort_group").is_some() {
+            let mut group = cx.group("hold", ["ledger"]).await?;
+            group
+                .reversible("ledger", Touch("ledger.hold"), |_| {
+                    Touch("ledger.release_hold")
+                })
+                .await?;
+            group.abort("release test hold").await?;
+            return Err(SkillError::Other("exercise compensation".into()));
+        }
         cx.effect(Touch("ledger.read")).await?;
         cx.effect(ReadsPerTheCatalogue).await?;
         let memo = Tainted::from_source(json!({ "memo": "close" }), SourceId::new("peer:broker"));
@@ -309,7 +328,17 @@ async fn a_rebuilt_request_equals_the_one_the_gate_was_asked() {
         .unwrap();
     assert_eq!(chained.status, RunStatus::Succeeded, "{chained:?}");
 
-    let file = export(&store, &[chainless.run_id, chained.run_id]).await;
+    let mut unwinds = two_steps();
+    unwinds.nodes[1] = unwinds.nodes[1]
+        .clone()
+        .arg("abort_group", agentplane::core::ArgSource::run_input());
+    let undone = plane(&store, engine.clone(), None)
+        .start(unwinds, Tainted::trusted(json!({})))
+        .run()
+        .await
+        .unwrap();
+    assert!(matches!(undone.status, RunStatus::Failed(_)), "{undone:?}");
+    let file = export(&store, &[chainless.run_id, chained.run_id, undone.run_id]).await;
     let rebuilt = check().rebuild(file.as_slice()).await.expect("reads");
 
     let asked: BTreeSet<String> = engine.asked.lock().unwrap().iter().cloned().collect();
@@ -350,6 +379,11 @@ async fn a_rebuilt_request_equals_the_one_the_gate_was_asked() {
         requests.iter().any(|r| pred(&r.request))
     };
     assert!(has(&|r| r.action == ACTION_ADMIT), "no admission");
+    assert!(has(&|r| r.resource == "ledger.refund"), "no compensation");
+    assert!(
+        has(&|r| r.resource == "ledger.release_hold"),
+        "no group reversal"
+    );
     assert!(has(&|r| r.action == ACTION_RELEASE), "no release");
     assert!(
         has(&|r| r.resource == "tool.call" && r.context["mutates"] == true),
@@ -652,10 +686,8 @@ fn started(run: RunId, step: u32, phase: Phase, ordinal: u32, kind: &str, args: 
     .effect(key)
 }
 
-/// **An undo is not judged.** A compensating effect never passes the gate, so
-/// a bundle refusing it disagrees with nothing the runtime claimed.
 #[tokio::test]
-async fn a_compensation_is_not_judged() {
+async fn a_candidate_refusing_a_compensation_reports_it() {
     let file = exported(|run| {
         vec![
             admitted(run, json!({})),
@@ -664,80 +696,159 @@ async fn a_compensation_is_not_judged() {
         ]
     })
     .await;
+    let deny = Refuses(&["ledger.refund"]);
     let report = check()
-        .run(file.as_slice(), &Refuses(&["ledger.refund"]), None)
+        .run(file.as_slice(), &Refuses(&[]), Some(&deny))
         .await
-        .expect("reads");
-    let r = &report.runs[0];
-    assert!(
-        r.findings.is_empty(),
-        "an undo the gate never saw was judged: {:?}",
-        r.findings
-    );
-    assert!(
-        r.not_evaluable
-            .iter()
-            .any(|n| n.reason == Unevaluable::GateSkipped && n.resource == "ledger.refund")
-    );
-    assert_eq!(r.evaluated, 2, "admission and the charge");
+        .unwrap();
+    let run = &report.runs[0];
+    assert_eq!(report.verdict(), Verdict::Findings);
+    assert_eq!(run.evaluated, 3);
+    assert!(run.findings.is_empty() && run.not_evaluable.is_empty());
+    let refused = &run.diff.as_ref().unwrap().newly_denied;
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].resource, "ledger.refund");
+    assert_eq!(refused[0].step, Some(StepId(0)));
+    assert!(refused[0].effect_key.is_some());
+    let recorded = check().run(file.as_slice(), &deny, None).await.unwrap();
+    assert_eq!(recorded.runs[0].findings, *refused);
 }
 
-/// **A record that may have skipped the gate is not judged.**
-///
-/// A reversing group's undo members are forward-phase records nothing marks,
-/// and a durable wait's kind is one a skill may also use. Either would be a
-/// finding about a call the runtime never claimed to have gated.
 #[tokio::test]
-async fn a_record_the_gate_may_have_skipped_is_not_judged() {
+async fn distinct_dispatches_with_identical_arguments_each_have_a_finding() {
+    let file = exported(|run| {
+        let mut retry = started(run, 0, Phase::Forward, 1, "ledger.pay", json!({}));
+        if let RecordKind::EffectStarted { attempt, .. } = &mut retry.kind {
+            *attempt = 2;
+        }
+        vec![
+            admitted(run, json!({})),
+            started(run, 0, Phase::Forward, 0, "ledger.pay", json!({})),
+            retry,
+            started(run, 0, Phase::Compensating, 0, "ledger.pay", json!({})),
+        ]
+    })
+    .await;
+    let report = check()
+        .run(file.as_slice(), &Refuses(&["ledger.pay"]), None)
+        .await
+        .unwrap();
+    let findings = &report.runs[0].findings;
+    assert_eq!(findings.len(), 3);
+    assert_ne!(findings[1].effect_key, findings[2].effect_key);
+    assert_ne!(findings[0].effect_key, findings[1].effect_key);
+}
+
+#[tokio::test]
+async fn an_uncommitted_groups_members_are_judged() {
+    for outcome in [
+        Some(GroupOutcome::Aborted),
+        Some(GroupOutcome::Quarantined),
+        None,
+    ] {
+        let file = exported(|run| {
+            let mut rows = vec![
+                admitted(run, json!({})),
+                Append::new(
+                    run,
+                    RecordKind::GroupOpened {
+                        group: "hold".into(),
+                        resources: vec!["ledger".into()],
+                    },
+                )
+                .step(StepId(0)),
+                started(run, 0, Phase::Forward, 0, "ledger.hold", json!({})),
+                started(run, 0, Phase::Forward, 1, "ledger.release_hold", json!({})),
+            ];
+            if let Some(outcome) = outcome {
+                rows.push(
+                    Append::new(
+                        run,
+                        RecordKind::GroupSettled {
+                            group: "hold".into(),
+                            outcome,
+                            detail: None,
+                        },
+                    )
+                    .step(StepId(0)),
+                );
+            }
+            rows
+        })
+        .await;
+        let report = check()
+            .run(
+                file.as_slice(),
+                &Refuses(&["ledger.hold", "ledger.release_hold"]),
+                None,
+            )
+            .await
+            .unwrap();
+        let run = &report.runs[0];
+        assert_eq!(run.findings.len(), 2, "{outcome:?}");
+        assert_eq!(run.not_evaluable, vec![]);
+    }
+}
+
+#[tokio::test]
+async fn an_undo_without_the_acting_declaration_is_not_evaluable() {
     let file = exported(|run| {
         vec![
             admitted(run, json!({})),
             Append::new(
                 run,
-                RecordKind::GroupOpened {
-                    group: "hold".into(),
-                    resources: vec!["ledger".into()],
+                RecordKind::StepStarted {
+                    skill: "left".into(),
                 },
             )
             .step(StepId(0)),
-            started(run, 0, Phase::Forward, 0, "ledger.hold", json!({})),
-            started(run, 0, Phase::Forward, 1, "ledger.release_hold", json!({})),
             Append::new(
                 run,
-                RecordKind::GroupSettled {
-                    group: "hold".into(),
-                    outcome: GroupOutcome::Aborted,
-                    detail: None,
+                RecordKind::StepStarted {
+                    skill: "right".into(),
                 },
             )
-            .step(StepId(0)),
-            started(run, 0, Phase::Forward, 2, "timer.sleep", json!({ "ms": 5 })),
+            .step(StepId(1)),
+            started(run, 0, Phase::Compensating, 0, "ledger.refund", json!({})),
         ]
+    })
+    .await;
+    let report = check()
+        .run(file.as_slice(), &Refuses(&["ledger.refund"]), None)
+        .await
+        .unwrap();
+    let run = &report.runs[0];
+    assert_eq!(run.findings, vec![]);
+    assert_eq!(run.not_evaluable.len(), 1);
+    assert_eq!(run.not_evaluable[0].reason, Unevaluable::AgentNotJournaled);
+}
+
+#[tokio::test]
+async fn a_wait_record_is_not_judged() {
+    let file = exported(|run| {
+        let mut rows = vec![admitted(run, json!({}))];
+        for phase in [Phase::Forward, Phase::Compensating] {
+            rows.push(started(run, 0, phase, 0, "timer.sleep", json!({})));
+            rows.push(started(run, 0, phase, 1, "event.await", json!({})));
+        }
+        rows
     })
     .await;
     let report = check()
         .run(
             file.as_slice(),
-            &Refuses(&["ledger.release_hold", "timer.sleep"]),
+            &Refuses(&["timer.sleep", "event.await"]),
             None,
         )
         .await
-        .expect("reads");
-    let r = &report.runs[0];
+        .unwrap();
+    let run = &report.runs[0];
+    assert_eq!(run.findings, vec![]);
+    assert_eq!(run.not_evaluable.len(), 4);
     assert!(
-        r.findings.is_empty(),
-        "a record that may have skipped the gate was judged: {:?}",
-        r.findings
-    );
-    let indistinct: Vec<_> = r
-        .not_evaluable
-        .iter()
-        .filter(|n| n.reason == Unevaluable::GateIndistinguishable)
-        .map(|n| n.resource.as_str())
-        .collect();
-    assert_eq!(
-        indistinct,
-        vec!["ledger.hold", "ledger.release_hold", "timer.sleep"]
+        run.not_evaluable
+            .iter()
+            .all(|n| n.reason == Unevaluable::GateIndistinguishable)
     );
 }
 
@@ -913,6 +1024,14 @@ async fn a_sealed_and_an_erased_run_are_not_evaluable_for_their_own_reasons() {
                         "ledger.read",
                         json!({ "account": account }),
                     ),
+                    started(
+                        run,
+                        0,
+                        Phase::Compensating,
+                        0,
+                        "ledger.refund",
+                        json!({"account": account}),
+                    ),
                 ],
             )
             .await
@@ -947,19 +1066,19 @@ async fn a_sealed_and_an_erased_run_are_not_evaluable_for_their_own_reasons() {
         .run(file.as_slice(), &Refuses(&[]), None)
         .await
         .unwrap();
-    assert_eq!(reasons(&blind, 0), vec![Unevaluable::Sealed; 2]);
-    assert_eq!(reasons(&blind, 1), vec![Unevaluable::Sealed; 2]);
+    assert_eq!(reasons(&blind, 0), vec![Unevaluable::Sealed; 3]);
+    assert_eq!(reasons(&blind, 1), vec![Unevaluable::Sealed; 3]);
 
     let keyed = Check::new(tenant.as_str(), TenantSource::Supplied)
         .with_keys(ring.as_ref())
         .run(file.as_slice(), &Refuses(&[]), None)
         .await
         .unwrap();
-    assert_eq!(keyed.runs[0].evaluated, 2, "{:?}", keyed.runs[0]);
+    assert_eq!(keyed.runs[0].evaluated, 3, "{:?}", keyed.runs[0]);
     assert_eq!(reasons(&keyed, 0), []);
     assert_eq!(
         reasons(&keyed, 1),
-        vec![Unevaluable::Erased; 2],
+        vec![Unevaluable::Erased; 3],
         "an erased payload read as one merely sealed"
     );
     let _ = keys;

@@ -1,0 +1,32 @@
+{
+  "name": "Cedar",
+  "scopeName": "source.cedar",
+  "fileTypes": [
+    "cedar"
+  ],
+  "patterns": [
+    {
+      "name": "comment.line.double-slash.cedar",
+      "match": "//.*$"
+    },
+    {
+      "name": "string.quoted.double.cedar",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.cedar",
+          "match": "\\\\."
+        }
+      ]
+    },
+    {
+      "name": "keyword.control.cedar",
+      "match": "\\b(permit|forbid|when|unless|if|then|else|in|has|is|like)\\b"
+    },
+    {
+      "name": "variable.language.cedar",
+      "match": "\\b(principal|action|resource|context)\\b"
+    }
+  ]
+}

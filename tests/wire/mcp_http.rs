@@ -201,6 +201,312 @@ async fn runs(plane: &Runtime) -> Vec<agentplane::core::RunId> {
         .collect()
 }
 
+/// The packaged client enters the same authenticated listener as an external
+/// host. The far-side recorder is independent of the caller's journal.
+#[cfg(feature = "cli")]
+#[tokio::test]
+async fn the_cli_governs_a_remote_mcp_call_and_replays_without_a_second_send() {
+    let (_, receiver, http) = transfer_plane("allowed_sources: [\"peer:bot\"]");
+    let url = listen(&http).await;
+    let dir = std::env::temp_dir().join(format!(
+        "agentplane-remote-{}",
+        agentplane::core::RunId::generate()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let manifest = dir.join("agent.yaml");
+    let store = dir.join("journal.redb");
+    std::fs::write(
+        &manifest,
+        TRANSFER
+            .replace("tool://ledger/transfer", "tool://remote/ledger.transfer")
+            .replace("FIELD_RULE", "require_trusted: true"),
+    )
+    .unwrap();
+    let command = |token: &str| {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_agentplane"));
+        cmd.arg("run")
+            .arg(&manifest)
+            .arg("--store")
+            .arg(&store)
+            .args([
+                "--input",
+                r#"{"recipient":"treasury"}"#,
+                "--mcp",
+                &format!("remote={url}"),
+            ])
+            .env("AGENTPLANE_MCP_TOKEN_REMOTE", token)
+            .env("HTTP_PROXY", "http://127.0.0.1:1")
+            .env("NO_PROXY", "");
+        cmd
+    };
+    let permitted = command(BOT).output().await.unwrap();
+    let log = String::from_utf8_lossy(&permitted.stderr);
+    assert!(permitted.status.success(), "{log}");
+    assert!(!log.contains(BOT));
+    assert_eq!(
+        *receiver.calls.lock().unwrap(),
+        vec![json!({"recipient":"treasury"})]
+    );
+    let run = log
+        .lines()
+        .find_map(|line| line.strip_prefix("run ")?.split_whitespace().next())
+        .expect("run id");
+    let replay = tokio::process::Command::new(env!("CARGO_BIN_EXE_agentplane"))
+        .args(["replay", run, "--strict", "--manifest"])
+        .arg(&manifest)
+        .arg("--store")
+        .arg(&store)
+        .env_remove("AGENTPLANE_MCP_TOKEN_REMOTE")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        replay.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    let refused = command(EVE).output().await.unwrap();
+    assert!(!refused.status.success());
+    assert!(!String::from_utf8_lossy(&refused.stderr).contains(EVE));
+    assert_eq!(receiver.calls.lock().unwrap().len(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_remote_mcp_connection_rejects_cleartext_credentials_and_redirects() {
+    use agentplane::tools::{Destination, McpClient, ToolClient, ToolId};
+    for endpoint in [
+        "http://tools.example/mcp",
+        "https://name:secret@tools.example/mcp",
+        "https://tools.example/mcp?token=secret",
+        "https://tools.example/mcp#secret",
+    ] {
+        let error = McpClient::connect_http("remote", endpoint, Some(BOT))
+            .await
+            .unwrap_err();
+        if endpoint.starts_with("http://") {
+            assert!(error.to_string().contains("requires HTTPS"));
+        }
+        assert!(!error.to_string().contains("secret") && !error.to_string().contains(BOT));
+    }
+    let plane = auditor_plane(Except(&[]));
+    let endpoint = listen(&http(&plane, AUDITOR)).await;
+    let client = McpClient::connect_http("remote", &endpoint, Some(BOT))
+        .await
+        .unwrap();
+    assert_eq!(
+        client.destination(&ToolId::new("remote", "anything")),
+        Destination::remote("127.0.0.1")
+    );
+    let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = Arc::clone(&received);
+    let target = axum::Router::new().fallback(move || {
+        observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async { StatusCode::UNAUTHORIZED }
+    });
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirect = axum::response::Redirect::temporary(&format!(
+        "http://{}/mcp",
+        socket.local_addr().unwrap()
+    ));
+    tokio::spawn(async move { axum::serve(socket, target).await });
+    let redirector = axum::Router::new().fallback(move || async move { redirect });
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let via = format!("http://{}/mcp", socket.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(socket, redirector).await });
+    assert!(
+        McpClient::connect_http("remote", &via, Some(BOT))
+            .await
+            .is_err()
+    );
+    assert_eq!(received.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn the_same_tool_keeps_its_identity_across_transports_and_obeys_egress() {
+    use agentplane::core::Egress;
+    use agentplane::runtime::Agent;
+    use agentplane::runtime::{Mode, RunStatus};
+    use agentplane::tools::{Destination, McpClient, ToolCatalog};
+    let remote_plane = auditor_plane(Except(&[]));
+    let offered = AUDITOR.replace("audit.anomaly-detection", "audit.reconcile");
+    let remote_manifest = Manifest::parse(&offered).unwrap();
+    let endpoint = listen(&http(&remote_plane, &offered)).await;
+    let service = McpServer::new(Arc::clone(&remote_plane), &[remote_manifest]).unwrap();
+    let (client_io, server_io) = tokio::io::duplex(8192);
+    tokio::spawn(async move {
+        if let Ok(server) = Box::pin(rmcp::serve_server(service, tokio::io::split(server_io))).await
+        {
+            let _ = server.waiting().await;
+        }
+    });
+    let local = McpClient::connect("remote", tokio::io::split(client_io), Destination::Local)
+        .await
+        .unwrap();
+    let http = || McpClient::connect_http("remote", &endpoint, Some(BOT));
+    let input = Tainted::trusted(json!({"ledger": "GL-1"}));
+    let caller = Manifest::parse(
+        r#"
+apiVersion: agentplane.hupe1980.github.io/v1alpha1
+kind: Agent
+metadata: { name: caller, version: "1.0.0" }
+spec:
+  capabilities: { provides: [audit.forward] }
+  input: { schema: { type: object, additionalProperties: false, required: [ledger], properties: {ledger: {type: string}} } }
+  tools:
+    - { ref: "tool://remote/audit.reconcile", mutates: false }
+  execution: { kind: call }
+  budgets: {}
+"#,
+    )
+    .unwrap();
+    let mut identities = Vec::new();
+    for (client, allowed) in [
+        (local, true),
+        (http().await.unwrap(), true),
+        (http().await.unwrap(), false),
+    ] {
+        let store = Arc::new(RedbStore::open_in_memory().unwrap()) as Arc<dyn JournalStore>;
+        let runtime = Runtime::builder(Arc::clone(&store))
+            .owner("caller")
+            .egress(Egress::new().allow(if allowed {
+                "127.0.0.1"
+            } else {
+                "elsewhere.example"
+            }))
+            .tools(
+                Arc::new(ToolCatalog::from_manifest(&caller)),
+                Arc::new(client),
+            )
+            .agent(Agent::new(&caller))
+            .build();
+        let before = runs(&remote_plane).await.len();
+        let result = runtime
+            .start("audit.forward", input.clone())
+            .run()
+            .await
+            .unwrap();
+        if allowed {
+            assert_eq!(result.status, RunStatus::Succeeded);
+            let records = store.read(result.run_id, 1).await.unwrap();
+            let key = records.iter().find(|r| matches!(r.kind(), RecordKind::EffectStarted {descriptor,..} if descriptor.kind == "tool.call"))
+                .and_then(agentplane::journal::Record::effect_key).unwrap();
+            let agent = records
+                .iter()
+                .find_map(|r| match r.kind() {
+                    RecordKind::RunAdmitted { governed_by, .. } => governed_by.clone(),
+                    _ => None,
+                })
+                .unwrap();
+            identities.push((agent, key));
+            assert_eq!(
+                runtime
+                    .replay(result.run_id, Mode::Strict)
+                    .await
+                    .unwrap()
+                    .status,
+                result.status
+            );
+            assert_eq!(runs(&remote_plane).await.len(), before + 1);
+        } else {
+            assert_ne!(result.status, RunStatus::Succeeded);
+            assert_eq!(runs(&remote_plane).await.len(), before);
+        }
+    }
+    assert_eq!(identities.len(), 2);
+    assert_eq!(identities[0], identities[1]);
+}
+
+#[tokio::test]
+async fn an_advertised_remote_tool_outside_the_manifest_grant_is_refused() {
+    use agentplane::tools::{McpClient, ToolCall, ToolCatalog, ToolId};
+    let plane = auditor_plane(Except(&[]));
+    let offered = AUDITOR.replace(
+        "[audit.anomaly-detection]",
+        "[audit.anomaly-detection, audit.reconcile]",
+    );
+    let endpoint = listen(&http(&plane, &offered)).await;
+    let client = McpClient::connect_http("remote", &endpoint, Some(BOT))
+        .await
+        .unwrap();
+    let extra = ToolId::new("remote", "audit.reconcile");
+    assert!(
+        client
+            .discover()
+            .await
+            .unwrap()
+            .iter()
+            .any(|tool| tool.id == extra)
+    );
+    let reviewed = Manifest::parse(
+        &TRANSFER
+            .replace("tool://ledger/transfer", "tool://remote/another")
+            .replace("FIELD_RULE", "require_trusted: true"),
+    )
+    .unwrap();
+    let result = ToolCall::prepare(
+        &ToolCatalog::from_manifest(&reviewed),
+        Arc::new(client),
+        extra,
+        json!({}),
+        None,
+    );
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("not in the catalogue")
+    );
+    assert_eq!(runs(&plane).await, [] as [agentplane::core::RunId; 0]);
+}
+
+#[tokio::test]
+async fn an_expired_mcp_session_never_resends_a_mutation() {
+    use agentplane::core::Disposition;
+    use agentplane::tools::{McpClient, ToolClient, ToolId};
+    use axum::response::IntoResponse;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let route = axum::routing::post(move |axum::Json(request): axum::Json<Value>| {
+        let calls = Arc::clone(&observed);
+        async move {
+            let id = &request["id"];
+            match request["method"].as_str() {
+                Some("initialize") => (
+                    [("mcp-session-id", "legacy-session")],
+                    axum::Json(json!({"jsonrpc":"2.0","id":id,"result":{
+                        "protocolVersion":"2025-11-25","capabilities":{"tools":{}},
+                        "serverInfo":{"name":"ledger","version":"1"}}})),
+                )
+                    .into_response(),
+                Some("notifications/initialized") => StatusCode::ACCEPTED.into_response(),
+                Some("tools/call") => {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::NOT_FOUND.into_response()
+                }
+                _ => axum::Json(json!({"jsonrpc":"2.0","id":id,"error":{
+                    "code":-32601,"message":"method not found"}}))
+                .into_response(),
+            }
+        }
+    });
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/mcp", socket.local_addr().unwrap());
+    tokio::spawn(
+        async move { axum::serve(socket, axum::Router::new().route("/mcp", route)).await },
+    );
+    let client = McpClient::connect_http("fixture", &endpoint, None)
+        .await
+        .unwrap();
+    let error = client
+        .call(&ToolId::new("fixture", "pay"), &json!({}), None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::InDoubt);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
 /// One raw request to the router, as a framework's first POST.
 async fn raw(http: &McpHttp, headers: &[(&str, &str)]) -> (StatusCode, String, String) {
     let mut request = Request::post("/mcp")
@@ -526,9 +832,10 @@ async fn a_foreign_origin_is_refused_before_authentication() {
 }
 
 /// Records every call it receives.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Recorder {
     calls: Mutex<Vec<Value>>,
+    reply: Value,
 }
 
 #[async_trait::async_trait]
@@ -540,7 +847,7 @@ impl agentplane::tools::ToolClient for Recorder {
         _p: Option<&agentplane::core::Provenance>,
     ) -> Result<Value, agentplane::tools::ToolError> {
         self.calls.lock().expect("calls").push(arguments.clone());
-        Ok(json!({ "moved": true }))
+        Ok(self.reply.clone())
     }
 
     fn destination(&self, _tool: &agentplane::tools::ToolId) -> agentplane::tools::Destination {
@@ -573,13 +880,19 @@ spec:
   budgets: {}
 "#;
 
-fn transfer_plane(rule: &str) -> (Arc<Runtime>, Arc<Recorder>, McpHttp) {
-    let manifest = Manifest::parse(&TRANSFER.replace("FIELD_RULE", rule)).expect("manifest");
-    let recorder = Arc::new(Recorder::default());
+fn call_plane(
+    manifest: Manifest,
+    policy: Arc<dyn agentplane::core::PolicyEngine>,
+    reply: Value,
+) -> (Arc<Runtime>, Arc<Recorder>, McpHttp) {
+    let recorder = Arc::new(Recorder {
+        calls: Mutex::default(),
+        reply,
+    });
     let store = Arc::new(RedbStore::open_in_memory().expect("store"));
     let plane = Runtime::builder(store as Arc<dyn JournalStore>)
         .owner("mcp")
-        .policy(Arc::new(Except(&[])))
+        .policy(policy)
         .tools(
             Arc::new(agentplane::tools::ToolCatalog::from_manifest(&manifest)),
             Arc::clone(&recorder) as Arc<dyn agentplane::tools::ToolClient>,
@@ -589,6 +902,81 @@ fn transfer_plane(rule: &str) -> (Arc<Runtime>, Arc<Recorder>, McpHttp) {
     let server = McpServer::new(Arc::clone(&plane), &[manifest]).expect("served");
     let http = McpHttp::new(server, tokens(), &HttpConfig::new()).expect("listener");
     (plane, recorder, http)
+}
+
+fn transfer_plane(rule: &str) -> (Arc<Runtime>, Arc<Recorder>, McpHttp) {
+    let manifest = Manifest::parse(&TRANSFER.replace("FIELD_RULE", rule)).expect("manifest");
+    call_plane(manifest, Arc::new(Except(&[])), json!({ "moved": true }))
+}
+
+#[cfg(all(feature = "cedar", feature = "mcp-http", feature = "mcp-server-http"))]
+#[tokio::test]
+async fn the_shipped_call_reports_each_refusal_as_a_tool_error() {
+    use rmcp::ServiceExt;
+
+    let manifest = Manifest::parse(include_str!("../../examples/served-call.yaml")).unwrap();
+    let input = manifest.input_schema().unwrap().clone();
+    let policy = agentplane::policy::CedarEngine::new(include_str!(
+        "../../examples/frameworks/tickets/policy.cedar"
+    ))
+    .unwrap();
+    let receipt = json!({"id": "T-1"});
+    let (rt, recorder, http) = call_plane(manifest, Arc::new(policy), receipt.clone());
+    let url = listen(&http).await;
+    let transport = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(url).auth_header(EVE),
+    );
+    let host = ().serve(transport).await.expect("2025-11-25 handshake");
+    assert_eq!(
+        host.peer_info().unwrap().protocol_version,
+        ProtocolVersion::V_2025_11_25
+    );
+    let tools = host.list_all_tools().await.expect("tools/list");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "tickets.open");
+    assert_eq!(Some(tools[0].input_schema.as_ref()), input.as_object());
+    for (queue, priority, refused) in [
+        ("support", "p0", true),
+        ("payroll", "p3", true),
+        ("support", "p3", false),
+    ] {
+        let arguments =
+            json!({"queue": queue, "priority": priority, "summary": "Replace the lamp"});
+        let call = CallToolRequestParams::new("tickets.open")
+            .with_arguments(arguments.as_object().unwrap().clone());
+        let reply = host.call_tool(call).await.expect("MCP reply");
+        assert_eq!(reply.is_error.unwrap_or(false), refused, "{reply:?}");
+        if refused {
+            assert!(recorder.calls.lock().unwrap().is_empty(), "{arguments}");
+        } else {
+            assert_eq!(reply.structured_content.as_ref(), Some(&receipt));
+            assert_eq!(*recorder.calls.lock().unwrap(), vec![arguments]);
+        }
+    }
+    let mut denials = Vec::new();
+    let ids = runs(&rt).await;
+    assert_eq!(ids.len(), 3);
+    for id in ids {
+        for entry in rt.journal().read(id, 1).await.unwrap() {
+            if let RecordKind::PolicyDenied { action, reason, .. } = entry.kind() {
+                denials.push((action.clone(), reason.clone()));
+            }
+        }
+    }
+    assert_eq!(denials.len(), 2, "{denials:?}");
+    assert!(
+        denials
+            .iter()
+            .any(|(a, r)| a == "effect:perform" && r.contains("tickets-no-p0")),
+        "{denials:?}"
+    );
+    assert!(
+        denials
+            .iter()
+            .any(|(a, r)| a == "effect:egress" && r.contains("/queue")),
+        "{denials:?}"
+    );
+    host.cancel().await.expect("shutdown");
 }
 
 fn transfer() -> CallToolRequestParams {
@@ -715,9 +1103,10 @@ async fn another_callers_session_is_no_session() {
         );
     }
     let (status, _) = legacy(&http, "DELETE", BOT, Some(&session), None).await;
-    assert!(
-        status.is_success(),
-        "the owner's session did not survive another caller: {status}"
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "the owner receives confirmation that its session closed"
     );
 }
 

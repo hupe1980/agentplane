@@ -917,6 +917,8 @@ run run_01M3… — diverged
   first divergence: step s0, forward phase, `model.complete` — history ek:024c…, this build ek:3dff…
 ```
 
+If all supplied exports contain zero runs, the command prints a diagnostic and exits 5. Exit 0 requires at least one verified run.
+
 Each run gets one verdict, and every verdict names both revisions — the
 declaration digest the run was admitted under and the one in hand:
 
@@ -1047,7 +1049,7 @@ scheduler reads the status and nothing else:
 | `2` | Usage: the command as typed cannot be carried out — a flag, argument or input this binary refuses; an unknown run, task, tenant or provider; a plane that will not assemble from the manifest and flags. `clap`'s own parse errors use it too. |
 | `3` | A `run` or a resuming `replay` stopped to wait, for a person, a timer or an event. A strict replay of a waiting run that reproduces the wait is verified, `0`. |
 | `4` | Operational: a store, a witness, the network or a file could not be used. |
-| `5` | Partial: `--limit` truncated what was read — `audit`, `export`, `tasks`, `waiting`, `halt list --lifted` and `hold list --released`, each of which also prints `truncated` — `policy check` could evaluate nothing, `grants` met an incomplete export or calls it could not read, `subject` had its scan cut or met a run it could not read, or a strict replay met a run it could not replay (and none diverged). |
+| `5` | Partial: `--limit` truncated what was read — `audit`, `export`, `tasks`, `waiting`, `halt list --lifted` and `hold list --released`, each of which also prints `truncated` — `policy check` could evaluate nothing, `grants` met an incomplete export or calls it could not read, `subject` had its scan cut or met a run it could not read, or strict replay found zero runs or a run it could not replay (and none diverged). |
 | `6` | Unverifiable: `verify` or `restore` met an export under a `canon` this build does not implement — not damage, and not an outage; a build implementing that rule can read it. |
 
 A finding and an outage are different pages, which is the reason for the split.
@@ -1071,7 +1073,7 @@ The `:full` image carries all of these; `:slim` carries only `cli`.
 | You run | Install with |
 |---|---|
 | any verb with `--store postgres://…` | `--features cli,postgres` |
-| `run --mcp …` | `--features cli,mcp-stdio` |
+| `run --mcp …` | `cli,mcp-http` for URLs or `cli,mcp-stdio` for child processes |
 | `run --peer …` | `--features cli,a2a` |
 | `serve`, and its `--operator-addr` | `--features cli,a2a-server,cedar` |
 | `serve --mcp-addr`, `init --serve` | `--features cli,a2a-server,cedar,mcp-server-http` |
@@ -1687,12 +1689,11 @@ each differently.
 | `--sweep-every` | 30s | How often deadlines, task expiry, dead letters and due timers are swept. `0` runs the sweep from your own scheduler instead. | `AGENTPLANE_SWEEP_EVERY` |
 | `--drill-every` | off | How often the recovery rehearsal runs — see [disaster recovery](#disaster-recovery). | `AGENTPLANE_DRILL_EVERY` |
 | `--drain-secs` | 25s | Bounds the stop — see [stopping an instance](#stopping-an-instance). | `AGENTPLANE_DRAIN_SECS` |
-| `--mcp NAME=COMMAND` | none | An MCP server to run and wire under `NAME`. Repeatable. | — |
+| `--mcp NAME=COMMAND_OR_URL` | none | Reach a child process or Streamable HTTP endpoint. Repeat for each server. Remote bearers come from `AGENTPLANE_MCP_TOKEN_<NAME>`. | `AGENTPLANE_MCP` (one binding) |
 | `--peer NAME=URL` | none | An A2A peer the manifest grants under `tool://NAME/…`, called with the token in `AGENTPLANE_PEER_TOKEN_<NAME>` (`.` and `-` as `_`; two names sharing a variable are refused). The token names nobody → [peers](@/docs/interop.md#obtaining-the-credential). Needs `a2a`. | — |
 | `--push-host` | none | Permits A2A push notifications to that exact host. Repeatable. Without one, push is not wired and the Agent Card advertises it as absent rather than claiming a capability nothing serves. | — |
 
-The repeatable flags take no environment variable; everything else in the
-table does. The witness flags are under [the audit](#taking-the-record-away).
+Use repeated `--mcp` flags for multiple tool servers. See [witness configuration](#taking-the-record-away) for export verification.
 
 ### Identity comes from the request, never from its body
 

@@ -73,6 +73,7 @@
     feature = "providers",
     feature = "witness-http",
     feature = "keyring-vault",
+    feature = "mcp-http",
 ))]
 mod resolver;
 #[cfg(any(
@@ -81,6 +82,7 @@ mod resolver;
     feature = "providers",
     feature = "witness-http",
     feature = "keyring-vault",
+    feature = "mcp-http",
 ))]
 pub(crate) use resolver::{Reach, guarded_client};
 // The pre-flight half, which only the two doors carrying a host allowlist ask

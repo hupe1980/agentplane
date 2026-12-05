@@ -700,14 +700,16 @@ refuses is a finding. With `--candidate`, every recorded permit is also
 evaluated against a second bundle and the report lists, per run, what it would
 newly deny and where it could not evaluate at all.
 
+A candidate that refuses a refund, a group member or its reversal reports the
+step and effect key under `newly_denied`. Each retry has its own effect key.
+An aborted group still records the calls that ran.
+
 What it reports as **not evaluable** rather than guessing:
 
 * a refusal — `PolicyDenied` names the action and resource, not the arguments,
   label and `mutates` a rule read, so a candidate cannot be said to permit it;
 * arguments sealed without a key ring, or erased;
-* a compensating effect (it never passed the gate), a member of a group that
-  did not commit (its reversals skipped the gate and nothing marks them), and
-  an effect of a durable wait's kind (`timer.sleep`, `event.await`), which a
+* an effect of a durable wait's kind (`timer.sleep`, `event.await`), which a
   skill may also use;
 * a step of a run whose steps ran more than one skill — the gate presents the
   acting skill's declaration, and only the admitted one's is recorded.
@@ -1546,7 +1548,7 @@ The practical shape of a rule set: permit by publisher, deny by digest for a
 revision you want to stop. The name stays in context for whoever reads the log,
 and authority never depends on it.
 
-[nist]: https://csrc.nist.gov/pubs/sp/800/207/a/final
+[nist]: https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-207A.pdf
 [spiffe]: https://spiffe.io/
 
 ### A resumed run meets the bundle it was admitted under
@@ -1757,6 +1759,13 @@ block field by field.
 
 No record, error or log line carries matched text. A refusal names the rule
 and a JSON pointer, and writes an object key any rule matches as `*`.
+
+A `tool.call` rule follows the reviewed tool across transports. On the way
+out it inspects the peer payload or MCP task input responses. On the way back
+it inspects a direct reply, an A2A task poll or cancellation reply, and an MCP
+task poll. Select `/value` in a task snapshot to inspect its result. A direct
+reply starts at the root. Try the actual wire boundary before rollout, for
+example `agentplane content check desk.yaml --at sink:a2a.peer/call < call.json`.
 
 **At a model sink, a rule also reads what a tool loop relays.** Each tool
 result a continuing call carries beside its prompt is judged by the sink's

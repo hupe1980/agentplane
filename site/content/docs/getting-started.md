@@ -1,31 +1,15 @@
 +++
 title = "Getting started"
-description = "Fifteen minutes from nothing to a run that survives a crash, replays exactly, and refuses to rewrite its own history."
+description = "Run an agent, recover after a crash and verify its journal."
 weight = 1
 
 [extra]
 group = "Start here"
 +++
 
-Fifteen minutes from nothing to a run that survives a crash, replays exactly, and
-refuses to rewrite its own history.
+Run the recovery example, then try a manifest or embed the runtime in your application. For Python, start with the [bindings guide](@/docs/python.md).
 
-Every snippet here is either lifted from a working example in `examples/` — which
-CI runs on every push — or from the crate's own compile-checked rustdoc. If one
-does not build, that is a bug worth reporting.
-
-Sections 2 and 3 are two doorways onto the same guarantees; the first needs no
-Rust at all. The
-[compatibility promise](@/docs/status.md#what-the-freeze-promises) attaches to
-the evidence both produce — the record, the export and the operator
-vocabulary — not to either doorway; Rust function signatures carry the ordinary
-pre-alpha risk.
-
----
-
-## 1. See it work first 👀 {#see-it-work-first}
-
-Before writing anything, run the thing that demonstrates the whole claim:
+## 1. Replay an interrupted run {#see-it-work-first}
 
 ```sh
 git clone https://github.com/hupe1980/agentplane
@@ -50,14 +34,7 @@ cargo run --example durable_pipeline
 5. all journals verify — no record was altered after the fact
 ```
 
-Read those five lines slowly, because they are the product:
-
-- **2** — replaying performed *nothing*. The counter did not move.
-- **3** — the crash resumed at stage 1. Stage 0 ran once across both attempts,
-  not twice.
-- **4** — a *different build* replaying an old journal is *quarantined*. It is
-  not silently accepted, and it is not a crash to recover from. Changing code and
-  crashing are different things, and only one of them is recoverable.
+The call counter stays at three during replay. After the simulated crash, recovery resumes at stage 1. Changing the workflow produces a different effect key, so the runtime quarantines the run.
 
 ## 2. An agent with no Rust 📄 {#an-agent-with-no-rust}
 
@@ -151,21 +128,27 @@ deployed. A grant naming a server nobody wired is **refused at build**:
 
 ```text
 agentplane: agent 'ticket-desk' declares `execution.kind: tool-calling` and grants
-tools on tickets, but nothing reaches them. Name the process that serves each
-one: `--mcp tickets=<command>` for an MCP server, or `--peer <name>=<url>` for
+tools on tickets, but nothing reaches them. Name the transport that serves each
+one: `--mcp tickets=<command-or-url>` for an MCP server, or `--peer <name>=<url>` for
 an A2A peer
 ```
 
-`--mcp` **runs a command**. Only argv can choose a server — a manifest, a model
-and an A2A peer cannot. The command is split on whitespace and no shell is
-involved: no globbing, no pipelines, no `$(...)`. Needs
-`--features cli,mcp-stdio`, or the `:full` image.
+An existing Streamable HTTP server can serve the same grant:
 
-**`:full` has no interpreter and no shell**, so the `npx`- and Python-based
-servers most of the MCP ecosystem publishes cannot run inside it — only a
-statically linked server binary mounted into the container can. Run the CLI on
-a host that has the runtime your server needs, or ship your MCP server as a
-static binary.
+```sh
+agentplane run examples/tool-calling.yaml --input '{"ticket":"T-1"}' \
+  --mcp tickets=https://tickets.internal/mcp
+```
+
+Set `AGENTPLANE_MCP_TOKEN_TICKETS` in the process environment when the server
+requires a bearer. Use HTTPS for credentials outside loopback. URLs accept a
+host and path. The client disables redirects and ambient proxies. The
+`:full` image includes this transport and needs no tool runtime installed.
+
+A command value starts a child process. Arguments split on whitespace and run
+directly without a shell. The child needs its runtime or a mounted static
+binary. Enable `cli,mcp-http` for remote servers or `cli,mcp-stdio` for child
+processes when compiling your own CLI.
 
 ### Hosting it, still without Rust
 
@@ -175,34 +158,20 @@ on, and the operator API — started from the same file.
 
 #### From nothing to a governed call {#zero-to-governed}
 
-**Six commands** take a machine with `git`, `docker` and `uv` to a framework's
-tool call that the plane admitted, journaled and answered, with no model key.
-Each line is one command, run in order from an empty directory:
+**Six commands** take an empty directory to a ticket created through the OpenAI Agents SDK. Install `git`, `docker` with Compose, `just` and `uv`. The client needs no model key.
 
 ```sh
 git clone --depth 1 https://github.com/hupe1980/agentplane
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/hupe1980/agentplane:full init --serve plane
-docker compose -f plane/compose.yaml up --wait
+docker build --build-arg "FEATURES=$(just --justfile agentplane/justfile --evaluate FULL_FEATURES)" -t agentplane:full agentplane
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" agentplane:full init --serve plane
+docker compose -f plane/compose.yaml -f agentplane/examples/frameworks/compose.tools.yaml up --build --wait
 export AGENTPLANE_TOKEN="$(cat plane/framework.token)"
-cd agentplane/examples/frameworks/pydantic-ai
-uv run --no-project --python 3.12 --with-requirements requirements.lock quickstart.py
+uv run --no-project --python 3.12 --with-requirements agentplane/examples/frameworks/openai-agents/requirements.lock agentplane/examples/frameworks/openai-agents/governed_call.py
 ```
 
-The last two run any of the quickstarts below; change the directory.
-`init --serve` writes seven files into `plane/`: the starter agent on the `fake`
-provider, the shipped policy, a token file with three freshly generated callers
-(`peer-1`, `framework-1`, `ops-1`), the framework caller's token alone, a
-generated Postgres password, the plane's connection string holding it
-(`store.env`), and a compose file that runs the plane against Postgres. The
-four secret files are mode 0600. It refuses if any of the seven exists, and
-removes what it wrote if it fails partway. Run it as the user the plane should
-run as: the container runs as the token file's owner, and `init --serve` refuses
-to write a plane that would run as root. The plane serves A2A on
-`127.0.0.1:8080`, MCP on `127.0.0.1:8081` and the operator API on
-`127.0.0.1:9090`; the token file is mounted as a secret, never passed in the
-environment, and no secret is on a command line. To serve other machines,
-publish `8080` and `8081` on an address they reach and set `--url` and
-`--mcp-allowed-host` to the names they use — the compose file says where.
+The client opens a support ticket, requests a priority the Cedar policy forbids, then requests a queue outside the manifest’s allowed values. Only the first call reaches the ticket server. The server keeps tickets in memory and listens on a private Compose network. Replace `openai-agents` with `langgraph` in the last command to repeat the walk with LangGraph.
+
+Run `docker compose -f plane/compose.yaml -f agentplane/examples/frameworks/compose.tools.yaml down` when finished. To try the summariser, start the generated base Compose file with its matching released image and run one of the `quickstart.py` clients below. The base starter uses a deterministic provider. Its three listeners bind to loopback and its generated token and store credential files have mode 0600.
 
 | Framework | Door | Quickstart |
 |---|---|---|
@@ -381,7 +350,7 @@ agentplane history run_01… --store runs.redb             # its journal, record
 
 A run that calls an A2A peer (`--peer`) also needs `--acting-as <subject>`: a
 peer call is made on somebody's behalf, and the flag names whose. `--peer`
-needs the `a2a` feature, and `--mcp` needs `mcp-stdio` →
+needs the `a2a` feature, and `--mcp` needs `mcp-stdio` for commands or `mcp-http` for URLs →
 [which verb needs which feature](@/docs/operations.md#cli-features).
 
 Keys come from the environment (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
@@ -502,7 +471,7 @@ cargo add agentplane --features postgres,http,mcp,providers,bedrock,media,cedar,
 | `dev` | `agentplane dev`: a page on your own machine for trying an agent — loopback only, behind a per-process token, over a scratch store. In no published image |
 | `witness-http` | submit checkpoints to a real witness over C2SP `tlog-witness`, and read back what it holds — the half that gives the split-view guarantee a counterparty. Included in `cli`, because the deletion check needs a checkpoint from outside the store |
 | `opendal` | content-addressed blob storage on S3, GCS, Azure or a filesystem — where bytes too large for the journal go |
-| `keyring` | envelope encryption for payload bytes, and the cryptographic erasure it makes provable — destroying a key erases every copy, including backups |
+| `keyring` | envelope encryption for payload bytes, and the cryptographic erasure it makes provable — an embedded runtime can make sealed backups unreadable by destroying the last recoverable copy of their key |
 | `keyring-vault` | a key ring that is somebody else: HashiCorp Vault's transit engine over its HTTP API, so the wrapping key never leaves Vault |
 | `fake-model` | a model provider with no model behind it: deterministic answers, real usage figures. What makes `provider: fake` run without a key or a network; `cli` includes it |
 | `testkit` | fault injection, store conformance, a stub signer that proves nothing, and the plaintext-loopback exceptions. **Never in a shipped build** — no feature a release enables pulls it in, and a guard holds that |

@@ -2288,26 +2288,34 @@ fn only_the_sealed_accessor_reads_the_raw_blob_store() {
     );
 }
 
-/// Every outbound client in the crate is built by `netguard::guarded_client`.
-///
-/// The constructor carries three settings that are not independent — a custom
-/// resolver, `no_proxy`, and `redirect::none` — and a client that sets two of
-/// them looks guarded and is not. Nothing downstream can observe the
-/// difference: the address a client must not reach is one no test can make DNS
-/// answer with on demand, and a proxy taken from the environment changes which
-/// host is resolved at all.
-///
-/// So the rule is checked by counting constructions rather than by reading the
-/// module doc that states it. That doc used to carry a *prose count* of the
-/// doors — it said two while a third stood open, and later three while six
-/// more had appeared, each following redirects and each honouring
-/// `HTTPS_PROXY`.
-///
-/// One exception, named here rather than left to a comment:
-/// [`media`](agentplane::media) resolves a URL itself and pins the connection
-/// to the addresses it judged, using `resolve` — which `reqwest` applies
-/// *over* a custom resolver rather than through it, so the two cannot be
-/// combined.
+fn reviewed_mcp_transport(file: &str, src: &str) -> bool {
+    let count = src.matches("StreamableHttpClientTransport::").count();
+    if file != "src/tools/mcp.rs" {
+        return count == 0;
+    }
+    count == 1
+        && src.contains(
+            "let client = crate::netguard::guarded_client(crate::netguard::Reach::Configured)",
+        )
+        && src.contains("StreamableHttpClientTransport::with_client(client, config)")
+}
+
+#[test]
+fn the_mcp_guard_rejects_an_unreviewed_transport() {
+    for constructor in [
+        "from_uri(url)",
+        "from_config(config)",
+        "with_client(client, config)",
+    ] {
+        let src = format!("StreamableHttpClientTransport::{constructor}");
+        for file in ["src/tools/mcp.rs", "src/other.rs"] {
+            assert!(!reviewed_mcp_transport(file, &src));
+        }
+    }
+}
+
+/// Outbound clients share the DNS, proxy and redirect policy. Media handles
+/// DNS itself so it can pin each connection to the addresses it checked.
 #[test]
 fn every_outbound_client_is_guarded() {
     /// The file that may build a client by hand, and why.
@@ -2326,10 +2334,11 @@ fn every_outbound_client_is_guarded() {
 
     let mut unguarded = Vec::new();
     for file in walk("src") {
-        let src = read(&file);
-        let hand_rolled = code_only(&src)
-            .matches("reqwest::Client::builder()")
-            .count();
+        let src = code_only(&read(&file));
+        if !reviewed_mcp_transport(&file, &src) {
+            unguarded.push(format!("{file}: unreviewed HTTP MCP client"));
+        }
+        let hand_rolled = src.matches("reqwest::Client::builder()").count();
         if hand_rolled == 0 {
             continue;
         }

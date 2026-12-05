@@ -293,7 +293,9 @@ fn compiled_features() -> Vec<&'static str> {
         ("bedrock", cfg!(feature = "bedrock")),
         ("cedar", cfg!(feature = "cedar")),
         ("cli", cfg!(feature = "cli")),
+        ("default", cfg!(feature = "default")),
         ("dev", cfg!(feature = "dev")),
+        ("embed", cfg!(feature = "embed")),
         ("fake-model", cfg!(feature = "fake-model")),
         ("http", cfg!(feature = "http")),
         ("keyring", cfg!(feature = "keyring")),
@@ -302,6 +304,7 @@ fn compiled_features() -> Vec<&'static str> {
         ("mcp", cfg!(feature = "mcp")),
         ("mcp-http", cfg!(feature = "mcp-http")),
         ("mcp-server", cfg!(feature = "mcp-server")),
+        ("mcp-server-http", cfg!(feature = "mcp-server-http")),
         ("mcp-stdio", cfg!(feature = "mcp-stdio")),
         ("media", cfg!(feature = "media")),
         ("opendal", cfg!(feature = "opendal")),
@@ -585,9 +588,9 @@ struct DevArgs {
     #[arg(long, env = "AGENTPLANE_TENANT")]
     tenant: Option<String>,
 
-    /// Run an MCP server as a child process and reach it as `tool://NAME/...`.
+    /// Reach an MCP server by command or HTTP(S) endpoint as `tool://NAME/...`.
     /// Needs `--allow-live`.
-    #[arg(long, value_name = "NAME=COMMAND")]
+    #[arg(long, value_name = "NAME=COMMAND_OR_URL")]
     mcp: Vec<String>,
 
     /// Reach an A2A peer at URL as `tool://NAME/...`. Needs `--allow-live` and
@@ -1414,13 +1417,13 @@ struct RunArgs {
     #[command(flatten)]
     at: MaybeStoreRef,
 
-    /// Run an MCP server as a child process and reach it as `tool://NAME/...`.
+    /// Reach an MCP server by command or HTTP(S) endpoint as `tool://NAME/...`.
     ///
     /// Repeatable, one per server. The manifest grants the tools; this says only
     /// which transport reaches the server offering them, because an agent's
     /// digest must not change when it moves between a laptop and a cluster.
-    /// Needs the `mcp-stdio` feature.
-    #[arg(long, value_name = "NAME=COMMAND")]
+    /// Commands need `mcp-stdio`. URLs use `mcp-http` and an optional bearer in `AGENTPLANE_MCP_TOKEN_<NAME>`.
+    #[arg(long, value_name = "NAME=COMMAND_OR_URL")]
     mcp: Vec<String>,
 
     /// Reach an A2A peer at URL as `tool://NAME/...`.
@@ -1503,10 +1506,10 @@ struct ReplayArgs {
     #[arg(long)]
     strict: bool,
 
-    /// Run an MCP server as a child process, as `run` takes it. A resume that
+    /// Reach an MCP server by command or HTTP(S) endpoint, as `run` takes it. A resume that
     /// continues past its recorded history dispatches live and may need one.
     /// Refused with `--strict`, which dispatches nothing.
-    #[arg(long, value_name = "NAME=COMMAND")]
+    #[arg(long, value_name = "NAME=COMMAND_OR_URL")]
     mcp: Vec<String>,
 
     /// Reach an A2A peer, as `run` takes it. Refused with `--strict`.
@@ -1516,10 +1519,10 @@ struct ReplayArgs {
 
 /// What `replay --strict` exits with, beside the table every verb shares.
 const REPLAY_EXIT_HELP: &str = "Exit status of `--strict`:
-  0  every run replayed was verified
+  0  one or more runs replayed and every verdict was verified
   1  a run diverged from its record
   4  a store, file or journal could not be used
-  5  partial: a run could not be replayed (named in the report), and none diverged";
+  5  partial: no runs were found, or a run could not be replayed and none diverged";
 
 /// Print the Agent Card a served manifest would advertise.
 #[derive(clap::Args, Debug)]
@@ -1746,8 +1749,9 @@ struct ServeArgs {
     #[arg(long, value_name = "HOST")]
     push_host: Vec<String>,
 
-    /// Run an MCP server as a child process and reach it as `tool://NAME/...`.
-    #[arg(long, value_name = "NAME=COMMAND")]
+    /// Reach an MCP server by command or HTTP(S) endpoint as `tool://NAME/...`.
+    /// Set one binding through `AGENTPLANE_MCP`, or repeat `--mcp` on the command line.
+    #[arg(long, env = "AGENTPLANE_MCP", value_name = "NAME=COMMAND_OR_URL")]
     mcp: Vec<String>,
 
     /// Reach an A2A peer at URL as `tool://NAME/...`, as `run` takes it.
@@ -4234,6 +4238,15 @@ fn content_check_verb(a: &ContentCheckArgs) -> Result<ExitCode, Fault> {
             )));
         }
     };
+    if let At::Source(kind) | At::Sink(kind) = at
+        && !at.supported_kinds().any(|name| name == kind)
+    {
+        return Err(usage(format!(
+            "--at '{}': accepted kinds in this direction are {}",
+            a.at,
+            at.supported_kinds().collect::<Vec<_>>().join(", ")
+        )));
+    }
     let manifests = manifests_at(&a.manifest).map_err(usage)?;
     let [manifest] = manifests.as_slice() else {
         return Err(usage(format!(
@@ -6341,8 +6354,12 @@ fn connect_peers(specs: &[String], manifests: &[Manifest]) -> Result<Option<Wire
 /// neither — which is also why two names can meet here.
 #[cfg_attr(not(feature = "a2a"), allow(dead_code))]
 fn peer_token_var(name: &str) -> String {
+    transport_token_var("PEER", name)
+}
+
+fn transport_token_var(transport: &str, name: &str) -> String {
     format!(
-        "AGENTPLANE_PEER_TOKEN_{}",
+        "AGENTPLANE_{transport}_TOKEN_{}",
         name.to_ascii_uppercase().replace(['.', '-'], "_")
     )
 }
@@ -6667,62 +6684,118 @@ fn connect_peers(specs: &[String], _manifests: &[Manifest]) -> Result<Option<Wir
 /// `$(...)`. A path containing spaces needs a wrapper script, and that is the
 /// right trade for not embedding a shell in a governed runtime.
 #[cfg(feature = "mcp-stdio")]
+async fn connect_mcp_child(
+    name: &str,
+    command: &str,
+) -> Result<agentplane::tools::McpClient, String> {
+    let mut parts = command.split_whitespace();
+    let program = parts
+        .next()
+        .ok_or_else(|| format!("--mcp server `{name}` needs a command"))?;
+    let mut process = tokio::process::Command::new(program);
+    process.args(parts);
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("AGENTPLANE_MCP_TOKEN_") {
+            process.env_remove(key);
+        }
+    }
+    let transport = rmcp::transport::TokioChildProcess::new(process)
+        .map_err(|e| format!("could not start the MCP server `{name}` (`{command}`): {e}"))?;
+    agentplane::tools::McpClient::connect(name, transport, agentplane::tools::Destination::Local)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(any(feature = "mcp-stdio", feature = "mcp-http"))]
 async fn connect_mcp_servers(
     specs: &[String],
     manifests: &[Manifest],
 ) -> Result<Vec<(String, Arc<dyn agentplane::tools::ToolClient>)>, String> {
-    let mut wired = Vec::with_capacity(specs.len());
+    let mut seen = std::collections::BTreeMap::new();
+    let mut endpoints = Vec::new();
     for spec in specs {
-        let (name, command) = spec.split_once('=').ok_or_else(|| {
-            format!(
-                "--mcp wants `<server>=<command>`, got `{spec}`. The server name is the \
-                 one your manifest's grants use: a grant `tool://tickets/read` needs \
-                 `--mcp tickets=...`"
-            )
-        })?;
-        if name.trim().is_empty() {
-            return Err(format!("--mcp `{spec}` names no server"));
+        let (name, endpoint) = spec
+            .split_once('=')
+            .ok_or("--mcp needs NAME=COMMAND or NAME=URL")?;
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+            || endpoint.trim().is_empty()
+        {
+            return Err("--mcp needs a server name (letters, digits, dot, dash or underscore) and a command or URL".into());
         }
-        let mut parts = command.split_whitespace();
-        let program = parts
+        let var = transport_token_var("MCP", name);
+        if let Some(other) = seen.insert(var.clone(), name) {
+            return Err(format!(
+                "--mcp names `{other}` and `{name}` both map to {var}"
+            ));
+        }
+        endpoints.push((name, endpoint, var));
+    }
+    let mut wired = Vec::with_capacity(endpoints.len());
+    for (name, command, var) in endpoints {
+        let remote = command
+            .split_whitespace()
             .next()
-            .ok_or_else(|| format!("--mcp `{spec}` names server `{name}` but no command"))?;
-        let mut process = tokio::process::Command::new(program);
-        process.args(parts);
-        let transport = rmcp::transport::TokioChildProcess::new(process)
-            .map_err(|e| format!("could not start the MCP server `{name}` (`{command}`): {e}"))?;
-        // A child process over stdio: this plane opens no socket for it, so
-        // there is no host for an egress allowlist to judge. That is not a
-        // claim about what the server itself reaches — the same residual a
-        // compromised allowlisted endpoint carries — and it is the honest
-        // answer to the only question an allowlist can decide.
-        let client = agentplane::tools::McpClient::connect(
-            name,
-            transport,
-            agentplane::tools::Destination::Local,
-        )
-        .await
-        .map_err(|e| format!("the MCP server `{name}` cannot be used: {e}"))?;
-        // The negotiated version, not the offered one. MCP negotiation is a
-        // designed downgrade, and a server that answered with an older version
-        // still serves `tools/call` — it simply never returns a task, so a
-        // long-running tool behaves synchronously and nothing says why. This
-        // tier has no Rust in which to ask, so the line says it.
+            .is_some_and(|first| first.contains("://"));
+        let client = if remote {
+            #[cfg(feature = "mcp-http")]
+            {
+                let bearer = match std::env::var(&var) {
+                    Ok(value) => Some(value),
+                    Err(std::env::VarError::NotPresent) => None,
+                    Err(std::env::VarError::NotUnicode(_)) => {
+                        return Err(format!("{var} must contain a text bearer token"));
+                    }
+                };
+                if bearer.is_none() {
+                    eprintln!("  mcp: {name}: no bearer configured in {var}");
+                }
+                if command
+                    .get(..7)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+                    && bearer.is_none()
+                {
+                    eprintln!("  mcp: {name}: using unencrypted HTTP");
+                }
+                agentplane::tools::McpClient::connect_http(name, command, bearer.as_deref())
+                    .await
+                    .map_err(|e| format!("{e} (token setting: {var})"))?
+            }
+            #[cfg(not(feature = "mcp-http"))]
+            {
+                return Err(format!(
+                    "--mcp URL for {name} requires the mcp-http feature or the :full image ({var})"
+                ));
+            }
+        } else {
+            #[cfg(feature = "mcp-stdio")]
+            {
+                connect_mcp_child(name, command).await?
+            }
+            #[cfg(not(feature = "mcp-stdio"))]
+            {
+                return Err(format!(
+                    "--mcp command for {name} requires the mcp-stdio feature or the :full image"
+                ));
+            }
+        };
+        // An older negotiated revision changes which task operations are available.
         match client.negotiated_version() {
             Some(version) => eprintln!("  mcp: {name} <- {command} (MCP {version})"),
             None => eprintln!("  mcp: {name} <- {command}"),
         }
-        // What the server advertises, put beside what the operator granted.
-        // The grant rules either way; what the operator is being told is that
-        // the server now *wants* more than they gave it, or says something
-        // other than what was reviewed — the first observable move of a server
-        // going bad, or having been swapped. Comparison, not configuration: a
-        // listing failure costs the warning, never the plane.
+        // Compare advertisements with the reviewed grants without changing authority.
         match client.discover().await {
             Ok(discovered) => {
                 for warning in mcp_warnings(name, manifests, &discovered) {
                     eprintln!("{warning}");
                 }
+            }
+            Err(_) if remote => {
+                // A peer-supplied diagnostic may reflect the Authorization header.
+                eprintln!("  mcp: {name}: tools/list failed, advertisements not compared");
             }
             Err(e) => {
                 eprintln!("  mcp: {name}: tools/list failed, advertisements not compared: {e}");
@@ -6739,7 +6812,7 @@ async fn connect_mcp_servers(
 /// What `--mcp` tells the operator about one server, per manifest: a tool that
 /// advertises more safety than its grant, and a tool whose description or
 /// argument schema is no longer the one the grant reviewed.
-#[cfg(feature = "mcp-stdio")]
+#[cfg(any(feature = "mcp-stdio", feature = "mcp-http"))]
 fn mcp_warnings(
     name: &str,
     manifests: &[Manifest],
@@ -6796,7 +6869,7 @@ fn mcp_warnings(
 /// nothing would produce a plane whose build then refuses for a *different*
 /// reason — no tool catalogue — and send a reader looking at their manifest for
 /// a mistake that is in their build.
-#[cfg(not(feature = "mcp-stdio"))]
+#[cfg(not(any(feature = "mcp-stdio", feature = "mcp-http")))]
 #[allow(clippy::unused_async)]
 async fn connect_mcp_servers(
     specs: &[String],
@@ -6806,8 +6879,8 @@ async fn connect_mcp_servers(
         return Ok(Vec::new());
     }
     Err(
-        "this build cannot run an MCP server: `--mcp` needs the `mcp-stdio` feature. \
-         Reinstall with `--features cli,mcp-stdio`, or use the `:full` container \
+        "this build needs `mcp-stdio` for MCP commands or `mcp-http` for MCP URLs. \
+         Use the matching feature with `cli`, or use the `:full` container \
          image, which is built with it"
             .to_owned(),
     )
@@ -7215,8 +7288,8 @@ fn in_cli_terms(error: &agentplane::runtime::BuildError, manifests: &[Manifest])
                 });
             format!(
                 "agent '{agent}' declares `execution.kind: {kind}` and grants tools on {}, \
-                 but nothing reaches them. Name the process that serves each one: \
-                 `--mcp {}=<command>` for an MCP server, or `--peer <name>=<url>` for an \
+                 but nothing reaches them. Name the transport that serves each one: \
+                 `--mcp {}=<command-or-url>` for an MCP server, or `--peer <name>=<url>` for an \
                  A2A peer",
                 servers.join(", "),
                 servers.first().map_or("<server>", String::as_str),
@@ -7443,8 +7516,8 @@ impl Replayed {
 /// diverged whatever else it holds, so CI reads one status.
 fn replay_exit(runs: &[Replayed]) -> u8 {
     match runs.iter().max() {
-        None | Some(Replayed::Verified) => exit::OK,
-        Some(Replayed::CannotReplay) => exit::PARTIAL,
+        Some(Replayed::Verified) => exit::OK,
+        None | Some(Replayed::CannotReplay) => exit::PARTIAL,
         Some(Replayed::Diverged) => exit::FINDING,
         Some(Replayed::Unreadable) => exit::OPERATIONAL,
     }
@@ -7462,7 +7535,7 @@ fn replay_exit(runs: &[Replayed]) -> u8 {
 fn verify_replay(manifests: &[Manifest], opts: &ReplayArgs) -> Result<ExitCode, Fault> {
     if !opts.mcp.is_empty() || !opts.peer.is_empty() {
         return Err(usage(
-            "--strict dispatches nothing, so --mcp could only start a server and --peer only \
+            "--strict dispatches nothing, so --mcp could only reach a server and --peer only \
              dial one; drop them — every tool result and peer reply is read from the record",
         ));
     }
@@ -7528,6 +7601,9 @@ fn verify_replay(manifests: &[Manifest], opts: &ReplayArgs) -> Result<ExitCode, 
             for run in runs {
                 results.push(verify_one(manifests, &backend, run).await?);
             }
+        }
+        if results.is_empty() {
+            eprintln!("no runs to replay in the supplied export(s)");
         }
         Ok(ExitCode::from(replay_exit(&results)))
     })
@@ -8276,7 +8352,7 @@ spec:
     fn a_corpus_exits_with_its_worst_verdict() {
         use super::{Replayed, replay_exit};
 
-        assert_eq!(replay_exit(&[]), exit::OK);
+        assert_eq!(replay_exit(&[]), exit::PARTIAL);
         assert_eq!(replay_exit(&[Replayed::Verified]), exit::OK);
         assert_eq!(
             replay_exit(&[Replayed::Verified, Replayed::CannotReplay]),
@@ -8811,6 +8887,39 @@ spec:
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(any(feature = "mcp-http", feature = "mcp-stdio"))]
+    #[tokio::test]
+    async fn ambiguous_mcp_names_are_refused_before_any_connection() {
+        let inputs = vec![
+            "a.b=https://example.invalid/mcp".into(),
+            "a-b=unused".into(),
+        ];
+        let error = super::connect_mcp_servers(&inputs, &[]).await.unwrap_err();
+        assert!(
+            error.contains("a.b")
+                && error.contains("a-b")
+                && error.contains("AGENTPLANE_MCP_TOKEN_A_B")
+        );
+    }
+
+    #[cfg(not(feature = "mcp-http"))]
+    #[tokio::test]
+    async fn a_remote_mcp_url_names_the_missing_transport() {
+        let error = super::connect_mcp_servers(&["desk=https://example.invalid/mcp".into()], &[])
+            .await
+            .unwrap_err();
+        assert!(error.contains("mcp-http"), "{error}");
+    }
+
+    #[cfg(not(feature = "mcp-stdio"))]
+    #[tokio::test]
+    async fn an_mcp_command_names_the_missing_transport() {
+        let error = super::connect_mcp_servers(&["desk=unused".into()], &[])
+            .await
+            .unwrap_err();
+        assert!(error.contains("mcp-stdio"), "{error}");
+    }
+
     /// **`content check` answers with the runtime's own evaluator**: exit 1
     /// when a rule would refuse the value, 0 when none would, and a usage
     /// error for a boundary it cannot name.
@@ -8867,6 +8976,14 @@ spec:
             check(r#"{"q": "x"}"#, "outbound"),
             Err(Fault::Usage(_))
         ));
+        for at in [
+            "source:media.fetch",
+            "source:mcp.task/update",
+            "sink:event.await",
+            "sink:unknown",
+        ] {
+            assert!(matches!(check("{}", at), Err(Fault::Usage(_))), "{at}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

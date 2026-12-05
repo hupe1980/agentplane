@@ -11,6 +11,7 @@ Everything this runtime calls that it does not own. The rule is the same at
 every boundary: the far side is untrusted, the destination is declared, and what
 comes back is labelled.
 
+
 ## Calling a model
 
 A completion is an effect like any other — journaled once, replayed from the
@@ -249,6 +250,12 @@ plane depends on carries the specification's window, and a *revision* this plane
 serves is a promise about this crate's own releases.
 
 ### MCP, context and tools (`mcp`)
+
+Wire a remote server with `--mcp NAME=https://host/path`. Set
+`AGENTPLANE_MCP_TOKEN_<NAME>` if it requires a bearer. The host is the
+egress destination. The client follows no redirects. If a legacy session
+expires during a mutation, check the outcome before reconnecting. The SDK
+limits each JSON response and each SSE event to 16 MiB.
 
 `McpClient` is a host, not only a tool transport. It uses one explicit
 `host_info()` capability profile: Tasks are negotiated; elicitation, sampling,
@@ -901,11 +908,9 @@ here and would not be for the refused kinds above.
 
 #### Frameworks {#frameworks}
 
-Each framework below reaches the served starter through its own client, with a
-static bearer header and nothing of this project imported; the quickstarts are
-in `examples/frameworks/`,
-walked by [getting started](@/docs/getting-started.md#zero-to-governed), and
-run against the `:full` image built from every push to `main` (`just frameworks`).
+The OpenAI Agents SDK and LangGraph clients can call `tickets.open` on a running plane. A refusal reaches the client as a tool error. A new call without an idempotency key starts another run. To replay this example offline, export with `--outcome succeeded --outcome failed` to include the refused runs. Sealed payloads require the corresponding keys. [Ticket walkthrough](@/docs/getting-started.md#zero-to-governed)
+
+All five clients below also run against the summariser starter. Their dependencies are pinned in `examples/frameworks/`. Run `just frameworks` to check the packaged image.
 
 | Framework (pinned) | MCP client | `mcp` (locked) | Revision negotiated | A2A client |
 |---|---|---|---|---|
@@ -927,21 +932,11 @@ not end in `/a2a`, naming the URL to pass instead.
 
 ### Model providers (`providers`, `bedrock`)
 
-The `providers` feature ships four HTTP drivers: Anthropic Messages, OpenAI
-**Responses** — Responses rather than Chat Completions because it is the current
-primitive and reports both usage and completeness directly — Google Gemini
-`generateContent`, and a `chat-completions` driver for the OpenAI-compatible
-wire every self-hosted server speaks. The separate `bedrock` feature ships
-Amazon Bedrock Runtime Converse through the AWS SDK; separate gating avoids
-imposing its dependency graph on the HTTP drivers.
+Enable `providers` for Anthropic Messages, OpenAI Responses, Gemini `generateContent` or endpoints compatible with OpenAI Chat Completions. Enable `bedrock` for Amazon Bedrock Runtime Converse through the AWS SDK.
 
-Three of the four carry provider-owned continuation state (OpenAI's encrypted
-reasoning items, Anthropic's signed thinking blocks, Gemini's thought
-signatures), and all three keep it the same way: **the provider's own turn,
-verbatim and opaque**, because that is what the next request has to return.
+For a continuation, the driver returns the provider’s previous turn verbatim, including OpenAI’s encrypted reasoning items, Anthropic’s signed thinking blocks or Gemini’s thought signatures.
 
-Status classification is shared between them, in `model::wire`, because it is
-doctrine rather than vendor detail:
+The HTTP drivers use the same metering rules.
 
 | Response | Metered |
 |---|---|
@@ -949,19 +944,9 @@ doctrine rather than vendor detail:
 | `5xx` | *unknown* — see below |
 | a generated refusal, or an answer with no text | **yes** |
 
-A refusal *before* generating costs nothing; a refusal *after* costs whatever it
-took to decide. A budget that cannot tell them apart under-counts exactly when a
-model is being difficult.
+A generated refusal consumes the reported usage. A transport failure before generation consumes none.
 
-Details worth stating:
-
-* **There is no stale universal model-profile boolean.** Provider SDKs expose
-  model profiles, native web/code/MCP tools, tool search, caching and compaction,
-  but those features do not share execution, billing or replay semantics.
-  Portable capabilities such as tools, schema mode, continuation and streaming
-  are typed here; provider-specific capabilities remain explicit provider
-  configuration. Provider-native tools are not represented as ordinary
-  `ToolDeclaration`s because they execute outside the plane's tool sink.
+* Configure provider-native tools through the provider. They execute outside the plane’s tool sink. Use a governed tool declaration when the plane must enforce a grant and journal the effect.
 * **Deferred tool search is not authority discovery.** Current OpenAI and
   Anthropic models can search thousands of deferred tools, which improves token
   cost. Letting that search load executable authority would bypass exact

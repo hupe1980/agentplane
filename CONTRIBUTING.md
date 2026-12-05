@@ -22,9 +22,16 @@ pipeline is right and you find out late; the justfile exists so they cannot, and
 a guard in `tests/guards/docs.rs` holds every recipe the workflows invoke to
 either `just ci` or a named exemption.
 
-Features are specified with [GitHub Spec Kit](https://github.com/github/spec-kit)
-before they are built. Those working files are not published; every behaviour
-they ask for is a test, and the tests are what `just ci` runs.
+Run `just python-bindings 3.10` to build the Python wheel and source distribution, install each outside the checkout, and check its public types. Qualified artifacts are written to `target/python-bindings-dist/` and are downloadable from each successful Python CI job. To choose another directory, run `python3 tools/python-bindings.py --python 3.10 --out-dir PATH`. Use `just python-bindings-audit` to scan the binding’s dependency lock.
+
+For feature work, use Spec Kit with the Codex integration and ThreatSpec. The commands below use Specify CLI 1.4.8. On a fresh checkout, initialize the project and install the extension.
+
+```sh
+specify init --here --integration codex
+specify extension add threatspec --from https://github.com/hupe1980/spec-kit-threatspec/archive/refs/tags/v0.4.3.zip
+```
+
+On an initialized checkout, use `specify integration install codex` and `specify integration use codex` to activate Codex. The local planning artifacts are gitignored. Run Spec Kit Analyze after generating tasks and ThreatSpec convergence against the implementation. [Spec Kit](https://github.com/github/spec-kit) · [ThreatSpec](https://github.com/hupe1980/spec-kit-threatspec)
 
 **What `just ci` leaves out.** `just mutants` and `just specs` are slow and run
 as their own CI jobs. `just test-postgres` needs a PostgreSQL container and runs
@@ -46,10 +53,12 @@ exemption list, each with its reason, is `OWN_JOB` in `tests/guards/docs.rs`.
 | `just test-live` | seconds, and real money | after touching a model driver or a schema this crate sends |
 
 `just audit` needs `cargo-audit` (`cargo install cargo-audit`, or
-`brew install cargo-audit`). It is in `just ci` rather than the release gate
-because an advisory published this morning is a fact about today's tree, and
-because every other assurance layer here governs code this crate wrote rather
-than code it links.
+`brew install cargo-audit`). Run it on the candidate lockfile. Inspect a finding with
+`cargo tree --locked --all-features -i <crate>` and verify the updated graph with
+`just ci` and the MSRV job. Tag builds repeat the warning-denying audit, then
+confirm every locked registry version, checksum and yank status against the public
+index. Missing index data or a changed tag lockfile stops publication. Retry
+a source outage against the same commit once the source is available.
 
 `just site-check` needs [zola](https://www.getzola.org) (`brew install zola`),
 pinned in CI to the version the docs site deploys with — a heading's generated
@@ -113,44 +122,26 @@ It lists rather than judges — a parameter count parsed out of Rust by regex
 would be a check that answers wrongly — so `--verify` what it names. It reads
 signature *spans*, not `fn` lines, so a parameter on a line of its own is seen.
 
-`just anchors` runs the cheap half of that constantly: a text-only pass proving
-every mutation's anchor still appears exactly once in the code it names — the
-code a mutation points at moves in routine refactors, and a drifted anchor
-leaves its guarantee silently unverified. And it **refuses to answer** (exit 2)
-while a sweep is running, because a sweep holds one file mutated at a time and
-every anchor result in that window is false. A checker that answers wrongly is
-worse than one that declines.
+`just anchors` checks that each mutation matches its source exactly once. It exits 2 during an active sweep. Use `--verify` to run a mutation’s named test.
 
-**The first example must still build.** `just doc-examples` assembles the
-getting-started skill and wiring into a fresh crate and runs it, because
-`cargo test --doc` only covers rustdoc inside `src/`, not the markdown a
-newcomer actually copies. It is part of `just ci`, so
-renaming a public item breaks it immediately rather than at somebody's first
-five minutes with the crate.
+**Examples and docs.** Run `just doc-examples` after changing the getting-started guide. It compiles and runs the example in a fresh crate. Update the relevant page in `site/content/docs/` when behavior changes.
 
-**A doc update if you changed behaviour.** `site/content/docs/` is kept level
-with the code — it is the published documentation, not a copy of it.
-A design document that does not update on contact is decoration.
-
-**A changelog entry, in the same change.** `CHANGELOG.md`'s contract is that it
-is written for somebody who already depends on a version, so an entry is only
-true if it sits under the version that shipped the code. Written a cycle later
-it lands under the *next* heading and tells every reader on the release that
-actually has the feature that they do not. No check catches this: whether an
-entry describes this release's work or the last one's is not a question a test
-can ask, which makes writing it beside the change the only control there is.
+**Changelog.** Add user-visible changes under the candidate version in `CHANGELOG.md`. For a breaking change, state what users need to do.
 
 ## 📦 Releases
 
-Breaking changes ride a release train: they are batched into the next release
-rather than shipped one at a time. Every **BREAKING** entry in `CHANGELOG.md`
-says what a dependent has to do. Until the format freezes, a hard cut is allowed
-and preferred to a compatibility shim.
+Tag a commit with `v<version>` after `just ci-full` passes. The release workflow publishes the crate, CLI archives, Homebrew formula, signed images and Python distributions. Both registries trust `hupe1980/agentplane` and `release.yml`. The crate uses the tag-restricted `crates-io` environment and Python uses `pypi`.
 
-A `v<version>` tag on a gated commit cuts one: the crate, the GitHub release
-with prebuilt binaries for macOS and Linux, the formula in
-`hupe1980/homebrew-tap` and the signed images. `.github/workflows/release.yml`
-names the one-time owner setup beside the job that needs it.
+### Recover a Python upload
+
+If a PyPI upload stops partway through, rerun **prepare-pypi** in the original Release run. With the GitHub CLI, use its numeric job ID.
+
+```sh
+gh run view "$RUN_ID" --json jobs --jq '.jobs[] | select(.name == "prepare-pypi") | .databaseId'
+gh run rerun --job "$PREPARE_JOB_ID"
+```
+
+Preparation checks the tag and compares the original four wheels and source archive with PyPI by filename and SHA-256. It stages the missing files. If all five match, the upload job is skipped. **verify-pypi** checks the resulting release. A yanked file, a different digest or an unexpected file blocks the handoff. If the original workflow artifacts have expired, use a new version for a new build.
 
 ## 🚫 Things that will be pushed back on
 

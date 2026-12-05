@@ -202,6 +202,63 @@ pub enum At<'a> {
     Carried(&'a str),
 }
 
+const TOOL_SINKS: &[&str] = &["tool.call", "a2a.peer/call", "mcp.task/update"];
+const TOOL_SOURCES: &[&str] = &[
+    "tool.call",
+    "a2a.peer/call",
+    "a2a.task/get",
+    "a2a.task/cancel",
+    "mcp.task/get",
+];
+
+impl At<'_> {
+    /// Concrete effect kinds at this position for a reviewed boundary.
+    fn kinds(self, boundary: Boundary) -> &'static [&'static str] {
+        let sink = matches!(self, Self::Sink(_) | Self::Carried(_));
+        if self == Self::Admission
+            || (sink && !boundary.is_sink())
+            || (!sink && !boundary.is_source())
+        {
+            return &[];
+        }
+        match boundary {
+            Boundary::ToolCall if sink => TOOL_SINKS,
+            Boundary::ToolCall => TOOL_SOURCES,
+            Boundary::ModelComplete => &["model.complete"],
+            Boundary::EventAwait => &["event.await"],
+            Boundary::MediaFetch => &["media.fetch"],
+            Boundary::MemoryRecall => &["memory.recall"],
+        }
+    }
+
+    /// The concrete names accepted by an offline check in this direction.
+    pub fn supported_kinds(self) -> impl Iterator<Item = &'static str> {
+        use Boundary::{EventAwait, MediaFetch, MemoryRecall, ModelComplete, ToolCall};
+        [
+            ModelComplete,
+            ToolCall,
+            EventAwait,
+            MediaFetch,
+            MemoryRecall,
+        ]
+        .into_iter()
+        .flat_map(move |boundary| self.kinds(boundary).iter().copied())
+    }
+}
+
+impl Positions {
+    fn includes(&self, at: At<'_>) -> bool {
+        let (boundaries, kind) = match at {
+            At::Admission => return self.admission,
+            At::Sink(kind) | At::Carried(kind) => (&self.sinks, kind),
+            At::Source(kind) => (&self.sources, kind),
+        };
+        boundaries
+            .iter()
+            .any(|&boundary| at.kinds(boundary).contains(&kind))
+    }
+}
+
 /// Where a rule matched. The pointer names an object key any applying rule
 /// matches as `*`, because a key can be the secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -295,11 +352,7 @@ impl Content {
 
     /// The checks that apply at this boundary, in declaration order.
     pub fn checks_at<'a>(&'a self, at: At<'a>) -> impl Iterator<Item = &'a ContentCheck> + 'a {
-        self.checks.iter().filter(move |c| match at {
-            At::Admission => false,
-            At::Source(kind) => c.at.sources.iter().any(|b| b.kind() == kind),
-            At::Sink(kind) | At::Carried(kind) => c.at.sinks.iter().any(|b| b.kind() == kind),
-        })
+        self.checks.iter().filter(move |c| c.at.includes(at))
     }
 
     /// The compiled rules, compiled once.
@@ -482,14 +535,7 @@ impl Rules {
 
 impl Rule {
     fn applies(&self, at: At<'_>) -> bool {
-        match at {
-            At::Admission => self.at.admission,
-            At::Source(kind) => self.at.sources.iter().any(|b| b.kind() == kind),
-            At::Sink(kind) => self.at.sinks.iter().any(|b| b.kind() == kind),
-            At::Carried(kind) => {
-                self.fields.is_empty() && self.at.sinks.iter().any(|b| b.kind() == kind)
-            }
-        }
+        (!matches!(at, At::Carried(_)) || self.fields.is_empty()) && self.at.includes(at)
     }
 
     fn roots(&self) -> Vec<&str> {
@@ -845,6 +891,52 @@ mod tests {
                 serde_json::to_value(boundary).expect("serializes"),
                 serde_json::json!(boundary.kind())
             );
+        }
+    }
+
+    #[test]
+    fn rules_and_checks_cover_each_tool_transport_in_its_direction() {
+        let content = rules(
+            r"
+rules:
+  - id: reject
+    match: {contains: [restricted]}
+    at: {sources: [tool.call], sinks: [tool.call]}
+    then: refuse
+checks:
+  - id: inspect
+    checker: guard
+    at: {sources: [tool.call], sinks: [tool.call]}
+    on: {private: refuse}
+",
+        );
+        for (kind, source, sink) in [
+            ("tool.call", true, true),
+            ("a2a.peer/call", true, true),
+            ("a2a.task/get", true, false),
+            ("a2a.task/cancel", true, false),
+            ("mcp.task/get", true, false),
+            ("mcp.task/update", false, true),
+            ("mcp.task/cancel", false, false),
+            ("agent.commission", false, false),
+        ] {
+            for (at, expected) in [
+                (At::Source(kind), source),
+                (At::Sink(kind), sink),
+                (At::Carried(kind), sink),
+            ] {
+                let judged = content
+                    .rules()
+                    .unwrap()
+                    .at(at, &serde_json::json!("restricted"));
+                assert_eq!(judged.refused.len(), usize::from(expected), "{at:?}");
+                assert_eq!(
+                    content.checks_at(at).count(),
+                    usize::from(expected),
+                    "{at:?}"
+                );
+                assert_eq!(at.supported_kinds().any(|k| k == kind), expected, "{at:?}");
+            }
         }
     }
 

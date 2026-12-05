@@ -371,7 +371,13 @@ async fn authenticate(State(guard): State<Guard>, mut request: Request, next: Ne
     request.extensions_mut().insert(caller);
     let response = next.run(request).await;
     match session {
-        Some(id) if closing && response.status().is_success() => guard.sessions.forget(&id),
+        Some(id) if closing && response.status().is_success() => {
+            guard.sessions.forget(&id);
+            // The session manager has finished closing. Legacy clients expect a completed DELETE.
+            if response.status() == StatusCode::ACCEPTED {
+                return StatusCode::NO_CONTENT.into_response();
+            }
+        }
         Some(_) => {}
         None => {
             let created = response

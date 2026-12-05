@@ -1193,7 +1193,7 @@ fn settle_trailer(
     // is worth needs the count and the reason; a line per run buries both.
     if open_runs > 0 {
         report.not_checked.push(format!(
-            "{open_runs} open run(s): a run that has not concluded has no position in the \
+            "{open_runs} open run(s): an unsealed run has no position in the \
              Merkle log, so the root proves nothing about it — its chain and signatures \
              were verified, and records cut from its tail before the export was taken are \
              undetectable from this file"

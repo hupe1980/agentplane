@@ -30,14 +30,14 @@
 //! re-judge history, and this is a report about history, not a way back into
 //! it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io::BufRead;
 
 use serde::Serialize;
 
 use crate::core::{
-    ACTIONS, Delegation, Digest, EffectKey, GroupOutcome, PolicyBundleIdentity, PolicyDecision,
-    PolicyEngine, RunId, StepId,
+    ACTIONS, Delegation, Digest, EffectKey, PolicyBundleIdentity, PolicyDecision, PolicyEngine,
+    RunId, StepId,
 };
 use crate::journal::{AgentIdentity, RecordBody, RecordKind, payload};
 
@@ -75,12 +75,7 @@ pub enum Unevaluable {
     Erased,
     /// A recorded refusal: `PolicyDenied` does not carry the request.
     RequestNotJournaled,
-    /// A compensating effect, which never passes the gate.
-    GateSkipped,
-    /// A record that may or may not have passed the gate, and nothing on it
-    /// says which: a member of a group that did not commit (its reversals
-    /// skipped the gate and are not marked), or an effect of a durable wait's
-    /// kind.
+    /// A durable wait announces the same kind that a gated skill effect can use.
     GateIndistinguishable,
     /// A step of a run whose steps ran more than one skill. The gate presents
     /// the acting skill's declaration, and only the admitted one's is recorded.
@@ -116,7 +111,7 @@ pub struct RunRequests {
     /// The bundle `RunAdmitted` names; `None` for an ungoverned run and for
     /// one with no admission record.
     pub recorded_bundle: Option<PolicyBundleIdentity>,
-    /// Every recorded permit rebuilt, retried attempts counted once.
+    /// Rebuilt permits, including each recorded attempt that passed the gate.
     pub requests: Vec<Rebuilt>,
     pub not_evaluable: Vec<NotEvaluable>,
 }
@@ -440,7 +435,6 @@ impl<'a> Check<'a> {
         // skill's is recorded, and it is the only one when every step ran one
         // skill.
         let one_skill = skills.len() <= 1;
-        let mut seen = BTreeSet::new();
 
         // Admission.
         let mut kind = admission.kind.clone();
@@ -454,85 +448,43 @@ impl<'a> Check<'a> {
             }),
             None => {
                 if let RecordKind::RunAdmitted { input, .. } = &kind {
-                    push(
-                        &mut out,
-                        &mut seen,
-                        None,
-                        None,
-                        requests::admission(&acting, input),
-                    );
+                    out.requests.push(Rebuilt {
+                        step: None,
+                        effect_key: None,
+                        request: requests::admission(&acting, input),
+                    });
                 }
             }
         }
 
-        // Effects inside an open group wait for the group's settlement: only a
-        // committed group's members all passed the gate.
-        let mut groups: BTreeMap<StepId, Vec<RecordBody>> = BTreeMap::new();
-        let mut settled: Vec<RecordBody> = Vec::new();
+        // A compensation and a group reversal both pass the dispatch gate.
+        // Only the wait primitives can announce a start without asking policy.
         for body in records {
-            let step = body.step;
             match &body.kind {
-                RecordKind::GroupOpened { .. } if body.phase.is_forward() => {
-                    if let Some(step) = step {
-                        groups.insert(step, Vec::new());
-                    }
+                RecordKind::EffectStarted { descriptor, .. }
+                    if WAIT_KINDS.contains(&descriptor.kind.as_str()) =>
+                {
+                    out.not_evaluable.push(unevaluable_effect(
+                        &body,
+                        Unevaluable::GateIndistinguishable,
+                    ));
+                    continue;
                 }
-                RecordKind::GroupSettled { outcome, .. } if body.phase.is_forward() => {
-                    let members = step.and_then(|s| groups.remove(&s)).unwrap_or_default();
-                    if *outcome == GroupOutcome::Committed {
-                        settled.extend(members);
-                    } else {
-                        for member in members {
-                            out.not_evaluable.push(unevaluable_effect(
-                                &member,
-                                Unevaluable::GateIndistinguishable,
-                            ));
-                        }
-                    }
-                }
-                RecordKind::EffectStarted { descriptor, .. } => {
-                    if !body.phase.is_forward() {
-                        out.not_evaluable
-                            .push(unevaluable_effect(&body, Unevaluable::GateSkipped));
-                    } else if WAIT_KINDS.contains(&descriptor.kind.as_str()) {
-                        out.not_evaluable.push(unevaluable_effect(
-                            &body,
-                            Unevaluable::GateIndistinguishable,
-                        ));
-                    } else if let Some(members) = step.and_then(|s| groups.get_mut(&s)) {
-                        members.push(body);
-                    } else {
-                        settled.push(body);
-                    }
-                }
-                RecordKind::Released { .. } => settled.push(body),
-                // Manifest and sink refusals share the record and are no
-                // bundle's decision; only the actions an engine is asked are
-                // verdicts.
+                RecordKind::EffectStarted { .. } | RecordKind::Released { .. } => {}
                 RecordKind::PolicyDenied {
                     action, resource, ..
                 } if ACTIONS.contains(&action.as_str()) => {
                     out.not_evaluable.push(NotEvaluable {
-                        step,
+                        step: body.step,
                         effect_key: body.effect_key,
                         action: action.clone(),
                         resource: resource.clone(),
                         reason: Unevaluable::RequestNotJournaled,
                     });
+                    continue;
                 }
-                _ => {}
+                _ => continue,
             }
-        }
-        // A group never settled may have been reversed by a pass this export
-        // does not hold.
-        for member in groups.into_values().flatten() {
-            out.not_evaluable.push(unevaluable_effect(
-                &member,
-                Unevaluable::GateIndistinguishable,
-            ));
-        }
-
-        for body in settled {
             let Some(step) = body.step else { continue };
             if !one_skill {
                 out.not_evaluable
@@ -564,34 +516,13 @@ impl<'a> Check<'a> {
                 }
                 _ => continue,
             };
-            push(&mut out, &mut seen, Some(step), body.effect_key, request);
+            out.requests.push(Rebuilt {
+                step: Some(step),
+                effect_key: body.effect_key,
+                request,
+            });
         }
         Ok(out)
-    }
-}
-
-/// Keep a rebuilt request unless an identical one is already held: a retried
-/// attempt repeats the gate with the same context, and is one request.
-fn push(
-    out: &mut RunRequests,
-    seen: &mut BTreeSet<Vec<u8>>,
-    step: Option<StepId>,
-    effect_key: Option<EffectKey>,
-    request: GatedRequest,
-) {
-    let identity = crate::core::canon::value_bytes(&serde_json::json!([
-        request.principal_kind.entity_type(),
-        request.principal,
-        request.action,
-        request.resource,
-        request.context,
-    ]));
-    if seen.insert(identity) {
-        out.requests.push(Rebuilt {
-            step,
-            effect_key,
-            request,
-        });
     }
 }
 

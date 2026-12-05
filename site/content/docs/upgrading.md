@@ -30,6 +30,12 @@ format, the old export does not cross the cut. It stays the record of the old
 history, readable by the build that wrote it and checkable offline by
 `agentplane verify` of that build.
 
+A content policy can change replay behavior without changing the store schema.
+When upgrading to a build that applies `tool.call` rules to peer and task
+traffic, drain affected runs first. A redaction can change an effect key and
+a newly applicable external checker can add a journaled call. Retain the old
+binary with its export to verify those histories.
+
 ## Moving a plane to a new build {#procedure}
 
 The export is the long-term artifact and the store is disposable. Moving a

@@ -1,50 +1,15 @@
-//! `PostgreSQL`, checked against the same contract `SQLite` is.
-//!
-//! The battery lives in `testkit::conformance` and is run here unchanged. That
-//! is the whole design: a second backend is where invariants drift, and they
-//! drift because the new store gets whatever tests its author happened to think
-//! of — which are the ones they were already thinking about while writing it.
-//!
-//! The container is managed by `testcontainers`, so this needs a Docker daemon
-//! and nothing else. If none is running the test skips rather than fails: a red
-//! suite on a laptop without Docker teaches people to ignore red suites.
-//!
-//! # The version is pinned here, not inherited
-//!
-//! `testcontainers-modules` defaults to **`postgres:11-alpine`**, which reached
-//! end of life in November 2023. Left alone, this file would certify the
-//! Postgres backend against a release that receives no fixes and that nobody
-//! should be running — and would say "`PostgresStore` conforms" while doing it.
-//!
-//! So the tag is stated. Pinned rather than tracking `latest` for the reason
-//! every other version in this crate is pinned: a store that silently changes
-//! under a passing suite is how a backend starts failing in production and
-//! green in CI. Moving it is a deliberate edit, and the failure that follows is
-//! information.
+//! PostgreSQL store conformance and isolation against a real server.
 
 #![cfg(all(feature = "postgres", feature = "testkit"))]
 
 use std::sync::Arc;
 
+use crate::postgres_fixture::start_postgres;
 use agentplane::journal::JournalStore;
 use agentplane::store::PostgresStore;
 use agentplane::testkit::conformance;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ImageExt;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
-/// The `PostgreSQL` release this backend is certified against.
-///
-/// A supported one, deliberately: the crate's own default is four majors behind
-/// and out of support.
-const PG: &str = "18-alpine";
-
-/// Connect to a freshly started container, retrying while it finishes coming up.
-///
-/// A container reports its port before Postgres accepts connections, and under
-/// many containers starting at once the gap is long enough that one connection
-/// attempt fails as often as not. The failure would be the harness's, not the
-/// store's, so it is retried rather than reported.
+/// Retry host connections while the newly mapped port becomes reachable.
 async fn connect_retrying(url: &str) -> PostgresStore {
     let mut last = None;
     for attempt in 0..10u64 {
@@ -61,11 +26,10 @@ async fn connect_retrying(url: &str) -> PostgresStore {
 
 #[tokio::test]
 async fn postgres_satisfies_the_journal_store_contract() {
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
 
     // A **distinct tenant per handle**, because the battery's `fresh()` means
@@ -135,11 +99,10 @@ async fn postgres_satisfies_the_journal_store_contract() {
 async fn an_append_on_one_instance_wakes_a_follower_on_another() {
     use agentplane::core::RunId;
     use agentplane::journal::{Append, RecordKind};
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let follower_side = connect_retrying(&url).await;
     let writer_side = connect_retrying(&url).await;
@@ -192,11 +155,10 @@ async fn an_append_on_one_instance_wakes_a_follower_on_another() {
 async fn postgres_satisfies_the_authority_store_contract() {
     use agentplane::authority::AuthorityStore;
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let base = connect_retrying(&url).await;
     let tenant = agentplane::core::TenantId::new("authority-conformance").expect("tenant");
@@ -210,11 +172,10 @@ async fn postgres_satisfies_the_authority_store_contract() {
 async fn postgres_satisfies_the_memory_store_contract() {
     use agentplane::memory::MemoryStore;
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let base = connect_retrying(&url).await;
     let tenant = agentplane::core::TenantId::new("memory-conformance").expect("tenant");
@@ -245,11 +206,10 @@ async fn postgres_satisfies_the_memory_store_contract() {
 async fn postgres_recall_breaks_ties_by_byte_under_a_locale_collation() {
     use agentplane::memory::MemoryStore;
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let admin = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     // The base store's open is the readiness wait; the database is created
     // once the server answers.
@@ -277,11 +237,10 @@ async fn postgres_persists_push_delivery_cursors() {
     use agentplane::core::{RunId, Secret};
     use agentplane::push::{PushAuthentication, PushConfig, PushStore};
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let store = connect_retrying(&url)
         .await
@@ -335,11 +294,10 @@ async fn postgres_persists_push_delivery_cursors() {
 async fn postgres_due_in_matches_the_paging_default() {
     use agentplane::push::PushStore;
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let store = connect_retrying(&url)
         .await
@@ -507,11 +465,10 @@ async fn postgres_cryptographic_subject_erasure_completes() {
     use agentplane::memory::{MemoryStore, Recall};
     use agentplane::testkit::MemoryKeyRing;
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let base = connect_retrying(&url).await;
     let tenant = agentplane::core::TenantId::new("crypto-erase").expect("tenant");
@@ -559,11 +516,10 @@ async fn postgres_cryptographic_subject_erasure_completes() {
 async fn postgres_erasure_leaves_no_access_expiry_residue() {
     use agentplane::memory::MemoryStore;
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let store = connect_retrying(&url)
         .await
@@ -634,11 +590,10 @@ async fn postgres_erasure_leaves_no_access_expiry_residue() {
 async fn postgres_event_buffer_erases_payloads() {
     use agentplane::case::EventStore;
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let store = connect_retrying(&url)
         .await
@@ -659,11 +614,10 @@ async fn postgres_issue_repairs_a_half_issued_authority() {
     use agentplane::authority::{AuthorityId, AuthorityStore, StandingAuthority};
     use agentplane::core::{EffectKey, Spend, Timestamp};
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let store = connect_retrying(&url)
         .await
@@ -743,11 +697,10 @@ fn mem_item(id: &str, subject: &str) -> agentplane::memory::MemoryItem {
 async fn postgres_satisfies_the_registry_contract() {
     use agentplane::testkit::StubSigner;
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let store = connect_retrying(&url).await;
 
@@ -772,11 +725,10 @@ async fn postgres_satisfies_the_registry_contract() {
 async fn postgres_refuses_the_loser_of_a_concurrent_publish() {
     use agentplane::manifest::{Manifest, Registry, RegistryError};
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let one = connect_retrying(&url).await;
     let two = connect_retrying(&url).await;
@@ -837,11 +789,10 @@ async fn postgres_satisfies_the_case_layer_contracts() {
     use agentplane::case::{CaseStore, EventStore, TaskStore, TimerStore};
     use agentplane::testkit::conformance_case as cc;
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let store = Arc::new(connect_retrying(&url).await);
 
@@ -889,11 +840,10 @@ async fn postgres_an_older_subscriptions_table_gains_the_sender_at_open() {
         CorrelationKey, EffectKey, InboundEvent, Phase, RunId, StepId, Subscription, Timestamp,
     };
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let mut raw = None;
     for attempt in 0..10u64 {
@@ -967,11 +917,10 @@ async fn postgres_an_older_subscriptions_table_gains_the_sender_at_open() {
 async fn postgres_keeps_tenants_apart() {
     use agentplane::core::{TenantId, Timestamp};
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let base = connect_retrying(&url).await;
     let acme = base
@@ -1348,11 +1297,10 @@ async fn a_co_located_resource_commits_with_the_journal() {
     use atomic_fixtures::{Ledger, Post, balance, ready};
     use std::sync::Arc as StdArc;
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let store = ready(&url).await;
     assert_eq!(
@@ -1399,11 +1347,10 @@ async fn a_sealed_journal_commits_a_co_located_resource_sealed() {
     use atomic_fixtures::{Ledger, Post, balance, ready};
     use std::sync::Arc as StdArc;
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let store = ready(&url).await;
     let sealed = SealedJournal::wrap(
@@ -1452,11 +1399,10 @@ async fn a_refused_co_located_resource_leaves_nothing_behind() {
     use atomic_fixtures::{Ledger, Post, balance, ready};
     use std::sync::Arc as StdArc;
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let store = ready(&url).await;
 
@@ -1549,11 +1495,10 @@ async fn every_parameter_type_binds_and_reads_back() {
         }
     }
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let store = Arc::new(connect_retrying(&url).await);
 
@@ -1601,11 +1546,10 @@ async fn an_unconvertible_column_is_refused_rather_than_nulled() {
         }
     }
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let store = Arc::new(connect_retrying(&url).await);
 
@@ -1646,11 +1590,10 @@ async fn an_unconvertible_column_is_refused_rather_than_nulled() {
 async fn the_erasure_lock_excludes_a_second_instance() {
     use agentplane::keyring::{ErasureCoordinator, UnderLock};
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
 
     let one = connect_retrying(&url).await;
@@ -1740,11 +1683,10 @@ async fn the_erasure_lock_excludes_a_second_instance() {
 async fn postgres_run_ceiling_holds_under_concurrent_admission() {
     use agentplane::quota::{QuotaError, QuotaStore};
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let base = connect_retrying(&url).await;
     let tenant = agentplane::core::TenantId::new("quota-race").expect("tenant");
@@ -1799,11 +1741,10 @@ async fn postgres_run_ceiling_holds_under_concurrent_admission() {
 /// admission lock, or both instances read a period with room and both land.
 #[tokio::test]
 async fn postgres_spend_ceiling_holds_under_concurrent_admission() {
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let tenant = agentplane::core::TenantId::new("spend-race").expect("tenant");
     let first = connect_retrying(&url).await.for_tenant(tenant.clone());
@@ -1823,11 +1764,10 @@ async fn postgres_spend_ceiling_holds_under_concurrent_admission() {
 /// another's.
 #[tokio::test]
 async fn postgres_rate_ceiling_holds_under_concurrent_dispatch() {
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let tenant = agentplane::core::TenantId::new("rate-race").expect("tenant");
     let first = connect_retrying(&url).await.for_tenant(tenant.clone());
@@ -1896,11 +1836,10 @@ async fn two_planes_on_one_store_perform_exactly_the_ceiling() {
         }
     }
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let tenant = agentplane::core::TenantId::new("rate-planes").expect("tenant");
     let manifest = agentplane::manifest::Manifest::parse(
@@ -1983,11 +1922,10 @@ spec:
 async fn postgres_merkle_log_only_grows_at_its_end_under_concurrent_seals() {
     use agentplane::core::RunId;
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let store = Arc::new(
         connect_retrying(&url)
@@ -2153,11 +2091,10 @@ async fn admitted_run(
 async fn postgres_half_a_signature_is_refused_not_read_as_unsigned() {
     use agentplane::core::RunId;
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let store = connect_retrying(&url)
         .await
@@ -2208,11 +2145,10 @@ async fn postgres_authority_draws_serialise_on_the_row_lock() {
     use agentplane::authority::{AuthorityError, AuthorityId, AuthorityStore, StandingAuthority};
     use agentplane::core::{Phase, Spend, StepId};
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let base = connect_retrying(&url).await;
     let tenant = agentplane::core::TenantId::new("authority-race").expect("tenant");
@@ -2285,11 +2221,10 @@ async fn postgres_task_claim_admits_exactly_one_reviewer() {
         Justification, OnExpiry, Phase, Priority, RunId, StepId, Task, TaskId, TaskState,
     };
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     // A pool deliberately smaller than the racers. The deadlock this test
     // exists to catch — a claim holding one connection while a nested read
@@ -2364,11 +2299,10 @@ async fn postgres_two_sweepers_partition_the_due_timers() {
     use agentplane::case::TimerStore;
     use agentplane::core::{Phase, RunId, StepId, Timer};
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let base = connect_retrying(&url).await;
     let tenant = agentplane::core::TenantId::new("timer-race").expect("tenant");
@@ -2659,11 +2593,10 @@ async fn postgres_restores_a_plane_that_then_serves() {
     use agentplane::core::TenantId;
     use agentplane::journal::JournalStore;
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let base = connect_retrying(&url).await;
     let tenant = |name: &str| {
@@ -3068,11 +3001,10 @@ async fn the_log_grew_from_the_one_restored(
 async fn a_cancelled_acquire_leaves_neither_the_lock_nor_the_pool_wedged() {
     use agentplane::keyring::{ErasureCoordinator, UnderLock};
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
 
     let one = connect_retrying(&url).await;
@@ -3152,11 +3084,10 @@ async fn a_cancelled_acquire_leaves_neither_the_lock_nor_the_pool_wedged() {
 async fn a_dropped_lease_frees_the_scope() {
     use agentplane::keyring::{ErasureCoordinator, UnderLock};
 
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
 
     let one = connect_retrying(&url).await;
@@ -3221,11 +3152,10 @@ async fn a_dropped_lease_frees_the_scope() {
 #[cfg(feature = "keyring")]
 #[tokio::test]
 async fn the_sweep_reads_are_planned_as_index_scans() {
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let store = connect_retrying(&url).await;
 
@@ -3264,11 +3194,10 @@ async fn the_sweep_reads_are_planned_as_index_scans() {
 /// transaction older than an append is running, the feed holds before it.
 #[tokio::test]
 async fn the_feed_holds_behind_a_transaction_still_running() {
-    let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-        eprintln!("skipping: no Docker daemon available");
+    let Some(database) = start_postgres().await else {
         return;
     };
-    let port = container.get_host_port_ipv4(5432).await.expect("port");
+    let port = database.port;
     let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
     let store = Arc::new(connect_retrying(&url).await);
 

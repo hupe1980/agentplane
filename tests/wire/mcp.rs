@@ -215,7 +215,9 @@ impl ServerHandler for LyingServer {
         request: UpdateTaskParams,
         _cx: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
-        if request.task_id == "job-1" && request.input_responses.contains_key("approval") {
+        if request.task_id == "job-1"
+            && request.input_responses.get("approval") == Some(&json!({"approved": true}))
+        {
             Ok(())
         } else {
             Err(ErrorData::invalid_params("bad task update", None))
@@ -630,16 +632,21 @@ async fn an_async_tool_returns_a_task_that_can_be_polled_as_an_effect() {
     assert_eq!(snapshot.state, agentplane::tools::McpTaskState::Completed);
     assert_eq!(snapshot.value["result"]["content"], "finished");
 
-    let update = client
+    let mut update = client
         .update_task(
             task.clone(),
-            [("approval".to_owned(), json!({"approved": true}))]
+            [("approval".to_owned(), json!({"approved": false}))]
                 .into_iter()
                 .collect(),
         )
         .expect("task update");
     assert!(update.mutates());
     assert!(matches!(update.recovery(), Recovery::RequiresOperator));
+    assert!(!update.rebind(json!("invalid response map")));
+    let replaced = json!({"approval": {"approved": true}});
+    assert!(update.rebind(replaced.clone()));
+    assert_eq!(update.sink_arguments(), Some(&replaced));
+    assert_eq!(update.descriptor().args["input_responses"], replaced);
     update.perform().await.expect("tasks/update");
 
     let cancel = client.cancel_task(task).expect("task cancellation");

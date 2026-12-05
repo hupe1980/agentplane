@@ -248,12 +248,12 @@ it without wiring anything and the plane refuses at build, not on turn three:
 
 ```text
 agentplane: agent 'triage' declares `execution.kind: tool-calling` and grants
-tools on tickets, but nothing reaches them. Name the process that serves each
-one: `--mcp tickets=<command>` for an MCP server, or `--peer <name>=<url>` for
+tools on tickets, but nothing reaches them. Name the transport that serves each
+one: `--mcp tickets=<command-or-url>` for an MCP server, or `--peer <name>=<url>` for
 an A2A peer
 ```
 
-The wiring is one flag — `--mcp` names which command serves `tickets`
+The wiring is one flag — `--mcp` names the command or URL that serves `tickets`
 (`examples/mcp-server.py` in the repository is a minimal stdio MCP server to
 play with):
 

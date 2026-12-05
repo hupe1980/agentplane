@@ -362,6 +362,11 @@ refusal names.
 | `at` | `sinks`, and `sources: [model.complete, tool.call]`: a check runs as an effect of the step. Never `admission`. |
 | `on` | From the checker's declared categories to `refuse` or `{classify: <sensitivity>}`. A category the checker does not declare refuses the build. |
 
+Use `tool.call` for direct tools, governed peer calls and asynchronous tool
+results. A sink pointer addresses the peer payload or MCP input response map.
+A source pointer addresses a direct reply at its root and a polled result under
+`/value`. A2A cancellation replies are also inspected.
+
 Every string leaf and object key is read after Unicode NFC. Anything outside
 these shapes — `warn`, `flag`, `allow`, a score, a second matcher — is refused
 at parse, naming the rule.
@@ -603,6 +608,11 @@ obligation bounding the wait, and what happens when it closes.
 
 ### What `server` may be {#tool-refs}
 
+Both components of `tool://server/name` accept ASCII letters, digits, dots
+and single internal underscores. A literal hyphen is reserved for the model-facing
+encoding of a dot. Configure a compatible tool name on the server if needed.
+
+
 A `ref` names a tool, not a transport. `server` may be an MCP connection, tools
 compiled into the binary, `agent` for an agent on this plane, or the id of a
 registered A2A peer — a deployment decision made at build, so one manifest runs
@@ -781,6 +791,8 @@ because two artifacts stating one decision must agree.
 | Field | Notes |
 |---|---|
 | `schema` | JSON Schema, digest-covered. The shape a **caller** must send. Optional, except for `execution.kind: call`, where it is the call's arguments, must be closed (`additionalProperties: false` on every object), and every input is validated against it; `schema: {}` is refused for the same reason it is on `spec.output` — it permits anything while looking answered. |
+
+The runnable `examples/served-call.yaml` accepts a string at `/queue`. Its tool grant restricts writes to `support` and `facilities` using `protected_fields.one_of`, so a valid string naming another queue records an egress refusal. [Run the example](@/docs/getting-started.md#zero-to-governed)
 
 The mirror of `spec.output`, for a caller the result contract never had to
 consider: **a model composing the arguments.** Starting the run from your own

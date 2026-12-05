@@ -1,0 +1,27 @@
+# yaml-language-server: $schema=https://hupe1980.github.io/agentplane/agent.schema.json
+apiVersion: agentplane.hupe1980.github.io/v1alpha1
+kind: Agent
+metadata: { name: tickets, version: "0.1.0" }
+spec:
+  identity: { role: Open a ticket in a reviewed queue. }
+  capabilities: { provides: [tickets.open] }
+  execution: { kind: call }
+  input:
+    schema:
+      type: object
+      additionalProperties: false
+      required: [queue, priority, summary]
+      properties:
+        queue: { type: string }
+        priority: { type: string }
+        summary: { type: string }
+  tools:
+    - ref: tool://tickets/create
+      mutates: true
+      # Requests from a framework carry the Internal sensitivity label.
+      max_sensitivity: internal
+      protected_fields:
+        # Keep the menu at the sink so the journal records why a queue was refused.
+        - path: /queue
+          one_of: [support, facilities]
+  budgets: {}

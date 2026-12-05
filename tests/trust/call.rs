@@ -10,10 +10,12 @@
 
 use std::sync::{Arc, Mutex};
 
-use agentplane::core::{SourceId, Tainted};
+use agentplane::core::{
+    PolicyBundleIdentity, PolicyDecision, PolicyEngine, PolicyRequest, SourceId, Tainted,
+};
 use agentplane::journal::{JournalStore, RecordKind};
 use agentplane::manifest::Manifest;
-use agentplane::runtime::{Agent, RunStatus, RunTerms, Runtime};
+use agentplane::runtime::{Agent, RunStatus, RunTerms, Runtime, RuntimeBuilder};
 use agentplane::tools::{ToolCatalog, ToolClient, ToolError, ToolId};
 use serde_json::{Value, json};
 
@@ -98,7 +100,7 @@ spec:
 "#;
 
 /// A plane with this agent and **no model provider at all**.
-fn plane(manifest: &Manifest, client: &Arc<Recorder>) -> Arc<Runtime> {
+fn call_builder(manifest: &Manifest, client: &Arc<Recorder>) -> RuntimeBuilder {
     let store: Arc<dyn JournalStore> =
         Arc::new(agentplane::store::RedbStore::open_in_memory().expect("store"));
     Runtime::builder(store)
@@ -107,6 +109,10 @@ fn plane(manifest: &Manifest, client: &Arc<Recorder>) -> Arc<Runtime> {
             Arc::clone(client) as Arc<dyn ToolClient>,
         )
         .agent(Agent::new(manifest))
+}
+
+fn plane(manifest: &Manifest, client: &Arc<Recorder>) -> Arc<Runtime> {
+    call_builder(manifest, client)
         .try_build()
         .expect("a `call` agent builds with no model provider")
 }
@@ -305,6 +311,135 @@ async fn the_field_gate_judges_who_supplied_a_calls_arguments() {
         "a caller the field does not name filled it"
     );
     assert_eq!(client.calls().len(), 1, "only the named caller's call ran");
+}
+
+const TICKETS: &str = include_str!("../../examples/served-call.yaml");
+
+fn ticket(queue: &str) -> Tainted<Value> {
+    Tainted::from_source(
+        json!({ "queue": queue, "priority": "p3", "summary": "Replace the lamp" }),
+        SourceId::new("peer:framework-1"),
+    )
+}
+
+/// Each check uses the declaration that a framework operator actually installs.
+#[tokio::test]
+async fn the_shipped_call_refuses_a_queue_outside_its_menu_at_the_sink() {
+    let manifest = Manifest::parse(TICKETS).unwrap();
+    let client = Arc::new(Recorder::default());
+    let rt = plane(&manifest, &client);
+    let refused = rt
+        .start("tickets.open", ticket("payroll"))
+        .run()
+        .await
+        .unwrap();
+    assert!(
+        matches!(refused.status, RunStatus::Failed(_)),
+        "{:?}",
+        refused.status
+    );
+    let history = rt.journal().read(refused.run_id, 1).await.unwrap();
+    assert!(
+        history.iter().any(|entry| matches!(entry.kind(),
+            RecordKind::PolicyDenied { action, reason, .. }
+            if action == "effect:egress" && reason.contains("/queue")
+        )),
+        "expected an egress denial for the protected field"
+    );
+    assert!(
+        client.calls().is_empty(),
+        "the refused queue reached the tool"
+    );
+    for queue in ["support", "facilities"] {
+        let run = rt.start("tickets.open", ticket(queue)).run().await.unwrap();
+        assert!(
+            matches!(run.status, RunStatus::Succeeded),
+            "{:?}",
+            run.status
+        );
+    }
+    assert_eq!(
+        client.calls(),
+        ["support", "facilities"].map(|q| ("create".to_owned(), ticket(q).peek().clone()))
+    );
+}
+
+#[test]
+fn the_shipped_call_without_its_menu_does_not_parse() {
+    let without_menu = TICKETS.replace("one_of: [support, facilities]", "one_of: []");
+    let err = Manifest::parse(&without_menu).unwrap_err().to_string();
+    assert!(
+        err.contains("protected_fields") || err.contains("one_of"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn the_shipped_call_needs_its_grant_ceiling_for_served_input() {
+    let manifest =
+        Manifest::parse(&TICKETS.replace("max_sensitivity: internal", "max_sensitivity: public"))
+            .unwrap();
+    let client = Arc::new(Recorder::default());
+    let rt = plane(&manifest, &client);
+    let run = rt
+        .start("tickets.open", ticket("support"))
+        .run()
+        .await
+        .unwrap();
+    assert!(
+        matches!(run.status, RunStatus::Failed(_)),
+        "{:?}",
+        run.status
+    );
+    let history = rt.journal().read(run.run_id, 1).await.unwrap();
+    assert!(history.iter().any(|r| matches!(r.kind(),
+        RecordKind::PolicyDenied { action, .. } if action == "effect:egress")));
+    assert!(
+        client.calls().is_empty(),
+        "the public grant received internal input"
+    );
+}
+
+#[derive(Debug, Default)]
+struct ObservedActions(Mutex<Vec<String>>);
+
+impl PolicyEngine for ObservedActions {
+    fn authorize(&self, request: &PolicyRequest<'_>) -> PolicyDecision {
+        self.0.lock().unwrap().push(request.action.to_owned());
+        PolicyDecision::Permit
+    }
+
+    fn bundle(&self) -> PolicyBundleIdentity {
+        PolicyBundleIdentity::new(
+            agentplane::core::Digest::of(b"call-actions"),
+            "test/call-actions",
+        )
+    }
+}
+
+#[tokio::test]
+async fn the_shipped_call_asks_no_release() {
+    let manifest = Manifest::parse(TICKETS).unwrap();
+    let client = Arc::new(Recorder::default());
+    let policy = Arc::new(ObservedActions::default());
+    let rt = call_builder(&manifest, &client)
+        .policy(Arc::clone(&policy) as Arc<dyn PolicyEngine>)
+        .try_build()
+        .unwrap();
+    let run = rt
+        .start("tickets.open", ticket("support"))
+        .run()
+        .await
+        .unwrap();
+    assert!(
+        matches!(run.status, RunStatus::Succeeded),
+        "{:?}",
+        run.status
+    );
+    let actions = policy.0.lock().unwrap();
+    assert!(actions.iter().any(|a| a == "run:admit"));
+    assert!(actions.iter().any(|a| a == "effect:perform"));
+    assert!(!actions.iter().any(|a| a == "data:release"), "{actions:?}");
 }
 
 /// **An approval-gated grant waits, showing the exact call.**

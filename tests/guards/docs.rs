@@ -212,6 +212,40 @@ fn the_release_workflow_selects_the_published_package_by_name() {
     );
 }
 
+/// Run the tag job against a local publication marker and simulated sources.
+#[test]
+fn tag_audits_before_first_publish() {
+    let output = std::process::Command::new("python3")
+        .arg("tools/release/test_gate.py")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("release gate fixtures require Python 3");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn the_cli_version_reports_every_cargo_feature() {
+    let source = read("src/bin/agentplane.rs");
+    let report = source
+        .split_once("fn compiled_features()")
+        .unwrap()
+        .1
+        .split_once("];")
+        .unwrap()
+        .0;
+    for name in feature_graph(&read("Cargo.toml")).keys() {
+        let entry = format!(r#"("{name}", cfg!(feature = "{name}"))"#);
+        assert!(
+            report.contains(&entry),
+            "missing feature in --version: {name}"
+        );
+    }
+}
+
 /// **No published image's feature set enables `dev`.**
 ///
 /// `dev` serves a page that starts runs over HTTP, which must exist in no
@@ -2415,16 +2449,7 @@ fn every_documented_associated_function_exists() {
     );
 }
 
-/// **The figures the landing page offers as proof are the tree's own.**
-///
-/// The section is headed *"Why you should believe any of it"*, and it was the
-/// one part of this site nothing checked: it read 6 / 18 / 106 against a tree
-/// holding 7 / 26 / 644 — the code-mutation count off by six times. A claim
-/// about falsifiability that nothing falsifies is the shape this project
-/// catalogues, arriving on the page that exists to argue against it.
-///
-/// Counted from the artifacts rather than restated, so adding a spec or a
-/// mutation moves the page or fails the build.
+/// Landing-page counts must agree with the model and mutation inventories.
 #[test]
 fn the_landing_pages_proof_figures_are_the_real_ones() {
     let page = read("site/templates/index.html");
@@ -2974,6 +2999,10 @@ fn every_recipe_ci_runs_is_in_the_local_gate() {
         ),
         ("test-postgres", "needs a PostgreSQL container"),
         ("test-vault", "needs a Vault container"),
+        (
+            "python-bindings",
+            "qualifies installed native packages on each Python runner",
+        ),
         (
             "frameworks",
             "needs Docker, PyPI and an image build: every framework quickstart",
@@ -4009,6 +4038,37 @@ fn the_zero_to_governed_count_is_the_block_it_counts() {
     );
 }
 
+#[test]
+fn the_zero_to_governed_block_runs_the_governed_call() {
+    let page = read("site/content/docs/getting-started.md");
+    let (_, block) = page.split_once("{#zero-to-governed}").unwrap();
+    let commands = block
+        .split_once("```sh\n")
+        .unwrap()
+        .1
+        .split("```")
+        .next()
+        .unwrap();
+    assert!(
+        commands
+            .lines()
+            .any(|line| line.starts_with("docker compose ") && line.contains("compose.tools.yaml"))
+    );
+    assert!(commands.trim_end().ends_with("/governed_call.py"));
+}
+
+#[test]
+fn the_tickets_bundle_is_the_shipped_bundle_and_one_rule() {
+    let policy = read("examples/serve-policy.cedar");
+    let tickets = read("examples/frameworks/tickets/policy.cedar");
+    let extra = tickets
+        .strip_prefix(&policy)
+        .expect("fixture grants match the base policy");
+    assert_eq!(extra.matches(';').count(), 1);
+    assert!(extra.contains("@id(\"tickets-no-p0\")"));
+    assert!(extra.contains("forbid("));
+}
+
 /// **Every framework quickstart is wire-level, short, pinned, and runs keyless.**
 ///
 /// A quickstart that imports a package of this project is an integration
@@ -4029,36 +4089,46 @@ fn every_framework_quickstart_is_wire_level_and_short() {
             continue;
         }
         let name = dir.file_name().unwrap().to_string_lossy().into_owned();
-        let Ok(script) = std::fs::read_to_string(dir.join("quickstart.py")) else {
-            bad.push(format!("{name}: no quickstart.py"));
+        if name == "tickets" {
+            // The private receiver is exercised by both framework clients.
             continue;
-        };
-        read_any += 1;
-        if script.lines().count() > 40 {
-            bad.push(format!("{name}: {} lines", script.lines().count()));
         }
-        let imports_plane = script.lines().map(str::trim).any(|l| {
-            let module = l
-                .strip_prefix("import ")
-                .or_else(|| l.strip_prefix("from "))
-                .unwrap_or("");
-            module.split(['.', ' ', ',']).next() == Some("agentplane")
-        });
-        if imports_plane {
-            bad.push(format!("{name}: imports agentplane"));
+        let mut scripts = vec!["quickstart.py"];
+        if matches!(name.as_str(), "openai-agents" | "langgraph") {
+            scripts.push("governed_call.py");
         }
-        let hex_run = script
-            .split(|c: char| !c.is_ascii_hexdigit())
-            .any(|run| run.len() >= 32);
-        if hex_run {
-            bad.push(format!("{name}: holds a 32+ hex-digit literal"));
-        }
-        for required in script.split("os.environ[").skip(1) {
-            let var = required.split(']').next().unwrap_or_default();
-            if var.trim_matches(['"', '\'']) != "AGENTPLANE_TOKEN" {
-                bad.push(format!("{name}: reads os.environ[{var}] with no default"));
+        for filename in scripts {
+            let Ok(script) = std::fs::read_to_string(dir.join(filename)) else {
+                bad.push(format!("{name}: missing {filename}"));
+                continue;
+            };
+            if script.lines().count() > 40 {
+                bad.push(format!("{name}: {} lines", script.lines().count()));
+            }
+            let imports_plane = script.lines().map(str::trim).any(|l| {
+                let module = l
+                    .strip_prefix("import ")
+                    .or_else(|| l.strip_prefix("from "))
+                    .unwrap_or("");
+                module.split(['.', ' ', ',']).next() == Some("agentplane")
+            });
+            if imports_plane {
+                bad.push(format!("{name}: imports agentplane"));
+            }
+            let hex_run = script
+                .split(|c: char| !c.is_ascii_hexdigit())
+                .any(|run| run.len() >= 32);
+            if hex_run {
+                bad.push(format!("{name}: holds a 32+ hex-digit literal"));
+            }
+            for required in script.split("os.environ[").skip(1) {
+                let var = required.split(']').next().unwrap_or_default();
+                if var.trim_matches(['"', '\'']) != "AGENTPLANE_TOKEN" {
+                    bad.push(format!("{name}: reads os.environ[{var}] with no default"));
+                }
             }
         }
+        read_any += 1;
         let lock = std::fs::read_to_string(dir.join("requirements.lock")).unwrap_or_default();
         let pinned: Vec<&str> = lock
             .lines()

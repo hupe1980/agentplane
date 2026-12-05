@@ -34,6 +34,8 @@ fmt:
 # fmt + clippy across all three feature configurations
 lint:
     cargo fmt --all -- --check
+    cargo fmt --manifest-path python/Cargo.toml -- --check
+    cargo check --locked --manifest-path python/Cargo.toml
     RUSTFLAGS="-D warnings" cargo clippy --all-targets --all-features
     RUSTFLAGS="-D warnings" cargo clippy --all-targets
     RUSTFLAGS="-D warnings" cargo clippy --no-default-features
@@ -293,7 +295,7 @@ examples:
         ./target/debug/examples/"$ex"
     done
 
-FULL_FEATURES := "cli,mcp,mcp-stdio,mcp-server-http,a2a-server,http,cedar,keyring,media,opendal,signing,witness-http,postgres,push"
+FULL_FEATURES := "cli,mcp,mcp-stdio,mcp-http,mcp-server-http,a2a,a2a-server,http,cedar,keyring,media,opendal,signing,witness-http,postgres,push"
 
 # what an effect costs, so a performance claim can carry a number
 #
@@ -337,16 +339,7 @@ client-smoke:
 docker-smoke features="cli":
     FEATURES={{features}} tools/docker-smoke.sh
 
-# every framework quickstart against the plane `init --serve` writes, and the Helm chart
-#
-# Builds `:full` (or tests `IMAGE`), runs the published commands, checks each
-# quickstart's lock against its requirements and installs it with every hash
-# checked, drives each through its framework's own client, and reads the
-# governed run back from the operator listener; renders the chart's accept and
-# refuse cases. Needs Docker, `uv`, the network and `helm` (or Docker to run it); not
-# in `ci` for that reason, like `docker-smoke` and `test-a2a-tck`.
-#
-# every framework quickstart against the plane `init --serve` writes, and the chart
+# Exercise the packaged framework clients, ticket receiver, offline replay and Helm chart.
 frameworks:
     FEATURES={{FULL_FEATURES}} tools/frameworks.sh
 
@@ -470,31 +463,34 @@ dev-page-screenshots:
 #
 # list the publish tarball and refuse if the internal design doc is in it
 package:
-    cargo package --list --allow-dirty
-    @echo
-    @cargo package --list --allow-dirty | grep -qE '^(concepts|specs|\.specify)/' \
-        && (echo "REFUSED: an internal design document or specification is in the tarball" && exit 1) \
-        || echo "ok: the internal design documents and specifications are not in the tarball"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    files=$(cargo package --locked --list --allow-dirty)
+    echo "$files"
+    if grep -E '^(concepts/|specs/|\.specify/|FEEDBACK_.*\.md$)' <<< "$files"; then
+        echo "REFUSED: internal documents in crate" >&2
+        exit 1
+    fi
 
 # a full verification build from the tarball, uploading nothing
 publish-dry:
     cargo publish --dry-run
 
-# no dependency in the tree has a known advisory against it
-#
-# This crate forbids `unsafe`, models its protocol in TLA+ and mutation-tests its
-# own guarantees — and none of that reaches the 480-odd crates it links. The gap
-# was not hypothetical: the AWS SDK's default `rustls` feature is
-# `legacy-rustls-ring`, which pinned `rustls-webpki` 0.101 and three live
-# advisories against certificate validation into every `bedrock` build. Nothing
-# in the pipeline could see it, because nothing in the pipeline was looking.
-#
-# In `ci` rather than `ci-full`: an advisory published this morning is a fact
-# about today's tree, and finding out at release time is finding out late.
-#
-# no dependency in the tree has a known advisory against it
+# Build the native Python wheel and sdist and exercise both installed packages.
+python-bindings python="3.10" out_dir="target/python-bindings-dist":
+    python3 tools/python-bindings.py --python {{quote(python)}} --out-dir {{quote(out_dir)}}
+
+# Exercise the tag workflow with a disposable checkout and inert publish commands.
+release-check:
+    python3 -m unittest discover -s tools/release -p 'test_*.py'
+
+# Check the lockfile against current advisories and deny warnings.
 audit:
     cargo audit --deny warnings
+
+# The binding ships a separate lockfile in its source distribution.
+python-bindings-audit:
+    cd python && cargo audit --deny warnings
 
 # ── What CI runs ────────────────────────────────────────────────────────────
 
@@ -517,7 +513,7 @@ audit:
 seams: test-mcp test-http test-attestation test-drivers test-embed
 
 # everything CI runs, minus the two slow layers
-ci: lint features anchors verify-golden audit test test-default test-minimal seams examples cli-smoke client-check client-smoke doc-examples docs site-check package
+ci: lint features anchors verify-golden release-check audit python-bindings-audit test test-default test-minimal seams examples cli-smoke client-check client-smoke doc-examples docs site-check package
 
 # everything, including the slow layers — what a release must pass
 ci-full: ci specs dev-page-smoke mutants

@@ -1,18 +1,6 @@
-# Advisories `just audit` admits, each with its reason and the change that
-# removes it. An entry with no exit is a waiver, and this file holds none.
-
 [advisories]
 ignore = [
-    # RUSTSEC-2026-0387: timing variability in crypto-bigint 0.5. It reaches
-    # this crate only through aws-config's `credentials-login` feature, whose
-    # p256 0.13 signs the `aws login` session proof on the client host; no
-    # served path computes with it. Remove when aws-config depends on a p256
-    # built on crypto-bigint 0.7.6 or later.
-    "RUSTSEC-2026-0387",
-    # RUSTSEC-2026-0440: astral-tokio-tar is unmaintained (no vulnerability).
-    # It reaches this crate only as a dev-dependency, through testcontainers,
-    # which the Postgres and Vault test batteries use to start containers;
-    # nothing shipped links it. testcontainers 0.28.0 (read 2026-11-07) still
-    # requires it. Remove when testcontainers moves to a maintained tar crate.
+    # Test-only Postgres and Vault fixtures depend on astral-tokio-tar.
+    # Remove when testcontainers ships a maintained archive dependency.
     "RUSTSEC-2026-0440",
 ]

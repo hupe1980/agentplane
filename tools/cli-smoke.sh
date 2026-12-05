@@ -67,8 +67,9 @@ asked="$(RUST_LOG=agentplane=info "${BIN[@]}" run "$YAML" --input '{"ticket":"x"
 echo "ok: quiet by default, reachable on request"
 
 echo "── a manifest with no execution block is refused ──"
-tmp="$(mktemp -t agentplane-XXXX).yaml"
-trap 'rm -f "$tmp"' EXIT
+jdir="$(mktemp -d -t agentplane-journal-XXXX)"
+trap 'rm -rf "$jdir"' EXIT
+tmp="$jdir/no-execution.yaml"
 grep -v 'execution' "$YAML" | grep -v 'kind: completion' > "$tmp"
 if "${BIN[@]}" run "$tmp" >/dev/null 2>&1; then
     echo "FAIL: a manifest whose behaviour is a skill was run by the binary anyway"
@@ -206,8 +207,6 @@ echo "── the journal verbs work on a store this process did not write ──
 # The point of these two verbs is that an auditor holds a database file and
 # nothing else — no source tree, no Rust toolchain, no manifest. So the smoke
 # test uses only the store, exactly as they would.
-jdir="$(mktemp -d -t agentplane-journal-XXXX)"
-trap 'rm -rf "$jdir"' EXIT
 "${BIN[@]}" run "$YAML" --input '{"text":"hello"}' --store "$jdir/j.redb" >/dev/null 2>&1 || {
     echo "FAIL: could not produce a journal to read"; exit 1; }
 
@@ -762,6 +761,9 @@ status() { set +e; "$@" >/dev/null 2>&1; echo $?; set -e; }
     echo "FAIL: a lift naming nobody is not a usage error (2)"; exit 1; }
 [ "$(status "${BIN[@]}" export --store /nonexistent/agentplane/j.redb)" = "4" ] || {
     echo "FAIL: a store that cannot be opened is not an operational error (4)"; exit 1; }
+"${BIN[@]}" export --store "$jdir/empty.redb" >"$jdir/empty.jsonl"
+[ "$(status "${BIN[@]}" replay --strict --manifest "$YAML" --from "$jdir/empty.jsonl")" = "5" ] || {
+    echo "FAIL: an empty strict replay must exit 5"; exit 1; }
 set +e
 "${BIN[@]}" export --store "$jdir/j.redb" --limit 0 >"$jdir/partial.jsonl" 2>/dev/null
 code=$?

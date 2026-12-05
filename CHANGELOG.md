@@ -1,20 +1,34 @@
 # Changelog
 
-Notable changes per release, on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+Release notes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Pre-alpha releases mark breaking changes with **BREAKING**. See the [upgrade procedure](https://hupe1980.github.io/agentplane/docs/upgrading/) before changing builds.
 
-**Written for somebody who already depends on a version.** Each entry says what
-changed and what to do about it. Moving a deployment between builds is the
-[upgrading](https://hupe1980.github.io/agentplane/docs/upgrading/) procedure;
-why a design was chosen is not here.
+`Assurance` covers changes to verification. `Known` lists shipped limitations. Entries for 0.1.0–0.9.0 were reconstructed from tags and commit history.
 
-**Two categories are ours.** `Assurance` is a change to what the project can
-*prove* — a guarantee that gained a test, a surface walked adversarially.
-`Known` is a limitation shipped deliberately.
+## [0.62.0] — unreleased
 
-**Pre-alpha.** `0.x` bumps carry breaking changes with no deprecation cycle.
-Breaking entries are marked **BREAKING**.
+### Added
 
-Entries for `0.1.0`–`0.9.0` are reconstructed from tags and commit history.
+- `pyagentplane` embeds the runtime in CPython. Validate a manifest, run it synchronously or asynchronously, and strictly replay a journal with the same declaration.
+- `--mcp NAME=URL` connects the CLI and full image to a Streamable HTTP MCP server. Supply the bearer through `AGENTPLANE_MCP_TOKEN_<NAME>` and keep the tool grant in the manifest.
+- Add a support-ticket walkthrough for OpenAI Agents SDK and LangGraph. The packaged clients exercise a permitted write, two refusals and offline replay. `serve` accepts a single MCP binding through `AGENTPLANE_MCP`.
+
+### Changed
+
+- **BREAKING** `replay --strict --from` exits 5 when the supplied exports contain no runs. Exit 0 requires at least one verified run.
+- **BREAKING** `policy check` reports each denied dispatch by effect key, including retries, compensations and group reversals. The `gate_skipped` report reason is removed.
+- **BREAKING** A content rule on `tool.call` now applies to peer calls and asynchronous task data. Check peer payload and task-result field paths and drain runs that depend on the old rules before changing builds. The offline checker reports unknown or wrong-direction boundaries as usage errors.
+
+### Fixed
+
+- Python release retries compare previously uploaded distributions with the tested files and upload only missing files. The release workflow verifies all five SHA-256 digests on PyPI.
+- Closing an MCP session returns HTTP 204 after the server finishes closing it. LangGraph’s MCP client can now distinguish a completed close from an asynchronous request.
+- The full container image includes outbound A2A and MCP alongside the server endpoints. `agentplane --version` now lists every compiled Cargo feature.
+- Remote MCP does not resend a mutation when the server reports an expired session after dispatch. The caller receives an uncertain outcome.
+
+### Security
+
+- Rust releases obtain a short-lived crates.io token through GitHub Trusted Publishing.
+- Update the locked curve25519-dalek and URL dependencies to their patched releases. Refresh the yanked pin-project-lite dependency. Upgrade the AWS credential provider and remove the obsolete crypto-bigint audit exception. Tag builds check current dependency advisories and registry state before publication.
 
 ## [0.61.0] — 2026-11-14
 

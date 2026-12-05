@@ -1,22 +1,7 @@
 #!/usr/bin/env bash
 #
-# Model-check the specs, then check the checker.
-#
-# Two passes, and the second is the one that matters:
-#
-#   1. Each spec must verify.
-#   2. Each spec's MUTANT must fail.
-#
-# A spec nobody has run is documentation. A spec whose mutants also pass is
-# worse — it is decoration that looks like evidence. Both of these specs did
-# exactly that at first: the effect protocol modelled "act" and "record" as one
-# atomic step, so the state it exists to rule out was unreachable and its
-# central invariant was true by construction. It verified. It proved nothing.
-#
-# The mutations live in mutations.py, one per plausible real-world bug.
-#
-# Every `.tla` here is a spec and is checked: there is no list to forget a new
-# one on, and a spec with no `.cfg` is a failure, not a skip.
+# Verify each model, then require each mutation to violate its named property.
+# Every .tla file needs a matching .cfg. Mutation definitions live in mutations.py.
 #
 # Usage:  tla/verify.sh              (uses Docker; no local Java needed)
 #         TLA_JAR=/path/to.jar tla/verify.sh --local

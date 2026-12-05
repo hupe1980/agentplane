@@ -1,0 +1,25 @@
+[package]
+name = "pyagentplane-native"
+description = "CPython bindings for the agentplane runtime"
+repository = "https://github.com/hupe1980/agentplane"
+version = "0.62.0"
+edition = "2024"
+rust-version = "1.94.1"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+publish = false
+include = ["/rust/**/*.rs", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE",
+           "/pyproject.toml", "/src/pyagentplane/*.py", "/src/pyagentplane/*.pyi",
+           "/src/pyagentplane/py.typed"]
+
+[lib]
+name = "_native"
+path = "rust/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+agentplane = { path = "..", default-features = false, features = ["manifest", "redb", "fake-model", "providers"] }
+jsonschema = { version = "0.56.0", default-features = false }
+pyo3 = { version = "0.30.1", features = ["abi3-py310"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+tokio = { version = "1", features = ["rt", "time"] }

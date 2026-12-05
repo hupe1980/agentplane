@@ -1,24 +1,6 @@
 #!/usr/bin/env bash
-#
-# Walk every framework quickstart through the plane `init --serve` writes, and
-# render the Helm chart's accept and refuse cases.
-#
-# What it proves: the published commands work from the `:full` image; each
-# quickstart's lock is what its requirements resolve to, and installs only with
-# every hash matching; each framework's own client reaches a governed call,
-# read back from the operator listener as a succeeded run admitted by the
-# caller the quickstart used (`framework-1` over MCP, `peer-1` over A2A); every
-# port is bound to loopback, no token is in the plane's environment and no
-# secret on its command line; and the chart renders the plane's security
-# posture and refuses what it must.
-#
-# Outside `just ci`, like `docker-smoke` and `test-a2a-tck`: it needs Docker,
-# `uv`, the network (PyPI, the Postgres image) and `helm` — or Docker to run it.
-# It holds no credential: CI runs it in a job with read-only contents and no
-# registry login, before anything is tagged or signed.
-#
-#   IMAGE=ghcr.io/…@sha256:…  test that image instead of building one
-#   FEATURES=…                the features to build with (default: the justfile's)
+# Verify the Helm chart, framework clients and offline replay against the full image.
+# Set IMAGE to test an existing build. Otherwise FEATURES selects the build's Cargo features.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -132,7 +114,7 @@ cleanup() {
   status=$?
   rm -f "$tmp_lock"
   if [ "$status" != 0 ] && [ -f "$work/plane/compose.yaml" ]; then
-    "${compose[@]}" logs --no-color plane 2>/dev/null | tail -n 80 || true
+    "${compose[@]}" logs --no-color 2>/dev/null | tail -n 80 || true
   fi
   [ -f "$work/plane/compose.yaml" ] && "${compose[@]}" down -v >/dev/null 2>&1 || true
   rm -rf "$work"
@@ -181,11 +163,16 @@ done
 "${compose[@]}" exec -T postgres sh -c 'psql -h "$(hostname -i)" -U agentplane -d agentplane -w -c "select 1"' >/dev/null 2>&1 &&
   { echo "REFUSED: Postgres accepts a connection over the network with no password"; exit 1; }
 
+# Direct the walk to its disposable plane even if the developer shell names another one.
+export AGENTPLANE_MCP_URL=http://localhost:8081/mcp AGENTPLANE_A2A_URL=http://localhost:8080
+export NO_PROXY="localhost,127.0.0.1,${NO_PROXY:-}" no_proxy="localhost,127.0.0.1,${no_proxy:-}"
+unset PYTHONOPTIMIZE
 ops() { curl -sf "http://127.0.0.1:9090$1" -H "authorization: Bearer $OPS_TOKEN"; }
 succeeded() { ops '/runs?outcome=succeeded' | python3 -c 'import json, sys; print("\n".join(json.load(sys.stdin)["runs"]))'; }
 
 # Each quickstart, then the runs it added, each read back for who admitted it.
-for dir in "$FW"/*/; do
+for script in "$FW"/*/quickstart.py; do
+  dir="$(dirname "$script")"
   name="$(basename "$dir")"
   expected=(framework-1)
   peer=""
@@ -214,5 +201,30 @@ for dir in "$FW"/*/; do
   done
 done
 
-echo "ok: the chart renders and refuses; init --serve and compose bring up the plane;"
-echo "    every quickstart reached a governed call through its framework's own client"
+echo "==> governed ticket creation, refusals and offline replay"
+"${compose[@]}" down -v >/dev/null
+ln -s "$ROOT" "$work/agentplane"
+export AGENTPLANE_IMAGE="$IMAGE"
+compose+=(-f "$FW/compose.tools.yaml")
+# Inspect the merged model before starting the credential-free example receiver.
+"${compose[@]}" config --format json | python3 -c '
+import json, sys
+model = json.load(sys.stdin)
+services = model["services"]
+receiver = services["tickets"]
+assert not any(receiver.get(k) for k in ("ports", "secrets", "volumes", "environment", "network_mode")), "tickets must stay private and credential-free"
+assert set(receiver["networks"]) == {"tools"} and model["networks"]["tools"]["internal"]
+assert {name for name, service in services.items() if "tools" in service["networks"]} == {"plane", "tickets"}
+'
+"${compose[@]}" up --build --wait --quiet-pull
+for _ in $(seq 1 60); do
+  ops '/runs?outcome=succeeded' >/dev/null && break
+  sleep 1
+done
+boot=$("${compose[@]}" logs --no-color plane)
+for line in 'mcp: tickets: using unencrypted HTTP' 'mcp: tickets <- http://tickets:8000/mcp'; do
+  grep -Fq -- "$line" <<<"$boot" || { echo "missing transport diagnostic: $line"; exit 1; }
+done
+OPS_TOKEN="$OPS_TOKEN" AGENTPLANE_TOKEN="$FRAMEWORK_TOKEN" \
+  python3 "$ROOT/tools/frameworks-governed.py" "$work" "$IMAGE" "${compose[@]}"
+echo "ok: five framework clients, two governed ticket creations and six offline replay verdicts"

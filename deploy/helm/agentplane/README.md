@@ -1,16 +1,13 @@
 # agentplane Helm chart
 
-One plane: the A2A, MCP and operator listeners of `agentplane serve`, from the
-`:full` image. Not published to a chart repository; install it from this
-directory.
+Install the chart from this checkout. It runs the `:full` image and exposes the A2A, MCP and operator endpoints of `agentplane serve`.
+
+For PostgreSQL, supply a local connection from each pod to a database or proxy. For a remote database, configure the proxy to verify upstream TLS. Store the local connection URI in a private file named `store-url` with no trailing newline.
 
 ```sh
-agentplane init --serve plane     # or the container form on the getting-started page
+agentplane init --serve plane
 kubectl create secret generic agentplane-tokens --from-file=tokens.yaml=plane/tokens.yaml
-# Your Postgres, with its password: the connection string is a Secret, read
-# into the pod's environment, never rendered into its args.
-kubectl create secret generic agentplane-store \
-  --from-literal=store="postgres://agentplane:$(cat pg-password)@postgres:5432/agentplane?sslmode=require"
+kubectl create secret generic agentplane-store --from-file=store=store-url
 helm install plane deploy/helm/agentplane \
   --set-file manifest=plane/agent.yaml \
   --set-file policy=plane/policy.cedar \
@@ -18,11 +15,7 @@ helm install plane deploy/helm/agentplane \
   --set storeSecret.existingSecret=agentplane-store
 ```
 
-`store` (a plain value) is for a redb path, or a Postgres connection string
-with no password — one whose server authenticates by other means, such as
-client certificates. A `store` holding a password is refused at render time.
-A passwordless string against a server that trusts the network admits every
-pod that can reach it, so never point one at `trust` authentication.
+The PostgreSQL driver connects over a Unix socket or plaintext TCP and refuses URLs requiring TLS. With a loopback proxy, the local URI can use `127.0.0.1` and `sslmode=disable`. Keep credentials in `storeSecret`. The plain `store` value appears in pod arguments and accepts a redb path or a passwordless PostgreSQL URI.
 
 ## What it renders
 
@@ -69,4 +62,8 @@ annotation, so a rotation followed by `helm upgrade` rolls the Deployment; a
 rotation with no upgrade needs `kubectl rollout restart deployment/<name>`.
 
 `url` defaults to the in-cluster Service; set it, and add the external host to
-`mcp.allowedHosts`, when callers reach the plane through an ingress.
+`mcp.allowedHosts`, when callers reach the plane through an ingress. This setting configures the
+inbound listener. To connect an outbound tool server, configure the container
+with `--mcp NAME=https://host/path` and supply its optional bearer from a
+Kubernetes Secret as `AGENTPLANE_MCP_TOKEN_<NAME>`. The chart has no value
+for outbound server bindings.

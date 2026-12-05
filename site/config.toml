@@ -1,18 +1,9 @@
-# The site is built by one static binary, which is the same argument the runtime
-# makes about itself (P11). No Node toolchain, no node_modules, no hydration
-# model — the output is HTML and CSS, so "ships zero JavaScript" is not a
-# default that a future dependency can quietly take away.
-
 base_url = "https://hupe1980.github.io/agentplane"
 title = "agentplane"
-description = "A durable, replayable, policy-governed agent runtime in Rust. Crash mid-run and resume; replay a run exactly; prove afterwards what happened."
+description = "A Rust runtime for durable agents. Govern tool calls, recover interrupted runs and verify their recorded effects."
 default_language = "en"
 compile_sass = true
 minify_html = true
-# The index is 812 KB, so it is never part of a page load: `search.js` fetches
-# it on the first focus of the search box and not before. A page that is only
-# read still costs zero JavaScript; a page where somebody searches costs the
-# index once, cached thereafter.
 build_search_index = true
 generate_feeds = false
 
@@ -25,12 +16,10 @@ external_links_target_blank = true
 bottom_footnotes = true
 
 [markdown.highlighting]
-# CSS classes rather than inline styles: one build serves both colour schemes,
-# and the palette becomes a stylesheet concern instead of a rebuild.
+extra_grammars = ["grammars/cedar.json"]
 style = "class"
 light_theme = "github-light"
 dark_theme = "github-dark"
-
 
 [search]
 include_title = true
@@ -42,21 +31,13 @@ include_content = true
 repo = "https://github.com/hupe1980/agentplane"
 crate = "https://crates.io/crates/agentplane"
 docsrs = "https://docs.rs/agentplane"
-tagline = "The journal is the plan of record."
 
-# The order documentation sections appear in, on the hub and in every sidebar.
-# Kept here rather than derived from the pages so the *sequence* is a decision
-# somebody made — sorting groups alphabetically would open the documentation
-# with "Build" and bury "Start here" in the middle. `tests/guards/docs.rs`
-# holds this list and the pages' `extra.group` to each other, so a page with a
-# group nobody declared is a page that has vanished from the navigation.
+# Shared navigation order for the docs index and sidebar.
 doc_groups = ["Start here", "Build", "How it works", "Trust", "Operate"]
 
-# One line per group, shown on the documentation index. Keyed by name so
-# `doc_groups` stays the plain list the sidebar iterates.
 [extra.doc_group_lede]
-"Start here" = "Enough to run something and understand what you just ran."
-"Build" = "Writing an agent: what you declare, what the runtime enforces, and how to test it without a provider."
-"How it works" = "The mechanisms, and why each is shaped the way it is. Read these when you need to predict behaviour rather than look it up."
-"Trust" = "What can be proven, by whom, and what each proof deliberately does not cover."
-"Operate" = "Running it: what will change under you, what to pin, and what to do when something is stuck."
+"Start here" = "Run your first agent and inspect its journal."
+"Build" = "Declare capabilities, connect tools and test an agent."
+"How it works" = "Understand effects, recovery and the journal format."
+"Trust" = "Check permissions, verify evidence and manage encryption keys."
+"Operate" = "Deploy a build, diagnose a stopped run and upgrade a store."

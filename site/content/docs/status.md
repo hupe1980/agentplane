@@ -1,167 +1,35 @@
 +++
 title = "Status"
-description = "What is pre-alpha in agentplane, which surfaces to pin, what is deliberately not built, the format-freeze conditions, and how to check any of it yourself."
+description = "How to pin a pre-alpha deployment, retain verifiable exports and check compatibility."
 weight = 19
 
 [extra]
 group = "Operate"
 +++
 
-`agentplane` is published on crates.io and pre-alpha. This page answers three
-questions an adopter has to answer before writing any code: **what will move**,
-**what is deliberately absent**, and **how to check that either answer is still
-true**. What exists is answered by [concepts](@/docs/concepts.md), the
-[API reference](https://docs.rs/agentplane) and the test suite; what changed is
-in the [changelog](https://github.com/hupe1980/agentplane/blob/main/CHANGELOG.md).
-Evaluating against a control catalogue →
-[evaluator questions](@/docs/regulation.md#evaluator-questions).
+Pin the binary or crate version, container image digest, manifest and policy used for each deployment. Keep the matching verifier with exported evidence. Pre-alpha builds can change the journal, API and storage schemas. [Upgrade procedure](@/docs/upgrading.md#procedure)
 
-## 📌 What to pin, and what will move {#what-to-pin-and-what-will-move}
+## What to pin {#what-to-pin-and-what-will-move}
 
-Pre-alpha means every one of these can change, not that they are equally likely
-to. Nothing here is a compatibility promise; it says where the remaining design
-pressure is, grouped by
-[what the freeze will be a promise about](#what-the-freeze-promises).
-
-| Surface | Expect | Why |
-|---|---|---|
-| *What the freeze will cover* | | |
-| **Effect / disposition / recovery vocabulary** | stable | `DidNotHappen`/`InDoubt`/`Landed` and the recovery classes are the load-bearing idea; changing them would be a different system |
-| **Journal record format** | **will change** | not frozen. Every shipped reader reads through an upcaster, but the freeze has not been performed and hard cuts are preferred until it is — see the freeze conditions below, and the export-as-the-durable-artifact position in the meantime |
-| *Additive under the freeze too — a new field, never a removed one* | | |
-| **Manifest schema** | additive, with hard cuts | `deny_unknown_fields` makes an added field safe and a *removed* one a hard failure. The published [JSON Schema](/agentplane/agent.schema.json) is generated from the parser's types and moves with them |
-| *Outside the promise — pin an exact version* | | |
-| **Operator API ([OpenAPI document](/agentplane/openapi.json))** | will change | generated from the routes and the types they answer with, so it moves with them; generate a client per version → [the operator surface](@/docs/operations.md#what-the-endpoints-are-for) |
-| **Error enums** | additive; `#[non_exhaustive]` | they gain variants as the runtime learns to say more — a rate limit is its own variant rather than a generic rejection, and the next distinction will be too. Match with a `_` arm |
-| **`RetryPolicy` fields** | additive | it is a plain struct, so a literal breaks when a field lands. Build with `RetryPolicy::attempts(n)` and the builder methods, or spread `..RetryPolicy::default()` |
-| **Policy seam (`PolicyEngine`, request context)** | stable seam, growing context | the trait is settled; `context` gains attributes as the runtime learns to say more. Guard optional ones with `has` → [security](@/docs/security.md#the-authorization-context) |
-| **Store traits** | stable seam, growing contract | the conformance battery is the contract; it gains cases faster than the traits gain methods |
-| **`testkit`** | stable, additive | it is how embedders test their own stores and skills, so churn here costs more than it saves |
-| **`Skill`, `StepCtx` core methods** | stable in shape, additive | new capabilities arrive as new methods; existing ones are not expected to change signature |
-| **`Runtime` admission** | settled | one door, `Runtime::start`, taking `Tainted<Value>` — wrap an operator's own literal in `Tainted::trusted(..)`. The answer's type follows `.once(..)`; `RunTerms::in_case` means *this exact case*, correlating is `RunTerms::correlated` |
-| **`Tool` / `ToolFailure`** | settled | `Tool::call` returns `ToolFailure`, named by disposition rather than transport; references are `tool://server/name` |
-| **Effect keys** | **will change** | any change to a descriptor's arguments moves every key for that effect kind. A reference names a server and a tool, never a transport, so the key does not move when the transport does |
-| **Store schemas — SQL, redb, and what a blob store writes** | **will change without migration** | there is no migration tooling: recreate rather than migrate. Widening a redb table fails at open rather than at read, and a tombstone carries a version a later build refuses rather than guesses at |
-| **A2A / MCP wire behaviour** | tracks the specs | exact released revisions, not a compatibility range: a revision this crate has not been held to is one it does not claim, and the serving and calling roles differ → [which revisions this plane speaks](@/docs/interop.md#protocol-revisions) |
-
-## 🧊 Format freeze: the conditions, and where they stand {#format-freeze}
-
-**A tamper-evident, offline-verifiable audit trail cannot be signed off as a
-long-term record while its format may break with no migration path.** There is
-no date; there is a condition list, each row naming what it demands and where
-the evidence is.
-
-**Every condition is met.** The freeze itself is a deliberate act — the point
-at which hard cuts stop and a shape change becomes an upcaster plus a version
-bump — with no target release. It lands together with what holds a frozen
-vector, which is not yet in place: a check that every build still reads and
-hashes the vectors earlier builds wrote, a corpus that only gains vectors, and
-the operator vocabulary's spellings pinned as [the promise](#what-the-freeze-promises)
-states them.
-
-| # | Condition | Where the evidence is |
-|---|---|---|
-| 1 | **Canonicalization is versioned and vector-checked** — a rule change must read as *unverifiable*, never as a divergence | RFC 8785 held to the standard's own number vectors → [canonical JSON](@/docs/format.md#canonical-json) |
-| 2 | **Golden corpora for the journal record format** — a fixed set of records every future build must still read and still hash identically | `tests/golden/records.jsonl`, one record per kind, which this build writes byte for byte, with a guard holding the corpus to the record vocabulary. That a later build still reads them is held from the act on |
-| 3 | **Golden vectors for the export format** — the artifact a third party verifies without this crate | `tools/verify_export.py`, re-deriving all 34 record vectors from the [specification](@/docs/format.md#vectors) alone |
-| 4 | **A stated unknown-field policy per durable format** | per format, not once — a record body, a sealed header and an export's framing each say what they refuse → [format](@/docs/format.md#not-promised) |
-| 5 | **Upcasters exercised end-to-end**, not only unit-tested | both stores, `verify`, `restore` and `export` read through an upcaster, and the store battery reads an older record shape back lifted with its bytes as written → [versioning](@/docs/format.md#versioning) |
-| 6 | **A migration and rollback procedure**, written down and rehearsed | [readers before writers](@/docs/upgrading.md#readers-first), the rollback window closing at the first write of a bumped kind, rehearsed in-tree over an export one record shape older than this build writes |
-| 7 | **An algorithm-agility plan** — how SHA-256 is replaced without invalidating history | [written down](@/docs/format.md#algorithm-agility): hashes agile by version, signatures by key, and nothing rehashes stored bytes |
-| 8 | **The deferred format questions are settled** | none is open as a question: each parked record change, and each open item whose specification would move a durable format, is collected as a cost of the act, which a freeze performed first prices at an upcaster rather than a cut |
-| 9 | **The surface the promise attaches to is named** | the artifacts, not either doorway — [below](#what-the-freeze-promises) |
-
-### What the freeze is a promise about {#what-the-freeze-promises}
-
-Both surfaces exist and are published — a crate an embedder links, and a server
-an operator runs against a manifest with no Rust anywhere — and they carry the
-[same guarantees](@/docs/concepts.md). So the promise does not attach to either
-doorway. It attaches to what the guarantees are *made of*:
-
-| | Under the freeze | Terms |
-|---|---|---|
-| **The journal record format** | yes | a shape changes by upcaster and a version bump, never by a hard cut |
-| **The export format** | yes | the artifact a third party verifies, against a published specification a second implementation already reads |
-| **The operator verbs and their vocabulary** | yes | an outcome, a disposition, a recovery class and a run status keep their spelling; a verb gains arguments and does not lose them |
-| **The manifest schema** | additive | an added field is safe by construction, a removed one is a hard failure |
-| **The Rust API** — `Skill`, `StepCtx`, `Runtime`, the store traits | **no** | pre-alpha and additive in intent, pinned by an exact version in practice |
-| **Store schemas** | **no**, deliberately | the journal is the record and a store is an index derived from it; a store is rebuilt from an export rather than migrated |
-
-Linking the crate gets the same promise about everything it stores and
-exports, and takes the ordinary pre-alpha risk on the signatures it compiles
-against.
-
-**Until the freeze**, treat the export as the long-term artifact and the store
-as disposable. `agentplane export` produces framed JSON Lines with a
-checkpoint, `agentplane verify` recomputes it from its own bytes, and
-`agentplane restore` rebuilds a store from it — the procedure is on
-[upgrading](@/docs/upgrading.md#procedure). An export is verifiable by a party
-who has never run this crate.
-
-## 🚫 Deliberately not built {#deliberately-not-built}
-
-**Refused** will not arrive: something in the design forecloses it, and the
-entry says what. **Deferred** names what it is waiting on.
-
-### Refused
-
-| Refused | What forecloses it |
+| Surface | Operator action |
 |---|---|
-| **Cross-run mutual exclusion over a declared resource** | An effect group enforces its footprint *within* a run. Two runs grouping over the same resource are ordered by the resources themselves, not by the plane |
-| **Speaking ACS as an observed agent** — asking an external Guardian to permit each step | ACS-Core's failure posture defaults to *proceed* for a hook that times out and a handshake that never completes, so an adversary who can disrupt the channel converts control into audit. The gate here is inside effect dispatch, and a recorded decision is re-read on a resume rather than re-asked, which a verdict fetched over the network could not be |
-| **[ACP](https://agentclientprotocol.com/) as a control plane** | A permission request is answered from a list of `optionId`s the *agent* supplied; there is no amendment or deferral; a pending request dies with the client process; `rawInput` is arbitrary JSON a field-level gate cannot bind to; and the client's filesystem and terminal are not a sandbox. Recording such a session is supported → [observing an agent you do not run](@/docs/interop.md#observing-an-agent-you-do-not-run) |
-| **Per-capability aggregates as a plane query** | An export carries every record, so each effect's `outbound_bytes` joins to its run's `capability` as a distribution, which a fixed vector of totals cannot give. `count_by_outcome` and `waiting_runs` each answer an operator verb; a baseline names nothing anybody does next. What would change this: a figure an operator acts on *in the plane* that an export cannot supply |
-| **The operator verbs on the MCP tool list** | Who is acting comes from the request's identity, never from its body, and a tool call is arguments — a projection puts the actor there and retires four-eyes. Every operator route already carries its own `api:` capability over HTTP |
-| **A rate-limit wait the runtime takes by suspending** | A suspension inside the retry loop holds a worker and adds an ordered read to every strict cursor, and the peer's window is not a field of the recorded failure. `Retry-After` is honoured up to `RetryPolicy::max_advice` (60 s); a longer wait is a skill's, via `cx.sleep()` with a declared window |
-| **Proving a policy set rather than testing it** | Quantifying over `context.args` needs a declared argument shape per effect kind, which means one Cedar action per kind — a change to the stored action vocabulary. `agentplane policy check` re-derives recorded verdicts, and a bundle loaded with a schema refuses a rule no request can reach |
-| **A curated event type between the journal and the wire** | `Runtime::journal()` plus `JournalStore::read(run, from)` is already a seq-cursored, reconnect-safe stream, and a third vocabulary would drift from both. Live deltas (`ModelCall::streaming_to`) stay advisory and unjournaled, because a durable delta stream is a second truth beside the terminal `Completion` |
+| Binary and stores | Drain active work and export before changing builds. A new build can require a fresh SQL or redb store. |
+| Operator API and manifest | Generate clients from the deployed build’s OpenAPI document. Validate each declaration with that build. |
+| Effects and policies | Record the manifest and policy digests. A change to an effect’s arguments can change its replay key. |
+| Interoperability | Match both ends of a connection to a supported protocol revision. [Protocol revisions](@/docs/interop.md#protocol-revisions) |
 
-### Deferred
+## Format freeze {#format-freeze}
 
-**Serving [ACS](https://github.com/GenAI-Security-Project/agent-control-standard)
-as a Guardian** — so agents this runtime does not execute can be governed by a
-plane that journals the decision. The mapping is close to complete: Cedar is the
-deterministic layer, the sink gate is allow/deny, an amendment is `MODIFY`, an
-approval task is `ASK`, a suspension is `DEFER`, and the audit chain is already
-`SHA-256` over RFC 8785 canonical JSON — ACS's own construction with the fields
-in the other order. *Waiting on:* the wire. Where such a session's record goes is settled →
-[observing an agent you do not run](@/docs/interop.md#observing-an-agent-you-do-not-run).
+The journal and export formats are pre-freeze. The release that wrote an export can verify it offline. Keep the original export, its reader, trusted verification keys and independently obtained checkpoint together with your operating records. [Format and canonical vectors](@/docs/format.md#vectors)
 
-**A measured containment claim.** The runtime claims injection *containment*, not
-immunity, and no external measurement is attached to it. A static attack set
-would manufacture exactly the confidence this project refuses. *Waiting on:* one
-adaptive, defence-aware evaluation, over A2A, graded from the journal — the
-methodology exists in published form
-([2606.26479](https://arxiv.org/abs/2606.26479)).
+### Compatibility scope {#what-the-freeze-promises}
 
-Two things will be published as part of that number rather than under it,
-because each moves it more than the attack set does: **the policy bundle it ran
-under**, since a deterministic gate has no attack-success rate and a deployment
-does, and **how open the tasks were**, since an adaptive attacker does far
-better against a task that leaves the agent latitude about what to do
-([2606.15057](https://arxiv.org/abs/2606.15057)). A containment figure quoted
-without both is a figure about somebody's configuration.
+A verifier can depend on the encoding and record types of the build that wrote an export. Verify older evidence with that build before changing the store or upgrading the API client. [Reading older evidence](@/docs/upgrading.md)
 
-## 🔍 How to check any of this {#how-to-check-any-of-this}
+## Deployment boundaries {#deliberately-not-built}
 
-Nothing on this page is a promise; all of it is checkable.
+The runtime governs effects dispatched through its gate. Tool implementations are responsible for operations inside the tool. A group’s resource footprint applies within one run. External systems provide cross-run locking when required. [Effect semantics](@/docs/effects.md)
 
-```sh
-just anchors    # every mutation still anchors in the code it names
-just features   # every optional feature compiles on its own
-just audit      # no dependency in the tree has a known advisory
-just ci         # lint, feature configurations, examples, docs, packaging
-just ci-full    # the above, plus TLA+ specs and the full mutation sweep
+## Check a build {#how-to-check-any-of-this}
 
-just test-a2a-tck   # the protocol project's own conformance kit, on a live socket
-just test-postgres  # the shared-store backend against a real server
-just test-vault     # the key-ring contract against a real Vault
-just test-live      # the model and embedding drivers against real APIs (costs money)
-
-python3 tools/mutants.py <name> --verify   # one guarantee, end to end
-MUTANTS_SHARD=2/10 just mutants          # one slice, for a machine that is not alone
-```
-
-The mutation sweep breaks each guarantee on purpose and requires the test
-*written for it* to fail. What it reports, and why `just anchors` is not a
-substitute for running it, is on [assurance](@/docs/assurance.md).
+Run `just ci` on the checkout. Use `just ci-full` for the formal specifications and mutation sweep. The Postgres and Vault recipes exercise those backends against running services. [Assurance methods](@/docs/assurance.md)

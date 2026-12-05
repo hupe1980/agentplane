@@ -70,6 +70,7 @@ pub(crate) enum Reach {
         feature = "providers",
         feature = "witness-http",
         feature = "keyring-vault",
+        feature = "mcp-http",
         feature = "a2a",
     ))]
     Configured,
@@ -103,6 +104,7 @@ where
             feature = "providers",
             feature = "witness-http",
             feature = "keyring-vault",
+            feature = "mcp-http",
             feature = "a2a",
         ))]
         Reach::Configured => true,
@@ -355,6 +357,7 @@ mod tests {
                 feature = "providers",
                 feature = "witness-http",
                 feature = "keyring-vault",
+                feature = "mcp-http",
                 feature = "a2a",
             ))]
             return vec![Reach::Configured];
@@ -363,6 +366,7 @@ mod tests {
                 feature = "providers",
                 feature = "witness-http",
                 feature = "keyring-vault",
+                feature = "mcp-http",
                 feature = "a2a",
             )))]
             return Vec::new();

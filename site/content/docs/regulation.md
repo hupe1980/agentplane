@@ -321,7 +321,7 @@ table is still the right one.**
 
 | Question | Answer |
 |---|---|
-| Which format-freeze conditions are not met? | None; the freeze is an act not yet performed, and it lands with the checks that hold a frozen vector and the operator vocabulary's spellings, which are not yet in place → [the conditions](@/docs/status.md#format-freeze) |
+| Is the evidence format frozen? | The format is pre-freeze. Keep the original export and its reader together. [Compatibility scope](@/docs/status.md#format-freeze) |
 | Who threw an emergency stop, or placed a legal hold — and who lifted it? | On the row while it stands, with what established the name — `authenticated` when a credential named it, `asserted` when somebody with the store typed it → [the stop](@/docs/operations.md#the-emergency-stop). A lift or release is journaled as a sealed run of its own (`halt-lifted`, `hold-released`) naming the lifter the same way, listed by `GET /halts?state=lifted` and `GET /holds?state=released` |
 | How much data did a run send? | `EffectStarted.outbound_bytes`, per effect → [volume](@/docs/security.md#volume-is-not-sensitivity-and-the-journal-records-it). `Budget::max_egress_bytes` bounds it, exactly — the size is known before dispatch, so the call that would cross the ceiling is the call refused |
 | How often did policy stop a run from *starting*? | The `agentplane.policy.denials` metric, by action. Not the journal, and [deliberately](@/docs/operations.md#what-no-audit-can-answer-the-runs-that-never-started) |

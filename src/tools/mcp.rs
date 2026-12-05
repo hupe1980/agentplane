@@ -314,6 +314,72 @@ impl McpClient {
         Self::new(server, Arc::new(service), destination)
     }
 
+    /// Connect to an operator-configured Streamable HTTP endpoint. The URL host
+    /// is the destination presented to the egress policy at dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Refuses credentials in URLs and cleartext bearer transmission outside
+    /// loopback. A failed initialization is reported without peer-provided text.
+    #[cfg(feature = "mcp-http")]
+    pub async fn connect_http(
+        server: &str,
+        endpoint: &str,
+        bearer: Option<&str>,
+    ) -> Result<Self, ToolError> {
+        use rmcp::transport::StreamableHttpClientTransport;
+        use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+
+        let refused = |detail: &str| ToolError::Refused {
+            tool: ToolId::new(server, "initialize"),
+            detail: detail.to_owned(),
+        };
+        if endpoint.chars().any(char::is_whitespace) {
+            return Err(refused("an MCP URL cannot contain unescaped whitespace"));
+        }
+        let url = reqwest::Url::parse(endpoint).map_err(|_| refused("invalid MCP URL"))?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| refused("the MCP URL needs a host"))?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(refused(
+                "use an HTTP(S) endpoint without user info, query or fragment; supply credentials through the token setting",
+            ));
+        }
+        let mut config = StreamableHttpClientTransportConfig::with_uri(url.as_str())
+            .reinit_on_expired_session(false);
+        if let Some(token) = bearer {
+            if url.scheme() != "https" && !crate::netguard::is_loopback_name(host) {
+                return Err(refused(
+                    "sending an MCP bearer requires HTTPS outside loopback",
+                ));
+            }
+            if token.is_empty() || reqwest::header::HeaderValue::from_str(token).is_err() {
+                return Err(refused("invalid MCP bearer"));
+            }
+            config = config.auth_header(token);
+        }
+        let client = crate::netguard::guarded_client(crate::netguard::Reach::Configured)
+            .retry(reqwest::retry::never())
+            .build()
+            .map_err(|_| refused("could not initialize the MCP HTTP client"))?;
+        let transport = StreamableHttpClientTransport::with_client(client, config);
+        let connect = Self::connect(server, transport, crate::tools::Destination::remote(host));
+        tokio::time::timeout(Self::DEFAULT_TIMEOUT, connect)
+            .await
+            .map_err(|_| refused("MCP handshake timed out"))?
+            .map_err(|_| ToolError::Unreachable {
+                tool: ToolId::new(server, "initialize"),
+                detail: "MCP handshake failed; check the endpoint, bearer and protocol revision"
+                    .into(),
+            })
+    }
+
     /// Wrap an already-initialised rmcp client.
     ///
     /// Taking the running service rather than a connection string keeps every
@@ -323,8 +389,7 @@ impl McpClient {
     ///
     /// # Why the destination is a parameter and not an inference
     ///
-    /// That choice is also why `destination` is asked for. This crate never
-    /// dereferences an MCP URL: the transport is dialled by the caller, and an
+    /// That choice is also why `destination` is asked for. For a caller-built transport, an
     /// initialised `RunningService` does not disclose the host it reached. So
     /// there is nothing here to parse, and the plane's egress allowlist —
     /// which does set membership on a host — has nothing to judge unless the
@@ -1059,6 +1124,15 @@ impl Effect for McpTaskUpdate {
 
     fn sink_arguments(&self) -> Option<&Value> {
         Some(&self.arguments)
+    }
+
+    fn rebind(&mut self, arguments: Value) -> bool {
+        let Ok(responses) = serde_json::from_value(arguments.clone()) else {
+            return false;
+        };
+        self.input_responses = responses;
+        self.arguments = arguments;
+        true
     }
 
     async fn perform(&self) -> Result<(), EffectError> {

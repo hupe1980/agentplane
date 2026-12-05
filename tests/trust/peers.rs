@@ -35,6 +35,8 @@ use serde_json::{Value, json};
 #[derive(Debug, Default)]
 struct Spy {
     sent: Mutex<Vec<(String, Option<String>, usize)>>,
+    payloads: Mutex<Vec<Value>>,
+    cancel_reply: Option<Value>,
     /// The link ids of every chain that went out, owner first.
     chains: Mutex<Vec<Vec<String>>>,
     task_reads: Mutex<Vec<(String, String, Option<String>)>>,
@@ -47,11 +49,12 @@ impl PeerClient for Spy {
         &self,
         peer: &PeerId,
         _capability: &str,
-        _payload: &Value,
+        payload: &Value,
         acting_as: &Delegation,
         credential: Option<&PeerCredential>,
         _provenance: Option<&agentplane::core::Provenance>,
     ) -> Result<Value, PeerError> {
+        self.payloads.lock().unwrap().push(payload.clone());
         self.sent.lock().unwrap().push((
             peer.to_string(),
             credential.map(|c| c.expose().to_owned()),
@@ -84,6 +87,26 @@ impl PeerClient for Spy {
             "status": {"state": "TASK_STATE_COMPLETED"},
             "artifacts": [{"parts": [{"data": {"reviewed": true}}]}]
         }))
+    }
+    async fn cancel_task(
+        &self,
+        peer: &PeerId,
+        task_id: &str,
+        credential: Option<&PeerCredential>,
+    ) -> Result<Value, PeerError> {
+        let reply = self
+            .cancel_reply
+            .as_ref()
+            .ok_or_else(|| PeerError::Refused {
+                peer: peer.clone(),
+                detail: "this peer transport does not support task cancellation".to_owned(),
+            })?;
+        self.task_reads.lock().unwrap().push((
+            peer.to_string(),
+            task_id.to_owned(),
+            credential.map(|c| c.expose().to_owned()),
+        ));
+        Ok(reply.clone())
     }
 }
 
@@ -1547,6 +1570,49 @@ spec:
         assert_eq!(provider.asked().len(), 2, "strict replay called the model");
     }
 
+    #[tokio::test]
+    async fn a_tool_call_rule_controls_the_payload_and_answer_at_the_peer() {
+        for (position, action, expected) in [
+            ("sinks", "refuse", None),
+            ("sinks", "{redact: '[invoice]'}", Some("[invoice]")),
+            ("sources", "refuse", Some("INV-9")),
+        ] {
+            let rule = format!(
+                "  security:\n    content:\n      rules:\n        - id: invoice\n          match: {{contains: [INV-9, reviewed]}}\n          at: {{{position}: [tool.call]}}\n          then: {action}"
+            );
+            let manifest = Manifest::parse(&ASKS_REVIEWER.replace("  security:", &rule)).unwrap();
+            let spy = Arc::new(Spy::default());
+            let (rt, provider) = desk_plane(&manifest, &spy, desk());
+            provider.will_call_tool(
+                "call_1",
+                "reviewer__audit-check",
+                json!({"invoice":"INV-9"}),
+            );
+            provider.will_say("Inspection complete.");
+            let run = rt
+                .start("desk.answer", Tainted::trusted(json!({})))
+                .run()
+                .await
+                .unwrap();
+            assert_eq!(run.status, RunStatus::Succeeded);
+            let sent = expected
+                .map(|invoice| json!({"invoice":invoice}))
+                .into_iter()
+                .collect::<Vec<_>>();
+            assert_eq!(*spy.payloads.lock().unwrap(), sent);
+            let turn = &provider.asked()[1].exchanges[0].output.to_string();
+            assert_eq!(
+                turn.contains(agentplane::core::REFUSED),
+                action == "refuse",
+                "{turn}"
+            );
+            let replay = rt.replay(run.run_id, Mode::Strict).await.unwrap();
+            assert_eq!(replay.status, RunStatus::Succeeded);
+            assert_eq!(*spy.payloads.lock().unwrap(), sent);
+            assert_eq!(provider.asked().len(), 2);
+        }
+    }
+
     /// **A manifest grant cannot widen the wiring's ceiling.** The registry
     /// entry is the operator's statement of what may reach that peer; the
     /// reviewed grant may only tighten it, as it may for a tool.
@@ -1887,6 +1953,70 @@ async fn the_peer_task_wrappers_dispatch_through_the_registry() {
         "cx.cancel_peer_task did not reach the transport — this refusal is only \
          reachable past the wiring lookup: {reason}"
     );
+}
+
+#[cfg(all(feature = "manifest", feature = "testkit"))]
+#[tokio::test]
+async fn a_tool_call_rule_and_checker_judge_the_peer_task_snapshot() {
+    use agentplane::manifest::Manifest;
+    use agentplane::runtime::Agent;
+    let base = r#"
+apiVersion: agentplane.hupe1980.github.io/v1alpha1
+kind: Agent
+metadata: { name: wrappers, version: "1.0.0" }
+spec:
+  capabilities: { provides: [peer.wrappers] }
+  tools:
+    - {ref: "tool://reviewer.example/audit.check", mutates: false, description: "Review."}
+  budgets: {}
+  security:
+    content:
+"#;
+    for (cancel, external) in [(false, false), (true, false), (false, true)] {
+        let rules = if external {
+            "      checks:\n        - {id: guard, checker: guard, at: {sources: [tool.call]}, on: {S1: refuse}}"
+        } else {
+            "      rules:\n        - {id: snapshot, at: {sources: [tool.call]}, fields: [/value/id], match: {contains: [remote-task-42]}, then: refuse}"
+        };
+        let manifest = Manifest::parse(&format!("{base}{rules}")).unwrap();
+        let spy = Arc::new(Spy {
+            cancel_reply: Some(
+                json!({"id":"remote-task-42", "status":{"state":"TASK_STATE_CANCELED"}}),
+            ),
+            ..Spy::default()
+        });
+        let registry = PeerRegistry::new().allow(
+            reviewer(),
+            PeerGrant::new(Scope::of(["audit.check"])).read_only(),
+        );
+        let rt = Runtime::builder(store())
+            .owner("task-check")
+            .peers(registry, Arc::clone(&spy) as Arc<dyn PeerClient>)
+            .content_checker(crate::content::Scripted::new(vec![Ok(vec!["S1"])]))
+            .agent(Agent::new(&manifest).skill(UsesTheWrappers { cancel }))
+            .build();
+        let run = rt
+            .start("peer.wrappers", Tainted::trusted(json!({})))
+            .run()
+            .await
+            .unwrap();
+        assert!(matches!(run.status, RunStatus::Failed(_)), "{run:?}");
+        let records = rt.journal().read(run.run_id, 1).await.unwrap();
+        if external {
+            assert!(records.iter().any(|r| matches!(r.kind(), RecordKind::EffectStarted {descriptor,..} if descriptor.kind == "content.check")));
+        } else {
+            assert!(records.iter().any(|r| matches!(
+                r.kind(),
+                RecordKind::EffectDone {
+                    content: Some(_),
+                    ..
+                }
+            )));
+        }
+        let replay = rt.replay(run.run_id, Mode::Strict).await.unwrap();
+        assert_eq!(replay.status, run.status);
+        assert_eq!(spy.task_reads.lock().unwrap().len(), 1);
+    }
 }
 
 /// **A task at a peer the declaration never granted is refused.** A task

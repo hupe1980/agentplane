@@ -11,6 +11,12 @@ An erasure obligation is discharged by making data unreadable **everywhere**,
 not by deleting the copy you can reach. This page is how that is done here, and
 what the boundary actually is.
 
+**Choose the deployment before sending sensitive data.** The packaged
+`agentplane serve` writes plaintext journal payloads. Payload sealing requires
+an embedded runtime configured with the sealed stores and a key ring. A backup
+containing plaintext or a recoverable copy of the key needs its own retention
+and deletion procedure.
+
 For the trust model those keys sit inside, see [security](@/docs/security.md).
 
 ---

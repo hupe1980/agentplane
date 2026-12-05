@@ -451,6 +451,7 @@ mod shared {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use crate::postgres_fixture::start_postgres;
     use agentplane::case::{ClaimError, EventStore, TaskStore};
     use agentplane::core::{
         CorrelationKey, EffectKey, InboundEvent, Justification, OnExpiry, Phase, Priority, RunId,
@@ -458,13 +459,6 @@ mod shared {
     };
     use agentplane::journal::JournalStore;
     use agentplane::store::PostgresStore;
-    use testcontainers_modules::postgres::Postgres;
-    use testcontainers_modules::testcontainers::ImageExt;
-    use testcontainers_modules::testcontainers::runners::AsyncRunner;
-
-    /// The `PostgreSQL` release these guards certify against — the same pin,
-    /// for the same reason, as `guards/postgres.rs`.
-    const PG: &str = "18-alpine";
 
     fn at(secs: i64) -> Timestamp {
         Timestamp::from_unix_timestamp(secs).expect("an instant")
@@ -485,11 +479,10 @@ mod shared {
     /// twenty runs is a race the suite blesses nineteen times.
     #[tokio::test]
     async fn postgres_first_acquire_admits_exactly_one_instance() {
-        let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-            eprintln!("skipping: no Docker daemon available");
+        let Some(database) = start_postgres().await else {
             return;
         };
-        let port = container.get_host_port_ipv4(5432).await.expect("port");
+        let port = database.port;
         let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
         let tenant = agentplane::core::TenantId::new("acquire-race").expect("tenant");
         // Two *instances*: separate pools onto one database.
@@ -572,11 +565,10 @@ mod shared {
     /// The TTL granularity refusal, on the shared backend.
     #[tokio::test]
     async fn postgres_refuses_a_sub_second_lease_ttl() {
-        let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-            eprintln!("skipping: no Docker daemon available");
+        let Some(database) = start_postgres().await else {
             return;
         };
-        let port = container.get_host_port_ipv4(5432).await.expect("port");
+        let port = database.port;
         let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
         let store = PostgresStore::connect(&url)
             .await
@@ -624,11 +616,10 @@ mod shared {
     /// A co-located resource cannot dissolve the atomic seam from inside.
     #[tokio::test]
     async fn postgres_atomic_member_cannot_end_the_transaction() {
-        let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-            eprintln!("skipping: no Docker daemon available");
+        let Some(database) = start_postgres().await else {
             return;
         };
-        let port = container.get_host_port_ipv4(5432).await.expect("port");
+        let port = database.port;
         let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
         let store = PostgresStore::connect(&url).await.expect("connect");
         let atomic = store.atomic().expect("postgres lends its transaction");
@@ -707,11 +698,10 @@ mod shared {
     /// idempotent, and the queue serves priority before age.
     #[tokio::test]
     async fn postgres_reclaim_and_queue_match_the_embedded_backend() {
-        let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-            eprintln!("skipping: no Docker daemon available");
+        let Some(database) = start_postgres().await else {
             return;
         };
-        let port = container.get_host_port_ipv4(5432).await.expect("port");
+        let port = database.port;
         let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
         let store = PostgresStore::connect(&url)
             .await
@@ -772,11 +762,10 @@ mod shared {
     /// the `unclaimed` dead-letter wording.
     #[tokio::test]
     async fn postgres_event_contracts_match_the_embedded_backend() {
-        let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-            eprintln!("skipping: no Docker daemon available");
+        let Some(database) = start_postgres().await else {
             return;
         };
-        let port = container.get_host_port_ipv4(5432).await.expect("port");
+        let port = database.port;
         let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
         let store = PostgresStore::connect(&url)
             .await
@@ -899,11 +888,10 @@ mod shared {
     /// exactly why a silent skip would hide them forever.
     #[tokio::test]
     async fn postgres_reports_an_unparsable_run_id_as_corruption() {
-        let Ok(container) = Postgres::default().with_tag(PG).start().await else {
-            eprintln!("skipping: no Docker daemon available");
+        let Some(database) = start_postgres().await else {
             return;
         };
-        let port = container.get_host_port_ipv4(5432).await.expect("port");
+        let port = database.port;
         let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
         let tenant = agentplane::core::TenantId::new("corrupt-scan").expect("tenant");
         let store = PostgresStore::connect(&url)

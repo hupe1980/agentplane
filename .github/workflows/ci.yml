@@ -38,6 +38,42 @@ jobs:
           tool: zola@0.22.1
       - run: just ci
 
+  python-bindings:
+    permissions:
+      contents: read
+    env:
+      BINDINGS_DIST: target/python-bindings-dist/${{ github.run_id }}-${{ github.run_attempt }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, python: "3.10" }
+          - { os: macos-latest, python: "3.15" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: python-bindings
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.13"
+      - uses: extractions/setup-just@v2
+      - run: just python-bindings "$BINDINGS_PYTHON" "$BINDINGS_DIST"
+        env:
+          BINDINGS_PYTHON: ${{ matrix.python }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pyagentplane-${{ runner.os }}-${{ runner.arch }}-cp${{ matrix.python }}
+          path: |
+            ${{ env.BINDINGS_DIST }}/*.whl
+            ${{ env.BINDINGS_DIST }}/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
   # Each seam with *only* its own features on — the configuration an embedder
   # who wants that seam and nothing else actually builds. The `--all-features`
   # run above would hide a seam that quietly depends on another being present.
@@ -187,3 +223,4 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.94.1
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --all-features
+      - run: cargo check --locked --manifest-path python/Cargo.toml

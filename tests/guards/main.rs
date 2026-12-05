@@ -26,6 +26,8 @@ mod memory;
 mod metrics;
 mod outbox;
 mod postgres;
+#[cfg(feature = "postgres")]
+mod postgres_fixture;
 mod push;
 mod quota;
 mod rate;

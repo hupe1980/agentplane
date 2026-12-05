@@ -1,6 +1,6 @@
 name: Release
 
-# Recheck the tagged crate before obtaining a publisher identity.
+# Recheck dependencies on the tagged commit before publishing any artifact.
 on:
   push:
     tags: ["v*"]
@@ -10,6 +10,7 @@ env:
 
 jobs:
   qualify-release:
+    needs: python-distributions
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -35,7 +36,21 @@ jobs:
           [ "$tag" = "$crate" ] || { echo "::error::tag v$tag != Cargo.toml $crate"; exit 1; }
 
       - uses: taiki-e/install-action@cargo-audit
-      - run: just audit
+      - name: Audit the tagged dependencies
+        run: |
+          tools/release/check-lock.sh "$GITHUB_SHA"
+          git rev-parse HEAD
+          sha256sum Cargo.lock python/Cargo.lock
+          cargo audit --version
+          just audit
+          just python-bindings-audit
+          db_head=$(git -C "${CARGO_HOME:-$HOME/.cargo}/advisory-db" rev-parse HEAD)
+          remote=$(git ls-remote --exit-code https://github.com/RustSec/advisory-db.git HEAD)
+          [[ "$db_head" == "${remote%%[[:space:]]*}" ]] || { echo "Stale advisory database"; exit 1; }
+          echo "RustSec revision $db_head"
+          python3 tools/release/check-index.py
+          (cd python && python3 ../tools/release/check-index.py)
+          date -u '+Registry observed at %FT%TZ'
       - run: just package
 
   publish-crate:
@@ -54,6 +69,7 @@ jobs:
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
       - name: Publish the audited crate
         run: |
+          tools/release/check-lock.sh "$GITHUB_SHA"
           cargo publish --locked -p agentplane
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates.outputs.token }}
@@ -250,7 +266,7 @@ jobs:
           - variant: slim
             features: cli
           - variant: full
-            features: cli,mcp,mcp-stdio,mcp-server-http,a2a,a2a-server,http,cedar,keyring,media,opendal,signing,witness-http,postgres,push
+            features: cli,mcp,mcp-stdio,mcp-http,mcp-server-http,a2a,a2a-server,http,cedar,keyring,media,opendal,signing,witness-http,postgres,push
           - platform: linux/amd64
             runner: ubuntu-latest
           - platform: linux/arm64
@@ -423,3 +439,117 @@ jobs:
           subject-name: ghcr.io/${{ github.repository }}
           subject-digest: ${{ steps.digest.outputs.value }}
           push-to-registry: true
+
+  python-distributions:
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-22.04, platform: linux-x86_64}
+          - {runner: ubuntu-22.04-arm, platform: linux-aarch64}
+          - {runner: macos-latest, platform: macos-arm64}
+          - {runner: macos-15-intel, platform: macos-x86_64}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.13"
+      - name: Build and verify the distributions
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(--python 3.10 --out-dir qualified)
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            mkdir "$RUNNER_TEMP/wheels"
+            docker run --rm -v "$PWD:/io:ro" -w /io/python \
+              -v "$RUNNER_TEMP/wheels:/dist" -e CARGO_TARGET_DIR=/tmp/target \
+              ghcr.io/pyo3/maturin@sha256:50bf2ff99eeff7b09332bad9baf4a5e925e2502304ae2f88f48ce8c06fd9957c \
+              build --release --locked --compatibility manylinux2014 \
+              --interpreter /opt/python/cp310-cp310/bin/python --out /dist
+            args+=(--wheel "$RUNNER_TEMP"/wheels/*.whl)
+          fi
+          python3 tools/python-bindings.py "${args[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pypi-wheel-${{ matrix.platform }}
+          path: qualified/*.whl
+          if-no-files-found: error
+      - if: matrix.platform == 'linux-x86_64'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pypi-sdist
+          path: qualified/*.tar.gz
+          if-no-files-found: error
+
+  prepare-pypi:
+    needs: [release, python-distributions]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      complete: ${{ steps.registry.outputs.complete }}
+      artifact_id: ${{ steps.handoff.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          digest-mismatch: error
+          pattern: pypi-*
+          path: qualified
+      - id: registry
+        run: python3 tools/release/pypi.py preflight --tag "$GITHUB_REF_NAME" --dist qualified --stage pending
+      - id: handoff
+        if: steps.registry.outputs.complete == 'false'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pending-python-${{ github.run_attempt }}
+          path: pending/
+          if-no-files-found: error
+      - name: Confirm the upload has an immutable artifact ID
+        if: steps.registry.outputs.complete == 'false'
+        env:
+          ARTIFACT_ID: ${{ steps.handoff.outputs.artifact-id }}
+        run: '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
+
+  publish-pypi:
+    needs: prepare-pypi
+    if: needs.prepare-pypi.outputs.complete == 'false'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/pyagentplane/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          digest-mismatch: error
+          artifact-ids: ${{ needs.prepare-pypi.outputs.artifact_id }}
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  verify-pypi:
+    needs: [prepare-pypi, publish-pypi]
+    if: ${{ !cancelled() && needs.prepare-pypi.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          digest-mismatch: error
+          pattern: pypi-*
+          path: qualified
+      - run: python3 tools/release/pypi.py postflight --tag "$GITHUB_REF_NAME" --dist qualified

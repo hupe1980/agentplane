@@ -39,6 +39,7 @@ concepts/
 # Not to be confused with `tla/`, which holds the formal models and ships.
 /specs/
 /.specify/
+/.agents/skills/speckit-*/
 # Backups written by tools/mutants.py while a mutation is applied. Present only
 # between apply and revert; an interrupted sweep leaves one behind, and it must
 # not be mistaken for source.
@@ -54,5 +55,10 @@ concepts/
 __pycache__/
 *.py[cod]
 
-# Python placeholder package build output
+# Python distribution artifacts and editable native builds
 /python/dist/
+/python/src/pyagentplane/_native*.so
+/python/src/pyagentplane/_native*.pyd
+
+# Local bug reports and feature requests for dependencies.
+/FEEDBACK_*.md

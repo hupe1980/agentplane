@@ -1995,7 +1995,7 @@ impl Manifest {
             }
             let Some(id) = crate::tools::ToolId::parse(&grant.reference) else {
                 return Err(ManifestError::Syntax(format!(
-                    "spec.tools: '{}' is not an exact tool://server/name reference",
+                    "spec.tools: '{}' is not an exact tool://server/name reference. Each component accepts ASCII letters, digits, dots and single internal underscores",
                     grant.reference
                 )));
             };
