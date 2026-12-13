@@ -30,6 +30,8 @@ format, the old export does not cross the cut. It stays the record of the old
 history, readable by the build that wrote it and checkable offline by
 `agentplane verify` of that build.
 
+For 0.63, record golden fixtures again with the original specialist logic before testing a candidate. Earlier conclusions have no returned-output baseline. Strict verification reports that the answer cannot be checked. The conclusion shares the journal's 1 MiB record limit. Return a blob reference for large results.
+
 A content policy can change replay behavior without changing the store schema.
 When upgrading to a build that applies `tool.call` rules to peer and task
 traffic, drain affected runs first. A redaction can change an effect key and

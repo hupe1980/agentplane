@@ -500,6 +500,7 @@ async fn seal_more(store: &agentplane::store::RedbStore, n: usize) {
             .expect("append");
         let head = store.head(run).await.expect("head");
         let concluded = RecordKind::RunConcluded {
+            output: None,
             outcome: "succeeded".into(),
             reason: None,
             exhaustion: None,
@@ -662,6 +663,7 @@ async fn a_stale_witness_is_healed_with_a_proof_from_its_cursor() {
             .expect("append");
         let head = store.head(run).await.expect("head");
         let concluded = RecordKind::RunConcluded {
+            output: None,
             outcome: "succeeded".into(),
             reason: None,
             exhaustion: None,

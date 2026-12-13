@@ -905,6 +905,7 @@ async fn a_timer_for_a_concluded_run_finishes_it_rather_than_waking_it() {
             vec![agentplane::journal::Append::new(
                 out.run_id,
                 agentplane::journal::RecordKind::RunConcluded {
+                    output: None,
                     outcome: "succeeded".to_owned(),
                     reason: None,
                     exhaustion: None,

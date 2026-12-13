@@ -1215,6 +1215,7 @@ fn concluded(run: RunId, outcome: &str) -> Append {
     Append::new(
         run,
         RecordKind::RunConcluded {
+            output: None,
             outcome: outcome.to_owned(),
             reason: None,
             exhaustion: None,

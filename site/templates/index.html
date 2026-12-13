@@ -5,7 +5,7 @@
   <h1>Govern tool calls. <em>Replay the run.</em></h1>
   <p class="lede">
     Use a manifest to grant tool access and check arguments before dispatch.
-    The Rust runtime journals each effect so you can resume an interrupted run or replay a completed one.
+    Resume interrupted runs from the journal. Strict replay checks the returned answer and identifies the first field that changed.
   </p>
   <p class="cta">
     <a class="btn primary" href="{{ get_url(path='@/docs/getting-started.md') }}#zero-to-governed">Try a governed call</a>
@@ -46,7 +46,7 @@
   <dl class="stats">
     <div><dt>14</dt><dd>TLA+ specifications checked in CI</dd></div>
     <div><dt>78</dt><dd>deliberately broken specs, each with a named check</dd></div>
-    <div><dt>1722</dt><dd>code mutations, each naming the one test that must fail</dd></div>
+    <div><dt>1723</dt><dd>code mutations, each naming the one test that must fail</dd></div>
     <div><dt>0</dt><dd>unsafe blocks — <code>forbid(unsafe_code)</code></dd></div>
   </dl>
   <p class="fine"><a href="{{ get_url(path='@/docs/assurance.md') }}">Read the assurance methods and their limits</a>.</p>

@@ -1,6 +1,6 @@
 base_url = "https://hupe1980.github.io/agentplane"
 title = "agentplane"
-description = "A Rust runtime for durable agents. Govern tool calls, recover interrupted runs and verify their recorded effects."
+description = "A Rust runtime for durable agents. Govern tool calls, recover interrupted runs and verify recorded effects and answers."
 default_language = "en"
 compile_sass = true
 minify_html = true

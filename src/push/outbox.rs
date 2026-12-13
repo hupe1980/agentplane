@@ -441,6 +441,7 @@ impl Projection for RunCompleted {
         // here for the same reason: a field added to `RunConcluded` must ask
         // this projection deliver-or-not at the build, not default to silence.
         let RecordKind::RunConcluded {
+            output: _,
             outcome,
             reason,
             exhaustion,

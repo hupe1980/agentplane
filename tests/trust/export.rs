@@ -1349,6 +1349,7 @@ async fn a_run_that_changed_hands_restores_with_its_epochs() {
             vec![Append::new(
                 run,
                 RecordKind::RunConcluded {
+                    output: None,
                     outcome: "succeeded".to_owned(),
                     chain_head: head.hash,
                     reason: None,
@@ -3119,6 +3120,7 @@ async fn a_sealing_record_claiming_a_foreign_head_is_caught_offline() {
                 Append::new(
                     run,
                     RecordKind::RunConcluded {
+                        output: None,
                         outcome: "succeeded".into(),
                         // Not the head this conclusion sits on.
                         chain_head: Digest::of(b"some other history"),
@@ -4056,6 +4058,7 @@ async fn admitted(store: &Arc<dyn JournalStore>, input: Value) -> (RunId, Epoch)
 /// A conclusion under `outcome`, drawn over `chain_head`.
 fn concluded(outcome: &str, chain_head: Digest) -> RecordKind {
     RecordKind::RunConcluded {
+        output: None,
         outcome: outcome.into(),
         reason: None,
         exhaustion: None,

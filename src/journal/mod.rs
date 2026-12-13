@@ -29,7 +29,8 @@ pub use calls::{Call, calls};
 pub use failure::{FailedEffect, failed_effect};
 pub use note::{NoteSignature, SignedNote, key_id};
 pub use record::{
-    AgentIdentity, Append, BoundSubject, Record, RecordBody, RecordKind, SubjectBinding,
+    AgentIdentity, Append, BoundSubject, Record, RecordBody, RecordKind, RecordedOutput,
+    SubjectBinding,
 };
 pub use replay::{
     Divergence, EffectReplay, ReplayCursor, StepCursor, Unconsumed, undecided_effects,

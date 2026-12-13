@@ -850,6 +850,7 @@ async fn a_sealing_record_claiming_a_foreign_head_is_a_finding() {
             Append::new(
                 run,
                 RecordKind::RunConcluded {
+                    output: None,
                     outcome: "succeeded".into(),
                     // Not the head this conclusion sits on.
                     chain_head: Digest::of(b"some other history"),
@@ -919,6 +920,7 @@ async fn run_holding(
             vec![Append::new(
                 run,
                 RecordKind::RunConcluded {
+                    output: None,
                     outcome: "succeeded".into(),
                     chain_head: head.hash,
                     reason: None,
@@ -1566,6 +1568,7 @@ async fn conclude(
         vec![Append::new(
             run,
             RecordKind::RunConcluded {
+                output: None,
                 outcome: outcome.to_owned(),
                 chain_head: head.hash,
                 reason: None,

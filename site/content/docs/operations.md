@@ -924,9 +924,9 @@ declaration digest the run was admitted under and the one in hand:
 
 | Verdict | Means |
 |---|---|
-| **verified** | Every recorded effect was asked for again, in order, and the run reached the ending it recorded — a recorded failure included: the recorded ending is what is verified. Under a different digest it reads *no divergence on this run*, which says nothing about the next input |
-| **diverged** | The first effect this build asked for differently, or beyond the record, or never asked for — with its step, phase and both keys. Or every effect matched and the run ended differently |
-| **cannot replay** | A reason that is not the edit, named: *erased* (sealed to a destroyed key), *key absent* (sealed, and this plane holds no key ring — nothing is known to be erased), *canonicalization changed*, *entry point removed* (the file no longer provides the capability the run executed), *not concluded*, or *ended by an act* (a cancellation, abandonment or sweep its steps did not decide — one found at a dispatch inside a step replays, and is verified) |
+| **verified** | Replay reproduced the effect history, ending and, for a concluded execution, its returned JSON. A faithful replay of a failed run can verify. Under a different digest it reads *no divergence on this run*, which says nothing about the next input |
+| **diverged** | The first effect this build asked for differently, or beyond the record, or never asked for — with its step, phase and both keys. A changed ending names both outcomes. A changed answer names the first differing JSON Pointer |
+| **cannot replay** | A reason that is not the edit, named: *erased* (sealed to a destroyed key), *key absent* (sealed, and this plane holds no key ring — nothing is known to be erased), *canonicalization changed*, *entry point removed* (the file no longer provides the capability the run executed), *not concluded*, *no recorded output baseline* (record the fixture again), or *ended by an act* (a cancellation, abandonment or sweep its steps did not decide — one found at a dispatch inside a step replays, and is verified) |
 
 It writes nothing — no lease, no conclusion, no index moves — and it reaches
 nothing: every provider, tool server and peer the manifest names is answered
@@ -968,8 +968,7 @@ store does not hold exits `1`, whatever `--from` names.
 
 ### A run's answer {#a-runs-answer}
 
-A run's answer is not stored: a **strict replay** re-derives it from the
-journal, performing nothing and writing nothing. `Runtime::output(run)` is that
+A concluded execution records its returned JSON for comparison. A **strict replay** re-derives the answer and its label, and checks the value against that baseline. `Runtime::output(run)` is that
 read, and `GET /runs/{run}/output` serves it with the value's label — trust,
 sensitivity and every source that shaped it.
 

@@ -116,6 +116,16 @@ fn no_provider_message(target: &str, available: &[String]) -> String {
 #[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum RuntimeError {
+    #[error("run {run} has no recorded output baseline; record the golden run again")]
+    ReplayOutputUnavailable { run: crate::core::RunId },
+
+    /// Effects and ending matched, but the returned JSON changed.
+    #[error("run {run} returned different output at JSON Pointer {pointer:?}")]
+    ReplayOutputDiffers {
+        run: crate::core::RunId,
+        pointer: String,
+    },
+
     #[error("policy denied: {0}")]
     PolicyDenied(#[from] PolicyError),
 

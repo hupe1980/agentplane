@@ -1075,6 +1075,7 @@ async fn sealed_run(store: &agentplane::store::RedbStore) -> agentplane::RunId {
         .expect("append");
     let head = store.head(run).await.expect("head");
     let concluded = RecordKind::RunConcluded {
+        output: None,
         outcome: "succeeded".into(),
         reason: None,
         exhaustion: None,

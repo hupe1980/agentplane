@@ -50,6 +50,23 @@ pub struct AgentIdentity {
     pub publisher: Option<crate::core::KeyId>,
 }
 
+/// What a completed execution returned, including an explicit JSON null.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordedOutput {
+    Absent,
+    Returned(Value),
+}
+
+impl RecordedOutput {
+    pub(crate) fn value(&self) -> Option<&Value> {
+        match self {
+            Self::Absent => None,
+            Self::Returned(value) => Some(value),
+        }
+    }
+}
+
 /// The typed view of a record's `(kind, version, payload)`.
 ///
 /// Serialized as an internally-tagged enum so the payload stays inspectable in
@@ -805,6 +822,9 @@ pub enum RecordKind {
     /// than one of these, and why the *last* one is the run's answer.
     RunConcluded {
         outcome: String,
+        /// The execution's output baseline. Administrative conclusions carry none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<RecordedOutput>,
         /// The run's **own** account of why it ended — and only that.
         ///
         /// Present for the endings the runtime reached by itself: a failure, a

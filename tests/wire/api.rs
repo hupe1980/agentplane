@@ -3460,6 +3460,7 @@ async fn append_conclusion(
             vec![Append::new(
                 run,
                 RecordKind::RunConcluded {
+                    output: None,
                     outcome: outcome.to_owned(),
                     reason: Some("written by another build".into()),
                     exhaustion,

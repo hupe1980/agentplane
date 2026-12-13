@@ -20,7 +20,7 @@ pub struct RecordView {
     pub phase: String,
     pub effect_key: Option<String>,
     pub kind: String,
-    #[schemars(extend("x-agentplane-holds" = "The record's payload in the published record format, tagged by `kind`."))]
+    #[schemars(extend("x-agentplane-holds" = "Journal payload tagged by `kind`. Run history omits the returned output on a conclusion."))]
     pub record: Value,
 }
 
@@ -34,6 +34,13 @@ pub struct RecordView {
 /// — it names the call rather than reproducing what it sent.
 #[must_use]
 pub fn record_view(r: &super::Record) -> RecordView {
+    let mut record = serde_json::to_value(r.kind()).unwrap_or(Value::Null);
+    // Reading history and reading the returned answer have separate permissions.
+    if matches!(r.kind(), super::RecordKind::RunConcluded { .. })
+        && let Some(fields) = record.as_object_mut()
+    {
+        fields.remove("output");
+    }
     RecordView {
         seq: r.seq(),
         run: r.body.run.to_string(),
@@ -45,6 +52,6 @@ pub fn record_view(r: &super::Record) -> RecordView {
         // The join to `agentplane.effect.key` on the span that performed it.
         effect_key: r.effect_key().map(|k| k.to_string()),
         kind: r.kind().kind_str().to_owned(),
-        record: serde_json::to_value(r.kind()).unwrap_or(Value::Null),
+        record,
     }
 }

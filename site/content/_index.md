@@ -1,6 +1,6 @@
 +++
 title = "agentplane"
-description = "A durable, replayable, policy-governed agent runtime in Rust. Crash mid-run and resume, replay a run performing nothing, and prove afterwards what happened."
+description = "Build durable AI agents in Rust. Govern tool calls, resume interrupted runs, and use strict replay to find the first field that changed in a returned answer."
 template = "index.html"
 
 [extra]

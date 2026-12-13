@@ -169,6 +169,7 @@ impl SweepLedger {
         let sealed = crate::journal::Append::new(
             run,
             RecordKind::RunConcluded {
+                output: None,
                 outcome: SWEEP_OUTCOME.to_owned(),
                 reason: None,
                 exhaustion: None,

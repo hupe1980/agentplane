@@ -19,7 +19,9 @@ use crate::core::{
     InboundEvent, Ledger, Outcome, Phase, PlanIR, PlanNode, PolicyBundleIdentity, RunId,
     RuntimeError, Skill, SkillDescriptor, Spend, StepId, Tainted, WallClock,
 };
-use crate::journal::{Append, JournalStore, Record, RecordKind, ReplayCursor, StepCursor};
+use crate::journal::{
+    Append, JournalStore, Record, RecordKind, RecordedOutput, ReplayCursor, StepCursor,
+};
 use crate::runtime::BuildError;
 
 use super::ctx::{CaseContext, Mode, Pass, StepCtx};
@@ -2694,7 +2696,7 @@ impl Runtime {
         // from the admitted input as well as the frozen plan, because a run
         // need not have been planned to have been admitted.
         let input_sealed = records.iter().any(
-            |r| matches!(r.kind(), RecordKind::RunAdmitted { input, .. } if sealed_payload(input)),
+            |r| matches!(r.kind(), RecordKind::RunAdmitted { input, .. } if crate::journal::payload::is_sealed(input)),
         );
         if input_sealed || payloads_erased(&records) {
             return Err(refused(
@@ -3206,6 +3208,7 @@ impl Runtime {
                 vec![Append::new(
                     run,
                     RecordKind::RunConcluded {
+                        output: None,
                         outcome: outcome.to_owned(),
                         reason: reason.map(str::to_owned),
                         exhaustion: None,
@@ -4439,16 +4442,15 @@ impl Runtime {
             // same answer the closed-run path gives, and for the same reason:
             // the spend belongs to the pass that did the work.
             consumed: Consumed::default(),
-            // A step's result is reconstructed by replay rather than stored, so
-            // there is none to hand back here. See `Admission::Replayed`.
+            // This status read does not execute the steps that derive the labeled output.
             output: None,
         }))
     }
 
     /// What a run answered, **with its label** — `None` unless it succeeded.
     ///
-    /// A run's answer is not stored: it is the value the run's last step
-    /// produced, and a strict replay re-derives it from the journal, performing
+    /// Strict replay re-derives the labeled answer and checks its JSON against
+    /// the recorded output, performing
     /// no effect, taking no lease and writing nothing. This is that read under
     /// its own name, the one the keyed [`settle`](RunRequest::settle), the A2A
     /// task projection and the MCP task result each perform.
@@ -5181,6 +5183,7 @@ impl Runtime {
                     vec![Append::new(
                         run,
                         RecordKind::RunConcluded {
+                            output: Some(RecordedOutput::Absent),
                             outcome: RunStatus::Failed(String::new()).as_str().to_owned(),
                             reason: Some(format!(
                                 "the run's registration was refused ({open_failed}), so this \
@@ -5466,7 +5469,8 @@ impl Runtime {
     /// Re-execute a recorded run from its journal.
     ///
     /// * [`Mode::Strict`] verifies determinism: every effect must match, and the
-    ///   run must not want any effect the journal lacks.
+    ///   run must not want any effect the journal lacks. When the ending matches,
+    ///   a changed returned value raises `ReplayOutputDiffers` with its JSON Pointer.
     /// * [`Mode::Resume`] recovers a crashed run: history is replayed, then
     ///   execution continues live from wherever the record ends.
     ///
@@ -5505,8 +5509,8 @@ impl Runtime {
     ///
     /// [`replay`](Self::replay) with [`Mode::Strict`], answered as a
     /// [`Verdict`](super::Verdict) rather than a status: *verified* when every
-    /// recorded effect was asked for again and the run reached the ending it
-    /// recorded, whatever that ending was; *diverged* at the first effect this
+    /// recorded effect was asked for again and replay reproduced the recorded
+    /// ending and returned output, whatever that ending was; *diverged* at the first effect this
     /// build asked for differently; *cannot replay* when the run cannot be
     /// re-derived here, for a reason that is not the declaration. Both
     /// revisions are named on every answer — the one the run was admitted
@@ -5524,16 +5528,7 @@ impl Runtime {
     pub async fn verify(&self, run: RunId) -> Result<super::Verdict, RuntimeError> {
         use super::{CannotReplay, Finding};
 
-        let records = self
-            .store
-            .read(run, 1)
-            .await
-            .map_err(RuntimeError::from_store)?;
-        if records.is_empty() {
-            return Err(RuntimeError::Store(crate::core::StoreError::NotFound(
-                run.to_string(),
-            )));
-        }
+        let records = self.replay_history(run).await?;
         let recorded = records.iter().find_map(|r| match r.kind() {
             RecordKind::RunAdmitted { governed_by, .. } => governed_by.as_deref().cloned(),
             _ => None,
@@ -5573,7 +5568,7 @@ impl Runtime {
         let mut divergence = None;
         let replayed = self
             .replay_under(
-                run,
+                &records,
                 Pass::Strict,
                 None,
                 Claim::Standing,
@@ -5590,6 +5585,12 @@ impl Runtime {
                 recorded: ending,
                 replayed: outcome.status.as_str().to_owned(),
             },
+            (Err(RuntimeError::ReplayOutputUnavailable { .. }), _) => {
+                Finding::CannotReplay(CannotReplay::OutputUnavailable)
+            }
+            (Err(RuntimeError::ReplayOutputDiffers { pointer, .. }), _) => {
+                Finding::OutputDiffers { pointer }
+            }
             (Err(RuntimeError::PayloadsErased { .. }), _) => {
                 Finding::CannotReplay(CannotReplay::Erased)
             }
@@ -5698,9 +5699,19 @@ impl Runtime {
         claim: Claim,
     ) -> Result<RunOutcome, RuntimeError> {
         let mut dispatched = false;
-        let outcome = self
-            .replay_under(run, mode, lease.as_ref(), claim, &mut dispatched, &mut None)
-            .await;
+        let outcome = async {
+            let records = self.replay_history(run).await?;
+            self.replay_under(
+                &records,
+                mode,
+                lease.as_ref(),
+                claim,
+                &mut dispatched,
+                &mut None,
+            )
+            .await
+        }
+        .await;
 
         // Idempotent: a resume that reached a conclusion already handed its
         // lease back in `conclude`, and re-releasing the same epoch changes
@@ -5735,16 +5746,8 @@ impl Runtime {
         outcome
     }
 
-    #[allow(clippy::too_many_lines)]
-    async fn replay_under(
-        &self,
-        run: RunId,
-        mode: Pass,
-        lease: Option<&crate::journal::Lease>,
-        claim: Claim,
-        dispatched: &mut bool,
-        divergence: &mut Option<crate::journal::Divergence>,
-    ) -> Result<RunOutcome, RuntimeError> {
+    /// One verified snapshot for the execution, ending and returned output.
+    async fn replay_history(&self, run: RunId) -> Result<Vec<Record>, RuntimeError> {
         let records = self
             .store
             .read(run, 1)
@@ -5763,15 +5766,35 @@ impl Runtime {
         // record fails before we get here; this catches the structural attacks
         // that survive individually-valid records — deletion, reordering, and
         // splicing history from another run.
+        if let Some(record) = records.iter().find(|r| r.body.run != run) {
+            return Err(RuntimeError::from_store(crate::core::StoreError::Corrupt {
+                seq: record.seq(),
+                detail: format!("expected run {run}, found {}", record.body.run),
+            }));
+        }
         Record::verify_chain(&records, Digest::ZERO).map_err(RuntimeError::from_store)?;
 
-        ensure_replayable_canon(&records)?;
+        Ok(records)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn replay_under(
+        &self,
+        records: &[Record],
+        mode: Pass,
+        lease: Option<&crate::journal::Lease>,
+        claim: Claim,
+        dispatched: &mut bool,
+        divergence: &mut Option<crate::journal::Divergence>,
+    ) -> Result<RunOutcome, RuntimeError> {
+        let run = records[0].body.run;
+        ensure_replayable_canon(records)?;
 
         if mode == Pass::Resume
             && let Some(outcome) = self
                 .recover_quota_before_resume(
                     run,
-                    &records,
+                    records,
                     lease.expect("resume holds a lease"),
                     claim == Claim::Recovering,
                 )
@@ -5782,7 +5805,7 @@ impl Runtime {
 
         if mode == Pass::Resume
             && let Some(outcome) = self
-                .closed_resume_outcome(run, &records, lease.expect("resume holds a lease"))
+                .closed_resume_outcome(run, records, lease.expect("resume holds a lease"))
                 .await?
         {
             return Ok(outcome);
@@ -5794,14 +5817,14 @@ impl Runtime {
         // close.
         if mode == Pass::Resume
             && let Some(outcome) = self
-                .abandon_if_decided(run, &records, lease.expect("resume holds a lease"))
+                .abandon_if_decided(run, records, lease.expect("resume holds a lease"))
                 .await?
         {
             return Ok(outcome);
         }
 
         if mode == Pass::Resume {
-            refuse_resume_over_undone_work(run, &records)?;
+            refuse_resume_over_undone_work(run, records)?;
         }
 
         // **Read after the conclusions above, and that ordering is the rule.**
@@ -5818,7 +5841,7 @@ impl Runtime {
                 RuntimeError::PlanContract("journal has no RunAdmitted record".into())
             })?;
         let (plan, successors) =
-            frozen_plans(run, &records).map_err(|e| self.sealed_or_erased(e))?;
+            frozen_plans(run, records).map_err(|e| self.sealed_or_erased(e))?;
 
         // Only a plane that can drive the run judges it. A plane holding no
         // provider for the run's steps — an operator's terminal, a fleet
@@ -5828,7 +5851,7 @@ impl Runtime {
         // plane could never have continued.
         if mode == Pass::Resume {
             self.refuse_undrivable(std::iter::once(&plan).chain(&successors))?;
-            self.refuse_caseless(run, &records)?;
+            self.refuse_caseless(run, records)?;
         }
 
         // Resume can dispatch new effects past the end of history, so it is
@@ -5846,18 +5869,16 @@ impl Runtime {
         // its answers work here — reopen on a plane holding the recorded
         // revision, or abandon.
         if mode == Pass::Resume
-            && let Some(refusal) = self.resume_refusal(&records)?
+            && let Some(refusal) = self.resume_refusal(records)?
         {
             let lease = lease.expect("resume holds a lease");
-            return self
-                .quarantine_refused(run, &records, lease, &refusal)
-                .await;
+            return self.quarantine_refused(run, records, lease, &refusal).await;
         }
 
         // A resume executes the run, so it registers it first: what it adds is
         // whatever an admission that failed or died partway never wrote.
         if mode == Pass::Resume {
-            self.register(run, recorded_case_id(&records))
+            self.register(run, recorded_case_id(records))
                 .await
                 .map_err(RuntimeError::from_store)?;
         }
@@ -5866,16 +5887,16 @@ impl Runtime {
         // The agent recorded at admission, so a replay is bounded by the
         // ceilings the run actually had — and dispatched no wider than the
         // width its reservation was sized for.
-        let budget = self.budget_for(&recorded_agent(&records));
+        let budget = self.budget_for(&recorded_agent(records));
         let quota = self
             .start_replay_quota_pass(run, mode, reserved_width(&budget, &plan))
             .await?;
         let through = self.marking_pass(run, &quota);
         let this = through.as_ref().unwrap_or(self);
 
-        let case_ctx = self.recorded_case(&records);
+        let case_ctx = self.recorded_case(records);
 
-        let mut cursor = ReplayCursor::from_records(&records);
+        let mut cursor = ReplayCursor::from_records(records);
 
         // Strict verification must not write, and it does not: it holds no
         // lease, and appends happen only past the end of history, which
@@ -5885,34 +5906,57 @@ impl Runtime {
 
         // Strict verification never writes, so it holds no lease to renew.
         let _heartbeat = lease.map(|l| self.heartbeat(run, l.epoch));
-        this.execute(
-            Execution {
-                run,
-                epoch,
-                quota,
-                plan: &plan,
-                input,
-                mode,
-                case: case_ctx,
-                budget,
-                agent: recorded_agent(&records),
-                identity: recorded_chain(&records)?,
-                subjects: recorded_subjects(run, &records),
-                // A step-level refusal has no effect key, so it cannot ride the
-                // replay cursor like an effect's does. It is lifted here from
-                // the records `replay` has already read.
-                refusal: recorded_step_refusal(&records),
-                withheld_subject: standing_withholding(&records),
-                successors,
-                started: recorded_started_steps(&records),
-                finished: recorded_finished_steps(&records),
-                succeeded: recorded_succeeded_steps(&records),
-                recorded_groups: recorded_groups(&records),
-            },
-            &mut cursor,
-        )
-        .await
-        .inspect(|_| *divergence = cursor.divergence().cloned())
+        let outcome = this
+            .execute(
+                Execution {
+                    run,
+                    epoch,
+                    quota,
+                    plan: &plan,
+                    input,
+                    mode,
+                    case: case_ctx,
+                    budget,
+                    agent: recorded_agent(records),
+                    identity: recorded_chain(records)?,
+                    subjects: recorded_subjects(run, records),
+                    // A step-level refusal has no effect key, so it cannot ride the
+                    // replay cursor like an effect's does. It is lifted here from
+                    // the records `replay` has already read.
+                    refusal: recorded_step_refusal(records),
+                    withheld_subject: standing_withholding(records),
+                    successors,
+                    started: recorded_started_steps(records),
+                    finished: recorded_finished_steps(records),
+                    succeeded: recorded_succeeded_steps(records),
+                    recorded_groups: recorded_groups(records),
+                },
+                &mut cursor,
+            )
+            .await?;
+        *divergence = cursor.divergence().cloned();
+        if mode == Pass::Strict
+            && divergence.is_none()
+            && let Some(RecordKind::RunConcluded {
+                outcome: ending,
+                output,
+                ..
+            }) = records.iter().rev().map(Record::kind).find(|kind| {
+                matches!(
+                    kind,
+                    RecordKind::RunConcluded { .. } | RecordKind::RunSuspended { .. }
+                )
+            })
+            && ending == outcome.status.as_str()
+        {
+            let baseline = output
+                .as_ref()
+                .ok_or(RuntimeError::ReplayOutputUnavailable { run })?;
+            if let Some(pointer) = output_difference(baseline.value(), outcome.output.as_ref()) {
+                return Err(RuntimeError::ReplayOutputDiffers { run, pointer });
+            }
+        }
+        Ok(outcome)
     }
 
     /// The trace root. Every span below is a child, so "what did this run do"
@@ -7828,6 +7872,7 @@ impl Runtime {
         run: RunId,
         head: crate::core::Seq,
         status: &RunStatus,
+        output: Option<&Tainted<Value>>,
     ) -> Result<bool, RuntimeError> {
         if head < 1 {
             return Ok(false);
@@ -7839,7 +7884,8 @@ impl Runtime {
             .map_err(RuntimeError::from_store)?;
         Ok(matches!(
             page.first().map(Record::kind),
-            Some(RecordKind::RunConcluded { outcome, .. }) if outcome == status.as_str()
+            Some(RecordKind::RunConcluded { outcome, output: Some(recorded), .. })
+                if outcome == status.as_str() && output_difference(recorded.value(), output).is_none()
         ))
     }
 
@@ -7900,14 +7946,20 @@ impl Runtime {
             // Scoped to open conclusions, because a sealing one is
             // unreachable twice: the seal refuses further appends and a
             // sealed run's replay is a no-op long before here.
-            let repeated =
-                !status.seals() && self.last_is_conclusion(run, before.seq, &status).await?;
+            let repeated = !status.seals()
+                && self
+                    .last_is_conclusion(run, before.seq, &status, output.as_ref())
+                    .await?;
             if repeated {
                 before.hash
             } else {
+                let baseline = output.as_ref().map_or(RecordedOutput::Absent, |v| {
+                    RecordedOutput::Returned(v.peek().clone())
+                });
                 let mut sealed = Append::new(
                     run,
                     RecordKind::RunConcluded {
+                        output: Some(baseline),
                         outcome: status.as_str().to_owned(),
                         reason: status.own_account().map(std::borrow::Cow::into_owned),
                         exhaustion: match &status {
@@ -8040,6 +8092,18 @@ fn run_output(ir: &PlanIR, outputs: &BTreeMap<StepId, Tainted<Value>>) -> Option
         // A run that stopped before any terminal step still has something to
         // report: the furthest output it did produce.
         .or_else(|| outputs.iter().next_back().map(|(_, v)| v.clone()))
+}
+
+/// Compare presence separately so a returned JSON null is a real answer.
+fn output_difference(
+    recorded: Option<&Value>,
+    replayed: Option<&Tainted<Value>>,
+) -> Option<String> {
+    match (recorded, replayed) {
+        (Some(a), Some(b)) => crate::core::canon::first_difference(a, b.peek()),
+        (None, None) => None,
+        _ => Some(String::new()),
+    }
 }
 
 /// Effects a run announced and never recorded an outcome for — the waits a
@@ -9013,6 +9077,10 @@ const fn recurs_on_every_resume(error: &RuntimeError) -> bool {
     matches!(
         error,
         RuntimeError::Encoding(_)
+            | RuntimeError::Store(
+                crate::core::StoreError::RecordTooLarge { .. }
+                    | crate::core::StoreError::RecordTooDeep { .. }
+            )
             | RuntimeError::ChainBroken { .. }
             | RuntimeError::CanonicalizationChanged { .. }
             | RuntimeError::Delegation(_)
@@ -9715,25 +9783,8 @@ fn recorded_status(
     }
 }
 
-/// Whether this value is a sealed payload rather than a readable one.
-///
-/// Always false without `keyring`: nothing seals, so nothing can be sealed, and
-/// a build with no key ring must not carry a dependency on the module that
-/// defines the wrapper.
-fn sealed_payload(value: &serde_json::Value) -> bool {
-    #[cfg(feature = "keyring")]
-    {
-        crate::journal::payload::is_sealed(value)
-    }
-    #[cfg(not(feature = "keyring"))]
-    {
-        let _ = value;
-        false
-    }
-}
-
 /// Whether this text is a sealed payload rather than readable words; always
-/// false without `keyring`, as [`sealed_payload`] is.
+/// false without `keyring`.
 fn sealed_text(text: &str) -> bool {
     #[cfg(feature = "keyring")]
     {
@@ -9819,7 +9870,7 @@ fn frozen_plans(run: RunId, records: &[Record]) -> Result<(PlanIR, Vec<PlanIR>),
             _ => None,
         })
         .map(|plan| {
-            if sealed_payload(plan) {
+            if crate::journal::payload::is_sealed(plan) {
                 return Err(RuntimeError::PayloadsErased {
                     run: run.to_string(),
                 });
@@ -9843,7 +9894,7 @@ fn frozen_plans(run: RunId, records: &[Record]) -> Result<(PlanIR, Vec<PlanIR>),
 /// copy, and in a build with no ring wired.
 fn payloads_erased(records: &[Record]) -> bool {
     records.iter().any(|r| match r.kind() {
-        RecordKind::PlanFrozen { plan, .. } => sealed_payload(plan),
+        RecordKind::PlanFrozen { plan, .. } => crate::journal::payload::is_sealed(plan),
         _ => false,
     })
 }
@@ -12870,6 +12921,7 @@ mod resume_agreement_tests {
             _ => Vec::new(),
         };
         kinds.push(RecordKind::RunConcluded {
+            output: None,
             outcome: outcome.to_owned(),
             chain_head: Digest::of(b""),
             reason: None,

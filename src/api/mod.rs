@@ -2023,7 +2023,7 @@ async fn run_history(
 
 /// What a run answered.
 ///
-/// A run's answer is re-derived by strict replay rather than stored, so this
+/// The labeled answer is re-derived and verified by strict replay, so this
 /// is the costliest read on the run routes, and the reason it is a route of its
 /// own rather than a field on the run view, which is read in a loop.
 ///
@@ -2062,7 +2062,9 @@ async fn run_output(
         }
         Err(
             e @ (crate::core::RuntimeError::PayloadsErased { .. }
-            | crate::core::RuntimeError::PayloadsSealed { .. }),
+            | crate::core::RuntimeError::PayloadsSealed { .. }
+            | crate::core::RuntimeError::ReplayOutputDiffers { .. }
+            | crate::core::RuntimeError::ReplayOutputUnavailable { .. }),
         ) => {
             return Err(ApiError(StatusCode::CONFLICT, e.to_string()));
         }

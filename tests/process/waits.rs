@@ -1270,6 +1270,7 @@ async fn a_repaired_seal_retires_the_runs_waits() {
             vec![agentplane::journal::Append::new(
                 out.run_id,
                 RecordKind::RunConcluded {
+                    output: None,
                     outcome: "succeeded".to_owned(),
                     reason: None,
                     exhaustion: None,
@@ -1331,6 +1332,7 @@ async fn a_message_for_a_concluded_run_goes_to_the_live_waiter_behind_it() {
             vec![agentplane::journal::Append::new(
                 closed.run_id,
                 RecordKind::RunConcluded {
+                    output: None,
                     outcome: "succeeded".to_owned(),
                     reason: None,
                     exhaustion: None,

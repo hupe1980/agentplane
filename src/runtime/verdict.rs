@@ -2,7 +2,7 @@
 //!
 //! [`Runtime::verify`](super::Runtime::verify) replays one recorded run under
 //! the declarations this plane holds and answers in one of three ways: the
-//! record was reproduced, this build parted from it at a named effect, or the
+//! record was reproduced, an effect, ending or returned value differed, or the
 //! run cannot be re-derived here at all. The third is never reported as the
 //! second — an author told their edit broke a run it never reached has been
 //! told something false.
@@ -35,13 +35,15 @@ pub struct Verdict {
 #[non_exhaustive]
 pub enum Finding {
     /// Every recorded effect was asked for again, in order, and the run
-    /// reached the ending it recorded — a recorded failure included, since the
+    /// reproduced its ending and returned JSON — a recorded failure included, since the
     /// recorded ending is what is verified, not whether it was a success.
     Verified { outcome: String },
     /// This build asked for a different effect, more effects, or fewer.
     Diverged(Divergence),
     /// Every effect matched and the run still ended differently.
     OutcomeDiffers { recorded: String, replayed: String },
+    /// Effects and ending matched. An empty pointer identifies the whole output.
+    OutputDiffers { pointer: String },
     /// The run cannot be re-derived here, for a reason that is not the edit.
     CannotReplay(CannotReplay),
 }
@@ -50,6 +52,8 @@ pub enum Finding {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CannotReplay {
+    /// A replayable conclusion has no recorded output baseline.
+    OutputUnavailable,
     /// Its payloads are sealed to a key the ring reports destroyed.
     Erased,
     /// Its payloads are sealed and this plane holds no key ring.
@@ -79,7 +83,7 @@ impl Verdict {
     pub const fn is_diverged(&self) -> bool {
         matches!(
             self.finding,
-            Finding::Diverged(_) | Finding::OutcomeDiffers { .. }
+            Finding::Diverged(_) | Finding::OutcomeDiffers { .. } | Finding::OutputDiffers { .. }
         )
     }
 
@@ -99,6 +103,9 @@ impl Verdict {
 impl std::fmt::Display for CannotReplay {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::OutputUnavailable => {
+                f.write_str("no recorded output baseline; record the golden run again")
+            }
             Self::Erased => f.write_str("erased — its payloads are sealed to a destroyed key"),
             Self::KeyAbsent => f.write_str(
                 "key absent — its payloads are sealed and this plane holds no key ring; nothing \
@@ -150,6 +157,9 @@ impl std::fmt::Display for Verdict {
                 "diverged — every effect matched, and the run ended `{replayed}` where it \
                  recorded `{recorded}`"
             ),
+            Finding::OutputDiffers { pointer } => {
+                format!("diverged — returned output differs at JSON Pointer {pointer:?}")
+            }
             Finding::CannotReplay(why) => format!("cannot replay: {why}"),
         };
         writeln!(f, "run {} — {headline}", self.run)?;

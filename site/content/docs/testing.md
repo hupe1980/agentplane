@@ -1,24 +1,15 @@
 +++
 title = "Testing agents"
-description = "A fake provider, deterministic fault injection, a store conformance battery, and the assertion that proves replay actually replayed."
+description = "Test AI agents in Rust with a fake provider, verify golden runs with strict replay, and locate changed JSON fields without calling external tools."
 weight = 7
 
 [extra]
 group = "Build"
 +++
 
-Most agent frameworks are hard to test for one reason: the interesting behaviour
-is downstream of a model, and a model is neither cheap nor deterministic. So
-tests either call one for real — slow, costly, flaky — or mock it so thoroughly
-that they stop testing the runtime.
+Use `Runtime::verify(run)` to check a recorded run against your current agent code. Strict replay reads model and tool results from the journal, re-runs the agent logic, and reports the first field that changed in its answer.
 
-This crate is testable for a structural reason rather than a tooling one. Every
-nondeterministic thing is an **effect**, effects are journaled, and replay reads
-them back. That means a test can drive a whole agent with no key, no network and
-no clock, and still exercise the real path — because there is only one path.
-
-Everything here is behind the `testkit` feature, which is off by default and
-should never be in a production build.
+The fake provider and fault-injection helpers require the `testkit` feature. Strict replay and output verification are part of the runtime.
 
 ```sh
 cargo add --dev agentplane --features redb,testkit,manifest
@@ -55,7 +46,7 @@ answer on turn one offers no tools, or scripts the turn.
 
 ```rust,ignore
 use agentplane::testkit::FakeProvider;
-use agentplane::runtime::{Mode, RunStatus, Runtime};
+use agentplane::runtime::{RunStatus, Runtime};
 
 #[tokio::test]
 async fn the_agent_answers_and_replays_without_asking_again() {
@@ -76,16 +67,22 @@ async fn the_agent_answers_and_replays_without_asking_again() {
         .await?;
     assert_eq!(out.status, RunStatus::Succeeded);
 
-    // The claim worth testing, and the one most runtimes cannot make.
     let before = provider.calls();
-    let replayed = rt.replay(out.run_id, Mode::Strict).await?;
-    assert_eq!(replayed.output, out.output);
+    let verdict = rt.verify(out.run_id).await?;
+    assert!(verdict.is_verified(), "{verdict}");
     assert_eq!(provider.calls(), before, "strict replay asked the model again");
 }
 ```
 
-That last assertion is the whole point. It is not "the output is stable"; it is
-**the model was not consulted** and the answer still came out identical.
+To keep the run as a regression fixture, export it with `export::to_jsonl`. In CI, rebuild it with `export::open_for_replay`, register the candidate skill on the restored store, and call `verify(run)`. The journal carries the expected answer.
+
+For a manifest-backed agent, verify every run in the export with one command.
+
+```sh
+agentplane replay --strict --from review.jsonl --manifest agent.yaml
+```
+
+If only the third proposal's decision changes, the report names the run and the JSON Pointer `/proposals/2/decision`. The command exits 1. An empty pointer (`""`) identifies the entire answer. Object keys are visited in canonical order and arrays in index order. Returned JSON null and an absent output are distinct.
 
 ### Asserting what the model was actually shown
 

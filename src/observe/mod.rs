@@ -194,6 +194,7 @@ impl Session {
         let mut sealed = Append::new(
             self.run,
             RecordKind::RunConcluded {
+                output: None,
                 outcome: crate::runtime::OBSERVED_OUTCOME.to_owned(),
                 reason: None,
                 exhaustion: None,

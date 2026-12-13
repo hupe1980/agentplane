@@ -14,7 +14,7 @@
 {#- The homepage carries the keyword-bearing title; inner pages lead with their
     own name so a search result reads "Security model · agentplane". -#}
 {%- if this.extra.home | default(value=false) -%}
-  {%- set head_title = "agentplane — durable, replayable agent runtime for AI agents in Rust" -%}
+  {%- set head_title = "agentplane — Durable AI agent runtime for Rust" -%}
 {%- elif page_title == config.title -%}
   {#- 404, which has no page of its own to be named after. -#}
   {%- set head_title = config.title -%}

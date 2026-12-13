@@ -3832,6 +3832,7 @@ async fn a_sealed_run(
     let concluded = crate::journal::Append::new(
         sealed,
         crate::journal::RecordKind::RunConcluded {
+            output: None,
             outcome: "cancelled".into(),
             reason: None,
             exhaustion: None,

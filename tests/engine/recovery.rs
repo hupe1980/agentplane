@@ -245,6 +245,7 @@ async fn an_unrecognised_recorded_outcome_refuses_resume() {
             vec![Append::new(
                 run,
                 RecordKind::RunConcluded {
+                    output: None,
                     outcome: "swept".to_owned(),
                     chain_head: agentplane::core::Digest::ZERO,
                     reason: None,

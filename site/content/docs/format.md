@@ -634,7 +634,10 @@ An implementation that does the following has verified the file.
    up by. A `RunConcluded` record's `chain_head` must equal its own
    `prev_hash` — the head the conclusion was drawn over is the head it sits
    on, and a conclusion claiming another was composed against a different
-   history.
+   history. A runtime execution records its output baseline on this conclusion:
+   `"output":{"returned":null}` means the execution returned JSON null, and
+   `"output":"absent"` means it returned no value. A missing field supplies no
+   baseline. A key ring seals the returned value under the run’s erasure scope.
 4. **Signatures**, where present: verify the record line's `signature` as
    [record signing](#signature) describes, against a key set the verifier holds. A
    record with no signature is unsigned, which is a state; a *strict*

@@ -1,6 +1,6 @@
 # agentplane
 
-A Rust runtime for durable, policy-governed agents. It records model calls, tool calls and other effects in a hash-chained journal. Strict replay reads the recorded results without calling the model or tool again. If a process loses contact with a tool after dispatch, the runtime can record the outcome as uncertain and stop for resolution.
+A Rust runtime for durable, policy-governed AI agents. Resume interrupted runs from a hash-chained journal. Strict replay reuses recorded model and tool results and reports the first JSON field that changed in the agent’s answer.
 
 [![crates.io](https://img.shields.io/crates/v/agentplane.svg)](https://crates.io/crates/agentplane)
 [![API docs](https://img.shields.io/docsrs/agentplane)](https://docs.rs/agentplane)

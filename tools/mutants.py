@@ -211,13 +211,20 @@ pub struct Label {""",
         """            Finding::Verified { outcome } if self.same_revision() => {""",
         """            Finding::Verified { outcome } if true => {""",
     ),
+    "StrictReplayAcceptsChangedOutput": (
+        "src/runtime/executor.rs",
+        "golden_output_drift_survives_export_and_names_only_the_first_field",
+        "a pure change to the returned answer verifies against the golden run",
+        "output_difference(baseline.value(), outcome.output.as_ref())",
+        "output_difference(baseline.value(), outcome.output.as_ref()).filter(|_| false)",
+    ),
     "AStrictDivergenceIsFlattened": (
         "src/runtime/executor.rs",
         "a_strict_replay_under_an_edited_instruction_names_both_revisions_and_the_step",
         "the first divergence is left behind in a quarantine sentence, so the "
         "verdict cannot name the step or either effect key",
-        """        .inspect(|_| *divergence = cursor.divergence().cloned())""",
-        """        .inspect(|_| *divergence = None)""",
+        """        *divergence = cursor.divergence().cloned();""",
+        """        *divergence = None;""",
     ),
     "StrictReplayConcludesInTheJournal": (
         "src/runtime/executor.rs",
@@ -1532,7 +1539,7 @@ pub struct Label {""",
         "a_replayed_step_reads_the_recorded_chain_not_the_configured_one",
         "a replayed run acts under the chain the plane is configured with now "
         "instead of the one its journal records",
-        "                identity: recorded_chain(&records)?,",
+        "                identity: recorded_chain(records)?,",
         "                identity: self.identity.clone(),",
     ),
     "AStepHidesItsChain": (
@@ -12011,11 +12018,8 @@ pub struct Label {""",
         "src/journal/payload.rs",
         "a_conclusions_reason_is_sealed_and_its_outcome_stays_readable",
         "a run's conclusion reason reaches the store in the clear",
-        """        } => reason.as_mut().map(SealedField::Text).into_iter().collect(),""",
-        """        } => {
-            let _ = reason;
-            Vec::new()
-        }""",
+        "                fields.push(SealedField::Text(reason));",
+        "                let _ = reason;",
     ),
     "ACompensationsOutcomeIsNotSealed": (
         "src/journal/payload.rs",
@@ -13378,7 +13382,7 @@ pub struct WrappedKey {""",
         "a resume of a run whose payloads were erased falls through to the "
         "parser, which reports a missing field — sending an operator to look for "
         "a corrupt journal instead of telling them the data is gone",
-        "            if sealed_payload(plan) {",
+        "            if crate::journal::payload::is_sealed(plan) {",
         "            if false {",
     ),
     "AnErasureRunsUnderLiveWork": (
@@ -13577,7 +13581,7 @@ pub struct WrappedKey {""",
         "src/runtime/executor.rs",
         "a_resume_registers_the_destinations_its_admission_could_not",
         "a run whose admission failed to register its destinations is concluded failed, and resuming it executes the whole run with nothing watching its history",
-        "            self.register(run, recorded_case_id(&records))",
+        "            self.register(run, recorded_case_id(records))",
         "            let _ = (run, &records);\n            std::future::ready(Ok::<(), crate::core::StoreError>(()))",
     ),
     "ACaselessPlaneResumesACaseBoundRun": (
@@ -13613,7 +13617,7 @@ pub struct WrappedKey {""",
         "an_unreadable_successor_plan_refuses_the_resume",
         "a successor plan this build cannot parse is dropped, so every later replan lands on the wrong plan and the resume freezes a new successor mid-history",
         "        .map(|plan| {",
-        "        .filter(|plan| sealed_payload(plan) || serde_json::from_value::<PlanIR>((*plan).clone()).is_ok())\n        .map(|plan| {",
+        "        .filter(|plan| crate::journal::payload::is_sealed(plan) || serde_json::from_value::<PlanIR>((*plan).clone()).is_ok())\n        .map(|plan| {",
     ),
     "TheOwnerMayApproveTheirOwnTask": (
         "src/runtime/ctx.rs",
@@ -14096,7 +14100,7 @@ pub struct WrappedKey {""",
         "a_bound_run_resumed_in_a_new_process_keeps_its_subject",
         "a resumed run does not read its references back from `DataSubjectBound`, "
         "so what it does after the resume is listed for nobody",
-        """                subjects: recorded_subjects(run, &records),""",
+        """                subjects: recorded_subjects(run, records),""",
         """                subjects: BTreeSet::new(),""",
     ),
     "AnInboundEventForgetsTheRunsSubject": (

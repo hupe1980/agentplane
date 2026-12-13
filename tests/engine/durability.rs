@@ -1174,3 +1174,164 @@ async fn an_effects_outcome_records_how_long_it_took() {
         "a replay changed or added a measured figure"
     );
 }
+
+#[derive(Debug)]
+struct Specialist(Value);
+
+#[async_trait::async_trait]
+impl Skill for Specialist {
+    fn descriptor(&self) -> SkillDescriptor {
+        SkillDescriptor::new("specialist").provides("review")
+    }
+
+    async fn invoke(
+        &self,
+        _: &mut StepCtx<'_>,
+        input: Tainted<Value>,
+    ) -> Result<Outcome, agentplane::core::SkillError> {
+        Ok(Outcome::done(input.map(|_| self.0.clone())))
+    }
+}
+
+/// A pure specialist can change its answer without changing any effect.
+#[tokio::test]
+async fn golden_output_drift_survives_export_and_names_only_the_first_field() {
+    let original = json!({"a/field\n": [{"~vote": "private-original"}], "z": 1});
+    let changed = json!({"a/field\n": [{"~vote": "private-replay"}], "z": 2});
+    let recorded = Arc::new(RedbStore::open_in_memory().unwrap());
+    let runtime = Runtime::builder(recorded.clone())
+        .skill(Specialist(original.clone()))
+        .build();
+    let run = runtime
+        .start("review", Tainted::trusted(Value::Null))
+        .run()
+        .await
+        .unwrap()
+        .run_id;
+    let mut bytes = Vec::new();
+    agentplane::export::to_jsonl(
+        &(recorded.clone() as Arc<dyn JournalStore>),
+        &(recorded as Arc<dyn agentplane::case::CaseStore>),
+        &[run],
+        &mut bytes,
+    )
+    .await
+    .unwrap();
+    let restored = agentplane::export::open_for_replay(bytes.as_slice())
+        .await
+        .unwrap()
+        .store;
+    let before = restored.head(run).await.unwrap();
+    let runtime = Runtime::builder(restored.clone())
+        .skill(Specialist(original))
+        .build();
+    assert!(runtime.verify(run).await.unwrap().is_verified());
+
+    let runtime = Runtime::builder(restored.clone())
+        .skill(Specialist(changed))
+        .build();
+    let path = "/a~1field\n/0/~0vote";
+    assert!(matches!(runtime.replay(run, Mode::Strict).await,
+        Err(agentplane::core::RuntimeError::ReplayOutputDiffers { run: id, pointer }) if id == run && pointer == path));
+    let verdict = runtime.verify(run).await.unwrap();
+    assert!(verdict.is_diverged());
+    assert!(
+        matches!(&verdict.finding, agentplane::runtime::Finding::OutputDiffers { pointer } if pointer == path)
+    );
+    let report = verdict.to_string();
+    assert!(report.contains(&run.to_string()));
+    assert!(report.contains(r"/a~1field\n/0/~0vote"));
+    assert!(!report.contains("private-"));
+    assert_eq!(before, restored.head(run).await.unwrap());
+}
+
+#[tokio::test]
+async fn golden_output_distinguishes_null_absence_and_an_unrecorded_baseline() {
+    use agentplane::journal::{Append, RecordedOutput};
+    use agentplane::runtime::{CannotReplay, Finding};
+
+    let original = store();
+    let runtime = Runtime::builder(original.clone())
+        .skill(Specialist(Value::Null))
+        .build();
+    let run = runtime
+        .start("review", Tainted::trusted(Value::Null))
+        .run()
+        .await
+        .unwrap()
+        .run_id;
+    let history = original.read(run, 1).await.unwrap();
+    assert!(matches!(
+        history.last().unwrap().kind(),
+        RecordKind::RunConcluded {
+            output: Some(RecordedOutput::Returned(Value::Null)),
+            ..
+        }
+    ));
+    assert!(runtime.verify(run).await.unwrap().is_verified());
+
+    for (baseline, expected) in [
+        (
+            Some(RecordedOutput::Absent),
+            Finding::OutputDiffers {
+                pointer: String::new(),
+            },
+        ),
+        (None, Finding::CannotReplay(CannotReplay::OutputUnavailable)),
+    ] {
+        let copy = store();
+        let lease = copy
+            .acquire(run, "fixture", std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
+        let mut records: Vec<_> = history
+            .iter()
+            .map(|r| Append::from_body(r.body.clone()))
+            .collect();
+        let RecordKind::RunConcluded { output, .. } = &mut records.last_mut().unwrap().kind else {
+            panic!("missing conclusion")
+        };
+        *output = baseline;
+        copy.append(lease.epoch, records).await.unwrap();
+        let runtime = Runtime::builder(copy)
+            .skill(Specialist(Value::Null))
+            .build();
+        assert_eq!(runtime.verify(run).await.unwrap().finding, expected);
+    }
+}
+
+#[tokio::test]
+async fn an_oversized_returned_output_cannot_strand_recovery() {
+    use agentplane::core::{RuntimeError, StoreError, Timestamp};
+    use std::time::Duration;
+
+    let journal = store();
+    let runtime = Runtime::builder(journal.clone())
+        .skill(Specialist(Value::String(
+            "x".repeat(Record::MAX_RECORD_BYTES),
+        )))
+        .lease_ttl(Duration::from_secs(2))
+        .build();
+    let result = runtime
+        .start("review", Tainted::trusted(Value::Null))
+        .run()
+        .await;
+    assert!(matches!(
+        result,
+        Err(RuntimeError::Store(StoreError::RecordTooLarge { .. }))
+    ));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    runtime
+        .sweep(Timestamp::UNIX_EPOCH, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    let runs = journal.runs_by_outcome("quarantined", 1).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    let status = runtime
+        .recorded_outcome(runs[0])
+        .await
+        .unwrap()
+        .unwrap()
+        .status;
+    assert!(matches!(status, RunStatus::Quarantined(reason) if reason.contains("journal limit")));
+}

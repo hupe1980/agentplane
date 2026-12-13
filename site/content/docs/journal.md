@@ -42,6 +42,8 @@ ended is covered by tamper detection and a resumed run reads its own outcome
 from the history it just verified. A side table alone could not answer *is this
 run finished?* without inferring it from the last step that happened to finish.
 
+A completed execution also records the returned JSON for strict verification. The value follows journal payload sealing and erasure. The history view omits it. The output endpoint re-derives and checks the labeled answer.
+
 The record keeps machine state machine-readable. An exhausted conclusion carries
 the typed `BudgetExceeded` verdict as well as its human reason, so idempotent
 redelivery returns `RunStatus::Exhausted` with the exact ceiling and counters;

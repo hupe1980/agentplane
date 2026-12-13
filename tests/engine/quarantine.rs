@@ -934,6 +934,7 @@ async fn a_stop_after_an_abandoned_run_was_answered_is_refused() {
                 Append::new(
                     run,
                     RecordKind::RunConcluded {
+                        output: None,
                         outcome: "abandoned".into(),
                         reason: None,
                         exhaustion: None,

@@ -1,6 +1,6 @@
 [package]
 name         = "agentplane"
-version      = "0.62.0"
+version      = "0.63.0"
 edition      = "2024"
 rust-version = "1.94.1"
 license      = "MIT OR Apache-2.0"
@@ -102,7 +102,7 @@ async-trait = "0.1"
 base64 = "0.23"
 serde       = { version = "1", features = ["derive"] }
 # Feature unification can enable preserve_order. core::canon sorts keys explicitly.
-serde_json  = "1"
+serde_json  = "1.0.157"
 # Derive the tool argument schema from its Rust type.
 schemars    = "1"
 jsonschema  = { version = "0.56.0", default-features = false, optional = true }

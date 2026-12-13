@@ -1,6 +1,6 @@
 # pyagentplane
 
-Run an agent manifest and verify its recorded effects from Python. The package embeds the Rust runtime and ships type information for editors and type checkers.
+Run an agent manifest and verify its recorded effects, ending and returned JSON from Python. The package embeds the Rust runtime and ships type information for editors and type checkers.
 
 From the repository root, install the bindings in a CPython 3.10+ virtual environment with Rust installed.
 

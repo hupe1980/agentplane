@@ -699,6 +699,7 @@ mod tests {
                     vec![Append::new(
                         run,
                         RecordKind::RunConcluded {
+                            output: None,
                             outcome: "succeeded".to_owned(),
                             chain_head: head.hash,
                             reason: None,

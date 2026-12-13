@@ -2028,6 +2028,7 @@ async fn concluded_run(
 ) -> agentplane::journal::Lease {
     let lease = admitted_run(store, run, owner).await;
     let concluded = agentplane::journal::RecordKind::RunConcluded {
+        output: None,
         outcome: "succeeded".into(),
         reason: None,
         exhaustion: None,

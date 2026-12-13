@@ -33,7 +33,7 @@ replay = agent.replay(run.run_id, store=journal)
 assert replay.verdict == "verified", replay.diagnostics
 ```
 
-The example prints a run ID and `{'summary': 'fake'}`. Keep the run ID, manifest and journal. You can reopen them in a fresh process. Strict replay compares the recorded effects and ending with the supplied declaration without contacting the provider. A changed declaration can yield `diverged` or `cannot_replay`. Check `recorded_digest`, `candidate_digest` and `diagnostics` for the difference. A verified suspension reproduces the recorded wait. Future steps still require their own execution.
+The example prints a run ID and `{'summary': 'fake'}`. Keep the run ID, manifest and journal. You can reopen them in a fresh process. Strict replay compares the recorded effects, ending and returned JSON with the supplied declaration without contacting the provider. A changed declaration can yield `diverged` or `cannot_replay`. Check `recorded_digest`, `candidate_digest` and `diagnostics` for the difference. A verified suspension reproduces the recorded wait. Future steps still require their own execution.
 
 ## Install a release wheel
 

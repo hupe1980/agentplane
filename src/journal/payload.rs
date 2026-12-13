@@ -331,12 +331,22 @@ pub(crate) fn payloads(kind: &mut super::RecordKind) -> Vec<SealedField<'_>> {
         // a provider or tool's refusal, quoting the request it refused — lifted
         // to the run. `outcome` and `chain_head` route and stay clear.
         K::RunConcluded {
+            output,
             reason,
             outcome: _,
             exhaustion: _,
             live_spend: _,
             chain_head: _,
-        } => reason.as_mut().map(SealedField::Text).into_iter().collect(),
+        } => {
+            let mut fields = Vec::new();
+            if let Some(reason) = reason {
+                fields.push(SealedField::Text(reason));
+            }
+            if let Some(super::RecordedOutput::Returned(value)) = output {
+                fields.push(SealedField::Value(value));
+            }
+            fields
+        }
 
         // Control-plane: names, states, digests, counts. Sealing them would
         // cost the readability that makes an unopenable journal still useful,

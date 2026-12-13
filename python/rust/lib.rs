@@ -252,7 +252,7 @@ fn replay_manifest(
             let (verdict, diagnostics) = if report.is_verified() && !exact {
                 (
                     "cannot_replay",
-                    "Strict replay reproduced the recorded effects and ending, but the journal does not identify the supplied manifest as the admitted declaration.".to_owned(),
+                    "Strict replay reproduced the recorded execution, but the journal does not identify the supplied manifest as the admitted declaration.".to_owned(),
                 )
             } else {
                 let verdict = if report.is_verified() {

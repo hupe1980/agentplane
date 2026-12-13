@@ -912,6 +912,9 @@ async fn a_conclusions_reason_is_sealed_and_its_outcome_stays_readable() {
             vec![Append::new(
                 run,
                 RecordKind::RunConcluded {
+                    output: Some(agentplane::journal::RecordedOutput::Returned(
+                        serde_json::json!({"private": "output-canary"}),
+                    )),
                     outcome: "failed".into(),
                     reason: Some("the registry refused patient Ada Lovelace".into()),
                     exhaustion: None,
@@ -925,7 +928,10 @@ async fn a_conclusions_reason_is_sealed_and_its_outcome_stays_readable() {
 
     let raw = plain.read(run, 1).await.expect("raw read");
     let RecordKind::RunConcluded {
-        outcome, reason, ..
+        outcome,
+        output,
+        reason,
+        ..
     } = raw[0].kind()
     else {
         panic!("unexpected record: {:?}", raw[0].kind())
@@ -934,6 +940,10 @@ async fn a_conclusions_reason_is_sealed_and_its_outcome_stays_readable() {
         outcome, "failed",
         "the outcome routes the index and must stay readable with no key"
     );
+    assert!(
+        matches!(output, Some(agentplane::journal::RecordedOutput::Returned(value)) if payload::is_sealed(value))
+    );
+    assert!(!String::from_utf8_lossy(raw[0].raw()).contains("output-canary"));
     let reason = reason.as_deref().expect("the reason survives sealing");
     assert!(
         payload::is_sealed_text(reason),
@@ -947,9 +957,21 @@ async fn a_conclusions_reason_is_sealed_and_its_outcome_stays_readable() {
     // Through the wrapper it opens, so an operator asking why still gets an
     // answer.
     let opened = sealed.read(run, 1).await.expect("read");
-    let RecordKind::RunConcluded { reason, .. } = opened[0].kind() else {
+    let RecordKind::RunConcluded { reason, output, .. } = opened[0].kind() else {
         panic!("unexpected record")
     };
+    assert_eq!(
+        output.as_ref(),
+        Some(&agentplane::journal::RecordedOutput::Returned(
+            serde_json::json!({"private": "output-canary"})
+        ))
+    );
+    assert!(
+        agentplane::journal::view::record_view(&opened[0])
+            .record
+            .get("output")
+            .is_none()
+    );
     assert_eq!(
         reason.as_deref(),
         Some("the registry refused patient Ada Lovelace")
@@ -1488,13 +1510,10 @@ async fn a_case_less_runs_payloads_are_erasable_by_run() {
         .await
         .expect("append");
 
-    // Readable before, through the ring.
-    match journal.read(run, 1).await.expect("read")[0].kind() {
-        RecordKind::RunAdmitted { input, .. } => {
-            assert_eq!(input["claimant"], "Ada Lovelace");
-        }
-        other => panic!("unexpected record: {other:?}"),
-    }
+    assert!(
+        matches!(journal.read(run, 1).await.expect("read")[0].kind(),
+        RecordKind::RunAdmitted { input, .. } if input["claimant"] == "Ada Lovelace")
+    );
 
     // Concluded first: `erase_run` refuses a run that may still resume.
     let head = journal.head(run).await.expect("head");
@@ -1504,6 +1523,9 @@ async fn a_case_less_runs_payloads_are_erasable_by_run() {
             vec![Append::new(
                 run,
                 RecordKind::RunConcluded {
+                    output: Some(agentplane::journal::RecordedOutput::Returned(
+                        serde_json::json!({"subject": "private finding"}),
+                    )),
                     outcome: "succeeded".to_owned(),
                     chain_head: head.hash,
                     reason: None,
@@ -1528,7 +1550,11 @@ async fn a_case_less_runs_payloads_are_erasable_by_run() {
     .expect("erase");
 
     // Sealed shut after — through the store that still holds the ring.
-    match journal.read(run, 1).await.expect("read")[0].kind() {
+    let after_erasure = journal.read(run, 1).await.expect("read");
+    assert!(matches!(after_erasure.last().unwrap().kind(),
+        RecordKind::RunConcluded { output: Some(agentplane::journal::RecordedOutput::Returned(value)), .. }
+        if payload::is_sealed(value)));
+    match after_erasure[0].kind() {
         RecordKind::RunAdmitted { input, .. } => assert!(
             payload::is_sealed(input),
             "a case-less run's payload survived its erasure: {input}"
@@ -3312,6 +3338,7 @@ async fn concluded_case_less_run(
             vec![Append::new(
                 run,
                 RecordKind::RunConcluded {
+                    output: None,
                     outcome: "succeeded".to_owned(),
                     chain_head: head.hash,
                     reason: None,

@@ -1498,8 +1498,8 @@ struct ReplayArgs {
     #[arg(long)]
     manifest: String,
 
-    /// Verify rather than resume: read every effect back and report whether
-    /// this build does the same work, different work, or cannot be compared.
+    /// Verify the recorded effects, ending and returned JSON. A changed answer
+    /// names the run and the first differing JSON Pointer.
     ///
     /// Calls no model, starts no tool server, dials no peer and writes
     /// nothing, so it needs no provider credential.

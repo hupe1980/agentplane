@@ -314,6 +314,9 @@ fn endings() -> Vec<RecordKind> {
             reason: "the counterparty withdrew".into(),
         },
         RecordKind::RunConcluded {
+            output: Some(agentplane::journal::RecordedOutput::Returned(
+                json!({"processed": 2}),
+            )),
             outcome: "exhausted".into(),
             reason: Some("effect budget exhausted".into()),
             exhaustion: Some(BudgetExceeded::Effects {
@@ -1087,6 +1090,7 @@ async fn seal_bare(store: &std::sync::Arc<dyn agentplane::journal::JournalStore>
             vec![Append::new(
                 run,
                 RecordKind::RunConcluded {
+                    output: None,
                     outcome: "succeeded".into(),
                     reason: None,
                     exhaustion: None,
@@ -1220,6 +1224,7 @@ fn golden_file_of(
                 vec![Append::new(
                     run,
                     RecordKind::RunConcluded {
+                        output: None,
                         outcome: "succeeded".into(),
                         reason: None,
                         exhaustion: None,

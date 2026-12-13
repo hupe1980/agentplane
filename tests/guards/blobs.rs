@@ -2093,6 +2093,7 @@ async fn concluded(
     outcome: &str,
 ) -> agentplane::journal::RecordKind {
     agentplane::journal::RecordKind::RunConcluded {
+        output: None,
         outcome: outcome.to_owned(),
         chain_head: journal.head(run).await.expect("head").hash,
         reason: None,
