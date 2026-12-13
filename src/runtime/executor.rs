@@ -4345,12 +4345,11 @@ impl Runtime {
     /// waited for forever.
     async fn settled(&self, run: RunId) -> Result<RunOutcome, RuntimeError> {
         loop {
+            // Subscribe before reading so a conclusion written during the read wakes us.
+            let mut follower = self.store.watch(run).await;
             if let Some(rested) = self.recorded_outcome(run).await? {
                 return self.with_output(rested).await;
             }
-            // Subscribed before the attempt, so an append between the two
-            // still wakes the wait below.
-            let mut follower = self.store.watch(run).await;
             match self.replay(run, Mode::Resume).await {
                 Err(RuntimeError::LeaseHeld { remaining_secs, .. }) => {
                     let lapse = Duration::from_secs(remaining_secs.max(1));
