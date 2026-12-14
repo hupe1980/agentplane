@@ -4,8 +4,8 @@
 <section class="hero">
   <h1>Govern tool calls. <em>Replay the run.</em></h1>
   <p class="lede">
-    Use a manifest to grant tool access and check arguments before dispatch.
-    Resume interrupted runs from the journal. Strict replay checks the returned answer and identifies the first field that changed.
+    agentplane is a Rust runtime for durable AI agents with Python bindings.
+    Control MCP tool access, resume interrupted runs and replay recorded calls without repeating them.
   </p>
   <p class="cta">
     <a class="btn primary" href="{{ get_url(path='@/docs/getting-started.md') }}#zero-to-governed">Try a governed call</a>
@@ -19,10 +19,9 @@
   <div class="grid">
     <article>
       <h3>Before dispatch</h3>
-      <p>A manifest grants a tool and can restrict where each argument comes from.
-        A payment can require a recipient returned by a reviewed lookup.
-        A refusal identifies the field that failed its rule.</p>
-      <a href="{{ get_url(path='@/docs/manifest.md') }}">Declare tool grants</a>
+      <p>Grant tools in a manifest and restrict where arguments come from.
+        Pin an MCP authority level to reject a changed declaration at startup.</p>
+      <a href="{{ get_url(path='@/docs/cookbook.md') }}#discover-is-a-diff-not-a-source">Check MCP tool declarations</a>
     </article>
     <article>
       <h3>After interruption</h3>
@@ -46,7 +45,7 @@
   <dl class="stats">
     <div><dt>14</dt><dd>TLA+ specifications checked in CI</dd></div>
     <div><dt>78</dt><dd>deliberately broken specs, each with a named check</dd></div>
-    <div><dt>1723</dt><dd>code mutations, each naming the one test that must fail</dd></div>
+    <div><dt>1725</dt><dd>code mutations, each naming the one test that must fail</dd></div>
     <div><dt>0</dt><dd>unsafe blocks — <code>forbid(unsafe_code)</code></dd></div>
   </dl>
   <p class="fine"><a href="{{ get_url(path='@/docs/assurance.md') }}">Read the assurance methods and their limits</a>.</p>

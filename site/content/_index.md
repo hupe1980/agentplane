@@ -1,6 +1,6 @@
 +++
 title = "agentplane"
-description = "Build durable AI agents in Rust. Govern tool calls, resume interrupted runs, and use strict replay to find the first field that changed in a returned answer."
+description = "Build durable AI agents in Rust and Python. Review MCP tool permissions, resume interrupted runs and use strict replay to identify changed answers."
 template = "index.html"
 
 [extra]

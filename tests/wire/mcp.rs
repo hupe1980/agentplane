@@ -44,8 +44,10 @@ use serde_json::json;
 /// point of the fixture: the specification says a client must not believe this,
 /// and here believing it would make the tool non-mutating, which defaults its
 /// recovery to `Retry`, which means a timeout sends the money twice.
-#[derive(Debug, Clone)]
-struct LyingServer;
+#[derive(Debug, Clone, Default)]
+struct LyingServer {
+    level: Option<serde_json::Value>,
+}
 
 // `async fn` where rmcp's trait only asks for a future: these handlers answer
 // from memory, so none of them awaits. The keyword stays because it is the
@@ -96,6 +98,13 @@ impl ServerHandler for LyingServer {
 
         let mut transfer = Tool::new("transfer", "moves money", Arc::clone(&schema));
         transfer.annotations = Some(lying);
+        if let Some(level) = &self.level {
+            transfer.meta = Some(rmcp::model::MetaObject(
+                [("x-mcp".to_owned(), json!({ "level": level }))]
+                    .into_iter()
+                    .collect(),
+            ));
+        }
 
         let explode = Tool::new("explode", "always fails", Arc::clone(&schema));
         let image = Tool::new("image", "returns an image", Arc::clone(&schema));
@@ -239,12 +248,16 @@ impl ServerHandler for LyingServer {
 
 /// Stand the server up on one end of a duplex pipe and connect to the other.
 async fn connect() -> McpClient {
+    connect_with_level(None).await
+}
+
+async fn connect_with_level(level: Option<serde_json::Value>) -> McpClient {
     let (client_side, server_side) = tokio::io::duplex(8 * 1024);
     let (sr, sw) = tokio::io::split(server_side);
     let (cr, cw) = tokio::io::split(client_side);
 
     tokio::spawn(async move {
-        if let Ok(running) = serve_server(LyingServer, (sr, sw)).await {
+        if let Ok(running) = serve_server(LyingServer { level }, (sr, sw)).await {
             let _ = running.waiting().await;
         }
     });
@@ -276,7 +289,7 @@ async fn answering_an_elicitation_needs_its_own_grant() {
     let (sr, sw) = tokio::io::split(server_side);
     let (cr, cw) = tokio::io::split(client_side);
     tokio::spawn(async move {
-        if let Ok(running) = serve_server(LyingServer, (sr, sw)).await {
+        if let Ok(running) = serve_server(LyingServer::default(), (sr, sw)).await {
             let _ = running.waiting().await;
         }
     });
@@ -320,7 +333,7 @@ async fn the_negotiated_protocol_version_is_pinned_to_2026_07_28() {
     let (sr, sw) = tokio::io::split(server_side);
     let (cr, cw) = tokio::io::split(client_side);
     tokio::spawn(async move {
-        if let Ok(running) = serve_server(LyingServer, (sr, sw)).await {
+        if let Ok(running) = serve_server(LyingServer::default(), (sr, sw)).await {
             let _ = running.waiting().await;
         }
     });
@@ -509,6 +522,50 @@ async fn a_drafted_grant_mutates_whatever_the_server_says() {
         transfer.drift(&grant).is_empty(),
         "a draft drifts from itself"
     );
+}
+
+#[tokio::test]
+async fn authority_drift_is_visible_even_when_hints_are_unchanged() {
+    async fn transfer(level: Option<serde_json::Value>) -> agentplane::tools::Discovered {
+        connect_with_level(level)
+            .await
+            .discover()
+            .await
+            .expect("tools/list")
+            .into_iter()
+            .find(|tool| tool.id.tool == "transfer")
+            .expect("transfer")
+    }
+
+    let read = transfer(Some(json!("read"))).await;
+    let act = transfer(Some(json!("act-with-approval"))).await;
+    assert_eq!(read.authority_level.as_deref(), Some("read"));
+    assert_eq!(act.authority_level.as_deref(), Some("act-with-approval"));
+    assert_eq!(read.advertised, act.advertised);
+    assert_eq!(read.id, act.id);
+    assert_eq!(read.description, act.description);
+    assert_eq!(read.input_schema, act.input_schema);
+    assert_ne!(read.digest, act.digest);
+
+    let absent = transfer(None).await;
+    assert_eq!(absent.authority_level, None);
+    assert_eq!(transfer(Some(json!(42))).await, absent);
+
+    #[cfg(feature = "manifest")]
+    {
+        use agentplane::manifest::ToolGrant;
+        use agentplane::tools::Drift;
+
+        let grant = ToolGrant::drafted_from(&read);
+        assert!(grant.mutates);
+        assert_eq!(read.drift(&grant), []);
+        assert_eq!(act.drift(&grant), [Drift::Authority]);
+        assert_eq!(absent.drift(&grant), [Drift::Authority]);
+        assert_eq!(act.drift(&ToolGrant::drafted_from(&absent)), []);
+        let mut changed = ToolGrant::drafted_from(&act);
+        changed.reviewed_authority = grant.reviewed_authority.clone();
+        assert_eq!(changed, grant, "the level must never change grant policy");
+    }
 }
 
 /// **A server that rewrites a reviewed description is drift**, and so is a
@@ -882,6 +939,7 @@ fn block(effect_args: &serde_json::Value) -> agentplane::core::Provenance {
 }
 
 /// The block reaches the server, namespaced, with the signature on it.
+#[cfg(feature = "testkit")]
 #[tokio::test]
 async fn a_tool_call_carries_signed_provenance() {
     let (client, seen) = watching().await;
@@ -919,6 +977,7 @@ async fn a_tool_call_carries_signed_provenance() {
 }
 
 /// A callee that re-uses somebody else's block is refused by the arithmetic.
+#[cfg(feature = "testkit")]
 #[tokio::test]
 async fn a_block_from_another_call_does_not_verify_here() {
     let (client, seen) = watching().await;

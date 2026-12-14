@@ -136,7 +136,7 @@ somebody else's policy.
 Not a feature but an evidence question, and the evidence is the assurance ladder:
 TLA+ models of the core protocols, an exhaustive crash-schedule sweep over every
 prefix of a real journal, store conformance batteries run against every backend,
-and a mutation sweep that breaks each guarantee on purpose to prove its test
+and an optional mutation sweep that breaks each guarantee on purpose to prove its test
 notices. [Operations](@/docs/operations.md) describes what each layer does and does not
 cover.
 

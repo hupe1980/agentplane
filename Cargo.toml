@@ -1,15 +1,15 @@
 [package]
 name         = "agentplane"
-version      = "0.63.0"
+version      = "0.64.0"
 edition      = "2024"
 rust-version = "1.94.1"
 license      = "MIT OR Apache-2.0"
-description  = "Durable agent runtime with policy-gated tools and journal-backed replay"
+description  = "Rust runtime for durable AI agents with MCP tool permissions and journal-backed replay"
 repository   = "https://github.com/hupe1980/agentplane"
 homepage     = "https://hupe1980.github.io/agentplane/"
 documentation = "https://docs.rs/agentplane"
 readme       = "README.md"
-keywords     = ["agent", "durable-execution", "replay", "runtime", "llm"]
+keywords     = ["agent", "durable-execution", "replay", "mcp", "llm"]
 categories   = ["asynchronous", "development-tools"]
 
 # Source and assets for the published crate and its examples.
@@ -168,6 +168,8 @@ aws-sdk-bedrockruntime = { version = "1.139.0", default-features = false, featur
 aws-smithy-types = { version = "1.6.1", optional = true }
 
 [dev-dependencies]
+# Witness fixtures serve HTTP even in client-only builds.
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json"] }
 # Stub HTTP responses through the AWS connector interface.
 aws-smithy-runtime-api = { version = "1", features = ["client"] }
 aws-smithy-types = { version = "1" }

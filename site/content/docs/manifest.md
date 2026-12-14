@@ -1,6 +1,6 @@
 +++
 title = "Manifest reference"
-description = "Every field an agent declaration may carry, what enforces it, and what an absent value means."
+description = "Configure agentplane YAML manifests for model access, MCP tool grants, approval rules and budgets. Check each field’s default and enforcement."
 weight = 5
 aliases = ["/reference/manifest/", "/docs/reference/manifest/"]
 
@@ -594,6 +594,7 @@ exactly like one that replans without bound.
 | `max_sensitivity` | `public` | The highest sensitivity this tool may be *sent*. |
 | `description` | none | What the model is told. Required by a `tool-calling` or `planned` agent. In the digest, because text that steers tool selection belongs where the system prompt does. |
 | `arguments` | derived | JSON Schema. Omit it for a typed `Tool`: the schema comes from the Rust argument type, and stating it twice is refused because a second copy can only drift. |
+| `reviewed_authority` | none | Exact string expected in `_meta["x-mcp"]["level"]` at CLI startup. A missing, duplicate or changed tool declaration fails the [discovery check](@/docs/cookbook.md#discover-is-a-diff-not-a-source). |
 | `requires_approval` | `false` | A person approves **this call**, seeing the exact tool and arguments, before it is dispatched, or approved its shape in advance ([standing approval](@/docs/cookbook.md#approve-a-kind-of-call-in-advance)). Needs `spec.oversight` and a kind that calls tools (`tool-calling`, `planned` or `call`); refused without either. See [approve with an amendment](#amendment). |
 | `protected_fields` | none | See below. |
 | `rate_limit` | none | `{ count, window_seconds }`: at most `count` calls in any `window_seconds`, across every run of the tenant. See [rate ceilings](#rate-limit). |

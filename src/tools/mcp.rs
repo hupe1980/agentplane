@@ -620,12 +620,10 @@ impl McpClient {
         })
     }
 
-    /// What this server says its tools are: annotations, description and
-    /// argument schema, each with a digest.
+    /// List each tool's hints, authority level, description, schema and digest.
     ///
-    /// Returned to draft a grant and to compare a reviewed one with, never to
-    /// build a catalogue or reach a model. See [`Discovered`] and the module
-    /// docs.
+    /// Use [`Discovered`] to draft or compare a grant. A mismatch may veto
+    /// access, but a server's claims never authorize a call.
     ///
     /// # Errors
     ///
@@ -639,7 +637,7 @@ impl McpClient {
             .into_iter()
             .map(|t| {
                 let annotations = t.annotations.as_ref();
-                Discovered::new(
+                Discovered::new_with_authority(
                     ToolId::new(&self.server, t.name.to_string()),
                     Advertised {
                         read_only: annotations.and_then(|a| a.read_only_hint),
@@ -648,6 +646,12 @@ impl McpClient {
                     },
                     t.description.as_deref().unwrap_or_default(),
                     Value::Object((*t.input_schema).clone()),
+                    t.meta
+                        .as_ref()
+                        .and_then(|meta| meta.get("x-mcp"))
+                        .and_then(|extension| extension.get("level"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
                 )
             })
             .collect())

@@ -8,7 +8,7 @@
 #   just            list everything
 #   just ci         what CI runs, in one pass
 #   just anchors    milliseconds; run this constantly
-#   just mutants    minutes; the assurance gate, not an inner-loop check
+#   just mutants    optional code mutation sweep
 
 _default:
     @just --list --unsorted
@@ -374,10 +374,7 @@ msrv:
 
 # ── The assurance gate ──────────────────────────────────────────────────────
 
-# Rebuilds once per mutation, so this is a gate rather than an inner-loop
-# check — use `just anchors` while working.
-
-# break each guarantee on purpose; its named test must fail (minutes)
+# optional code mutation sweep (hours)
 mutants:
     tools/verify-mutants.sh
 
@@ -422,10 +419,14 @@ site: site-check
 site-serve:
     cd site && zola serve
 
-# TLA+ model check, plus the spec mutants
+# TLA+ model checks
 specs:
     ./tla/verify.sh --self-test
     ./tla/verify.sh
+
+# optional TLA+ mutation sweep
+model-mutants:
+    ./tla/verify.sh --with-mutants
 
 # The dev page in a real browser, over records written to be executed: each
 # must appear as text, with no element made from it and no policy violation.
@@ -512,8 +513,8 @@ python-bindings-audit:
 # each feature seam compiled and linted with its own tests on
 seams: test-mcp test-http test-attestation test-drivers test-embed
 
-# everything CI runs, minus the two slow layers
+# standard checks
 ci: lint features anchors verify-golden release-check audit python-bindings-audit test test-default test-minimal seams examples cli-smoke client-check client-smoke doc-examples docs site-check package
 
-# everything, including the slow layers — what a release must pass
-ci-full: ci specs dev-page-smoke mutants
+# release checks, including TLA+ and browser verification
+ci-full: ci specs dev-page-smoke

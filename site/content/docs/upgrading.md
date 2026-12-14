@@ -7,11 +7,8 @@ weight = 20
 group = "Operate"
 +++
 
-Pre-alpha means hard cuts, with no deprecation cycle. What breaks in each
-release is listed in the
-[changelog](https://github.com/hupe1980/agentplane/blob/main/CHANGELOG.md), where
-every breaking entry is marked **BREAKING** and says what to do about it. This
-page is the procedure that applies to all of them.
+Before upgrading, check the [changelog](https://github.com/hupe1980/agentplane/blob/main/CHANGELOG.md)
+for **BREAKING** entries. Keep the old binary and export until you verify the new deployment.
 
 ## What a hard cut means {#hard-cuts}
 
@@ -30,7 +27,7 @@ format, the old export does not cross the cut. It stays the record of the old
 history, readable by the build that wrote it and checkable offline by
 `agentplane verify` of that build.
 
-For 0.63, record golden fixtures again with the original specialist logic before testing a candidate. Earlier conclusions have no returned-output baseline. Strict verification reports that the answer cannot be checked. The conclusion shares the journal's 1 MiB record limit. Return a blob reference for large results.
+If the journal predates returned-output recording, regenerate golden fixtures with the original specialist logic before testing a candidate. Earlier conclusions have no returned-output baseline. Strict verification reports that the answer cannot be checked. The conclusion shares the journal's 1 MiB record limit. Return a blob reference for large results.
 
 A content policy can change replay behavior without changing the store schema.
 When upgrading to a build that applies `tool.call` rules to peer and task

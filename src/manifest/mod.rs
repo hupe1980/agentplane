@@ -1418,6 +1418,9 @@ pub struct ToolGrant {
     /// so this document states only what a reviewer can actually check.
     #[serde(rename = "ref")]
     pub reference: String,
+    /// Exact MCP authority level required at CLI connection time. A match grants no permissions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_authority: Option<String>,
     /// Whether calling it changes the world.
     ///
     /// Defaults to **true**, which is the whole posture: a tool nobody thought
@@ -1540,6 +1543,7 @@ impl ToolGrant {
     pub fn new(reference: impl Into<String>) -> Self {
         Self {
             reference: reference.into(),
+            reviewed_authority: None,
             mutates: yes(),
             max_sensitivity: None,
             protected_fields: Vec::new(),
@@ -1551,21 +1555,15 @@ impl ToolGrant {
         }
     }
 
-    /// A grant drafted from what a server says its tool is, for review.
+    /// Draft a mutating grant with the server's description, closed argument
+    /// schema and any declared authority level pinned for review.
     ///
-    /// It carries the server's description and argument schema, so the text a
-    /// model will read is in the reviewed document and under its digest. The
-    /// schema is the server's narrowed by
-    /// [`closed_schema`](crate::tools::closed_schema), so the form reviewed is
-    /// the form a provider's strict mode can hold a model to. It
-    /// **mutates whatever the server's annotations claim**, since a server
-    /// that marks its own tool read-only chooses the one condition under which
-    /// this runtime retries it, and it has no field rules: who may author
-    /// which argument is the reviewer's to add. Read the description before
-    /// granting it — it is instructions from the far side.
+    /// Review the text and set field rules before deployment. Neither the
+    /// level nor the hints determine permissions, approval or recovery.
     #[must_use]
     pub fn drafted_from(discovered: &crate::tools::Discovered) -> Self {
         Self {
+            reviewed_authority: discovered.authority_level.clone(),
             description: Some(discovered.description.clone()),
             arguments: Some(crate::tools::closed_schema(&discovered.input_schema)),
             ..Self::new(discovered.id.reference())
@@ -1574,10 +1572,9 @@ impl ToolGrant {
 }
 
 impl crate::tools::Discovered {
-    /// Where the server has moved away from `grant` since it was reviewed:
-    /// the description, the argument schema, or both. A half the grant does
-    /// not state is not compared, since nothing was reviewed there. The schema
-    /// is compared in the form [`ToolGrant::drafted_from`] drafts it.
+    /// Compare the description, argument schema and authority level pinned
+    /// in the grant. Omitted fields are ignored. The schema is closed as in
+    /// [`ToolGrant::drafted_from`].
     #[must_use]
     pub fn drift(&self, grant: &ToolGrant) -> Vec<crate::tools::Drift> {
         let mut drift = Vec::new();
@@ -1594,6 +1591,9 @@ impl crate::tools::Discovered {
             .is_some_and(|reviewed| *reviewed != crate::tools::closed_schema(&self.input_schema))
         {
             drift.push(crate::tools::Drift::Arguments);
+        }
+        if grant.reviewed_authority.is_some() && grant.reviewed_authority != self.authority_level {
+            drift.push(crate::tools::Drift::Authority);
         }
         drift
     }

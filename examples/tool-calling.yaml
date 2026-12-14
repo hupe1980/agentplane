@@ -5,10 +5,6 @@
 #     --input '{"ticket": "T-1"}' \
 #     --mcp "tickets=python3 examples/mcp-server.py"
 #
-# The manifest grants `tool://tickets/read`. **Which transport reaches
-# `tickets` is not in here**, and that is deliberate: an agent's declaration —
-# and therefore its digest — must not change when it moves between a laptop and
-# a cluster. Grants are reviewed; wiring is deployed.
 apiVersion: agentplane.hupe1980.github.io/v1alpha1
 kind: Agent
 metadata: { name: ticket-desk, version: "1.0.0" }
@@ -21,10 +17,9 @@ spec:
   models:
     privileged: { provider: fake, model: m-1 }
   tools:
-    # `mutates: false` is a claim the *operator's* catalogue is held to as well:
-    # a server calling its own tool read-only cannot make it so, and a catalogue
-    # laxer than this grant refuses the build.
+    # The pin checks discovery. The operator sets the mutation policy.
     - ref: "tool://tickets/read"
+      reviewed_authority: read
       mutates: false
       # What the model asks for is untrusted and at least `internal`, so a tool
       # that may be shown only `public` data refuses every call a model makes.

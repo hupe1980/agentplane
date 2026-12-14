@@ -1,8 +1,8 @@
 # pyagentplane
 
-Run an agent manifest and verify its recorded effects, ending and returned JSON from Python. The package embeds the Rust runtime and ships type information for editors and type checkers.
+Run and replay durable AI agents in Python with the embedded agentplane Rust runtime. Strict replay checks the recorded effects, outcome and returned JSON.
 
-From the repository root, install the bindings in a CPython 3.10+ virtual environment with Rust installed.
+To build from source, use Rust and a CPython 3.10+ virtual environment. From the repository root, run
 
 ```sh
 python -m pip install ./python

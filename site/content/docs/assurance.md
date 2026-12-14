@@ -150,27 +150,15 @@ is refused by every real witness, while passing every test in the file. The
 test that pins it submits **two different** checkpoints, since a fixed
 signature over the first note satisfies a single-checkpoint test.
 
-### The specs are mutation-tested
+### What does a model mutation show? {#the-specs-are-mutation-tested}
 
-Model checking proves a spec's invariants hold *of the spec*. It says nothing
-about whether those invariants constrain anything, and the difference is not
-visible by reading.
+`just specs` checks each model against its invariants and liveness properties.
+`just model-mutants` also applies deliberate changes. Each must violate the
+specific property named in the mutation table.
 
-`tla/EffectProtocol.tla` models "act" and "record" as **separate** steps. As one
-atomic step TLC explores it exhaustively and finds no errors — but the one state
-the protocol exists to survive, *the action landed and the process died before
-recording it*, is unreachable, so `ExactlyOnce` holds by construction. Green, and
-worthless.
-
-So `tla/verify.sh` runs two passes. The first checks the specs. The second
-checks the check: each spec is re-run against deliberately broken copies of
-itself, and each mutant must be caught by the specific invariant written for it
-— or, for a liveness claim, must make TLC report that property violated: a
-claim that still holds once the fairness it rests on is dropped or bent holds
-for some other reason than the one stated. A guard fails the build for a
-liveness property with no such mutant. Every `.tla` is checked; there is no list
-to add a new one to. A selection — the full table, one entry per mutant, is
-`tla/mutations.py` (`python3 tla/mutations.py --list`):
+For example, the effect protocol models an external action and its durable
+record as separate steps. A crash between them leaves the outcome unknown.
+Retrying that action must violate `ExactlyOnce`.
 
 | Mutation | Spec | Must be caught by |
 |---|---|---|
@@ -233,29 +221,14 @@ The general rule: **a property enforced at more than one layer cannot be tested
 by observing the outcome**, because the outer layer masks every inner failure.
 The test must assert which layer held.
 
-### Every guarantee is broken on purpose, in CI
+### How do mutation tests check a guarantee?
 
-The specs are mutation-tested; so is the code. `tools/verify-mutants.sh` walks a
-checked-in table of mutations — one per load-bearing guarantee — applies each,
-runs the suite, and requires **the test written for that guarantee** to fail.
+Routine CI checks that each code mutation still matches its source and names
+an existing test. The optional **Mutation tests** workflow applies each change
+and requires the named test to fail. If only an unrelated test catches it,
+the workflow reports weak coverage.
 
-The distinction between "some test failed" and "the named test failed" is the
-whole point. A mutation caught by an unrelated test is reported **weak**, because
-it usually means the guarantee has no test of its own: the one holding it up can
-be rewritten, or deleted as redundant, without anyone noticing what it was
-protecting.
-
-Two things are errors rather than skips. An anchor that no longer matches means
-the code moved and the mutation is silently testing nothing. A mutation that
-fails to compile broke the file instead of removing the guarantee — it proves
-nothing either way.
-
-It exists because a guarantee can be implemented, tested, and unfalsifiable: a
-test whose name claims a property its body cannot exercise passes forever, and
-only removing the guarantee shows it.
-
-`tests/guards/layering.rs` checks that every test the table names actually
-exists — an invented name otherwise costs a full rebuild to discover.
+Run `just mutants` for Rust or `just model-mutants` for TLA+.
 
 ### The model and the code are pinned to each other
 

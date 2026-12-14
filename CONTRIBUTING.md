@@ -13,7 +13,7 @@ you.
 just              # every recipe, with what it costs
 just anchors      # milliseconds — run this constantly
 just ci           # what CI runs, in one pass
-just ci-full      # the above, plus TLA+ specs and the full mutation sweep
+just ci-full      # release checks including TLA+ and browser tests
 ```
 
 `just ci` runs the same commands CI runs, through the same recipes, so a check
@@ -33,8 +33,7 @@ specify extension add threatspec --from https://github.com/hupe1980/spec-kit-thr
 
 On an initialized checkout, use `specify integration install codex` and `specify integration use codex` to activate Codex. The local planning artifacts are gitignored. Run Spec Kit Analyze after generating tasks and ThreatSpec convergence against the implementation. [Spec Kit](https://github.com/github/spec-kit) · [ThreatSpec](https://github.com/hupe1980/spec-kit-threatspec)
 
-**What `just ci` leaves out.** `just mutants` and `just specs` are slow and run
-as their own CI jobs. `just test-postgres` needs a PostgreSQL container and runs
+**Additional checks.** CI verifies TLA+ models separately. `just test-postgres` needs a PostgreSQL container and runs
 as its own CI job, so the local gate does not depend on Docker. `just test-vault`
 needs a Vault container and is not run by CI at all. Run `test-postgres` before
 touching a store backend and `test-vault` before touching the key ring. The full
@@ -48,7 +47,7 @@ exemption list, each with its reason, is `OWN_JOB` in `tests/guards/docs.rs`.
 | `just test` | seconds | while working |
 | `just audit` | seconds | before pushing; part of `just ci` |
 | `just ci` | ~5 minutes | before pushing |
-| `just mutants` | ~1.5 hours, or a slice of that per shard | before a release, or after touching a guarantee |
+| `just mutants` | hours | optional, for testing changes to guarantees |
 | `just specs` | ~2 minutes | after changing anything [`tla/README.md`](tla/README.md) names a spec for |
 | `just test-live` | seconds, and real money | after touching a model driver or a schema this crate sends |
 
@@ -67,12 +66,10 @@ runs `zola check`, which refuses a broken internal link or anchor and also
 checks external links — so it needs network access, and an unreachable
 external site fails it.
 
-`just mutants` is deliberately **not** an inner-loop check — it rebuilds the
-library once per mutation. `MUTANTS_SHARD=k/n` runs one slice, which is how CI
-splits it; the slices are ordered so each stays inside one or two feature sets,
-because cargo keeps a separate build per feature combination the table uses.
-`just anchors` is the one that belongs in your muscle memory, and it catches the silent half: a refactor that moves the code a mutation
-is anchored to leaves that guarantee unverified while still looking verified.
+**Optional mutation tests.** Run `just mutants` for Rust or `just model-mutants` for TLA+.
+Use `MUTANTS_SHARD=1/14 just mutants` for one slice. To run both suites on GitHub,
+choose **Actions → Mutation tests → Run workflow**. Routine CI checks the mutation
+anchors and named tests without running the sweep.
 
 ## 🧪 What a change is expected to come with
 

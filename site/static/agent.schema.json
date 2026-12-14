@@ -1463,6 +1463,13 @@
         "requires_approval": {
           "description": "Whether a person approves each call, before it happens.",
           "type": "boolean"
+        },
+        "reviewed_authority": {
+          "description": "Exact MCP authority level required at CLI connection time. A match grants no permissions.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

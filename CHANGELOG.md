@@ -4,6 +4,20 @@ Release notes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). P
 
 `Assurance` covers changes to verification. `Known` lists shipped limitations. Entries for 0.1.0–0.9.0 were reconstructed from tags and commit history.
 
+## [0.64.0] — 2026-12-14
+
+### Changed
+
+- **BREAKING** MCP discovery includes `_meta["x-mcp"]["level"]` in the tool digest. Review and refresh affected pins. Add `authority_level` to `Discovered` literals, `reviewed_authority` to `ToolGrant` literals and handle `Drift::Authority` in exhaustive matches.
+
+### Added
+
+- The CLI checks `reviewed_authority` at startup. It rejects a missing tool, duplicate name, changed level or failed listing. A match grants no permissions.
+
+### Security
+
+- Renew the [unmaintained chrono exception](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) for the reviewed 0.64.0 lockfile. Cedar and the A2A test SDK still depend on it.
+
 ## [0.63.0] — 2026-12-13
 
 ### Changed

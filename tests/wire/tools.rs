@@ -1925,7 +1925,7 @@ spec:
 /// public accessor existing for a test. It is checked where it is observable:
 /// `examples/tool_loop.rs` runs a model that chooses `ledger/read` and counts
 /// the call, and `just ci` runs the examples.
-#[cfg(feature = "manifest")]
+#[cfg(all(feature = "manifest", feature = "testkit"))]
 #[test]
 fn a_coherent_plane_builds_and_derives_its_catalogue() {
     use agentplane::manifest::Manifest;

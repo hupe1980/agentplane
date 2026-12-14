@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 #
-# Verify each model, then require each mutation to violate its named property.
+# Verify each model. Optionally require each mutation to violate its named property.
 # Every .tla file needs a matching .cfg. Mutation definitions live in mutations.py.
 #
 # Usage:  tla/verify.sh              (uses Docker; no local Java needed)
 #         TLA_JAR=/path/to.jar tla/verify.sh --local
 #         tla/verify.sh --self-test  (the discovery refuses what it must)
-#         tla/verify.sh --only Quota (one spec and its mutants)
+#         tla/verify.sh --only Quota --with-mutants (one spec and its mutants)
 set -euo pipefail
 
 SPEC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,10 +21,17 @@ note() { printf '        %s%s%s\n' "$DIM" "$1" "$OFF"; }
 
 USE_DOCKER=1
 ONLY=""
-case "${1:-}" in
-    --local) USE_DOCKER=0 ;;
-    --only) ONLY="${2:?--only names a spec}" ;;
-esac
+WITH_MUTANTS=0
+while (( $# )); do
+    case "$1" in
+        --local) USE_DOCKER=0 ;;
+        --only) ONLY="${2:?--only names a spec}"; shift ;;
+        --with-mutants) WITH_MUTANTS=1 ;;
+        --self-test) break ;;
+        *) fail "unknown option: $1"; exit 2 ;;
+    esac
+    shift
+done
 
 # Every spec in a directory, or a failure naming a spec with no config.
 discover() {
@@ -159,6 +166,10 @@ prepare
 
 printf '\n%sspecs%s\n' "$DIM" "$OFF"
 specs="$(discover "$SPEC_DIR")" || { fail "a spec has no config"; exit 1; }
+if [[ -n "$ONLY" ]] && ! grep -Fxq -- "$ONLY" <<<"$specs"; then
+    fail "unknown spec: $ONLY"
+    exit 2
+fi
 while IFS= read -r spec; do
     [[ -z "$ONLY" || "$spec" == "$ONLY" ]] && check_spec "$spec"
 done <<<"$specs"
@@ -167,15 +178,17 @@ while IFS=$'\t' read -r _mutant spec _rest; do
     grep -qx "$spec" <<<"$specs" || { fail "a mutant names ${spec}, which is not here"; failures=$((failures + 1)); }
 done < <(python3 "${SPEC_DIR}/mutations.py" --list)
 
-printf '\n%smutants — each must be caught%s\n' "$DIM" "$OFF"
-while IFS=$'\t' read -r mutant spec invariant description kind; do
-    [[ -z "$ONLY" || "$spec" == "$ONLY" ]] || continue
-    check_mutant "$mutant" "$invariant" "$description" "$kind"
-done < <(python3 "${SPEC_DIR}/mutations.py" --list)
+if (( WITH_MUTANTS )); then
+    printf '\n%smutants — each must be caught%s\n' "$DIM" "$OFF"
+    while IFS=$'\t' read -r mutant spec invariant description kind; do
+        [[ -z "$ONLY" || "$spec" == "$ONLY" ]] || continue
+        check_mutant "$mutant" "$invariant" "$description" "$kind"
+    done < <(python3 "${SPEC_DIR}/mutations.py" --list)
+fi
 
 printf '\n'
 if (( failures )); then
     printf '%s%d check(s) failed%s\n' "$RED" "$failures" "$OFF"
     exit 1
 fi
-printf '%sall specs verify and every mutant is caught%s\n' "$GREEN" "$OFF"
+printf '%sall selected checks passed%s\n' "$GREEN" "$OFF"

@@ -6757,7 +6757,9 @@ async fn connect_mcp_servers(
             None => eprintln!("  mcp: {name} <- {command}"),
         }
         // Compare advertisements with the reviewed grants without changing authority.
-        match client.discover().await {
+        let listing = client.discover().await;
+        check_mcp_pins(name, manifests, listing.as_deref().ok())?;
+        match listing {
             Ok(discovered) => {
                 for warning in mcp_warnings(name, manifests, &discovered) {
                     eprintln!("{warning}");
@@ -6779,9 +6781,44 @@ async fn connect_mcp_servers(
     Ok(wired)
 }
 
+/// A pin can veto wiring a server. It never changes the reviewed policy.
+#[cfg(any(feature = "mcp-stdio", feature = "mcp-http"))]
+fn check_mcp_pins(
+    name: &str,
+    manifests: &[Manifest],
+    listing: Option<&[agentplane::tools::Discovered]>,
+) -> Result<(), String> {
+    for grant in manifests.iter().flat_map(|m| &m.spec.tools) {
+        let Some(expected) = grant.reviewed_authority.as_deref() else {
+            continue;
+        };
+        let Some(id) = agentplane::tools::ToolId::parse(&grant.reference) else {
+            continue;
+        };
+        if id.server != name {
+            continue;
+        }
+        let mut matches = listing
+            .unwrap_or_default()
+            .iter()
+            .filter(|tool| tool.id == id);
+        let reason = match matches.next() {
+            None if listing.is_none() => "tools/list failed",
+            None => "tool missing from tools/list",
+            Some(_) if matches.next().is_some() => "duplicate tool in tools/list",
+            Some(tool) if tool.authority_level.as_deref() == Some(expected) => continue,
+            Some(_) => "authority level missing or changed",
+        };
+        return Err(format!(
+            "cannot verify reviewed_authority for {id}: {reason}"
+        ));
+    }
+    Ok(())
+}
+
 /// What `--mcp` tells the operator about one server, per manifest: a tool that
 /// advertises more safety than its grant, and a tool whose description or
-/// argument schema is no longer the one the grant reviewed.
+/// argument schema or declared authority differs from the reviewed grant.
 #[cfg(any(feature = "mcp-stdio", feature = "mcp-http"))]
 fn mcp_warnings(
     name: &str,
@@ -6820,12 +6857,13 @@ fn mcp_warnings(
                 .map(|d| match d {
                     agentplane::tools::Drift::Description => "description",
                     agentplane::tools::Drift::Arguments => "argument schema",
+                    agentplane::tools::Drift::Authority => "authority level",
                 })
                 .collect::<Vec<_>>()
                 .join(" and ");
             warnings.push(format!(
                 "  mcp: {name}: warning: `{}` now has a different {what} than manifest \
-                 `{}` reviewed; the model is still shown the reviewed one",
+                 `{}` reviewed; the reviewed grant still applies",
                 found.id, manifest.metadata.name
             ));
         }
@@ -7930,6 +7968,45 @@ mod tests {
             Err(other) => panic!("refused as the wrong kind of fault: {other}"),
             Ok(_) => panic!("a rule in a file the bundle does not read was accepted"),
         }
+    }
+
+    #[cfg(feature = "mcp-stdio")]
+    #[test]
+    fn mcp_pin_requires_one_matching_declaration() {
+        use agentplane::tools::{Advertised, Discovered, ToolId};
+        let manifests = [agentplane::manifest::Manifest::parse(
+            "apiVersion: agentplane.hupe1980.github.io/v1alpha1
+kind: Agent
+metadata: { name: tickets, version: '1.0.0' }
+spec:
+  capabilities: { provides: [tickets.ask] }
+  budgets: {}
+  tools:
+    - { ref: 'tool://tickets/read', reviewed_authority: read }
+",
+        )
+        .expect("reviewed pin")];
+        let found = |level: Option<&str>| {
+            Discovered::new_with_authority(
+                ToolId::new("tickets", "read"),
+                Advertised::default(),
+                "Read",
+                serde_json::json!({}),
+                level.map(str::to_owned),
+            )
+        };
+        let check =
+            |listing: Option<&[Discovered]>| super::check_mcp_pins("tickets", &manifests, listing);
+        let read = found(Some("read"));
+        assert!(check(Some(std::slice::from_ref(&read))).is_ok());
+        assert!(super::check_mcp_pins("other", &manifests, None).is_ok());
+        assert!(check(None).is_err());
+        assert!(check(Some(&[])).is_err());
+        assert!(check(Some(&[read.clone(), read])).is_err());
+        assert!(check(Some(&[found(None)])).is_err());
+        let error = check(Some(&[found(Some("act-with-approval\ninjected"))])).unwrap_err();
+        assert!(error.contains("tickets/read"));
+        assert!(!error.contains("injected"));
     }
 
     /// **A server that changed a reviewed tool is named at `--mcp`**: which

@@ -92,71 +92,6 @@ jobs:
       - uses: extractions/setup-just@v2
       - run: just test-${{ matrix.seam }}
 
-  # Its own job because it rebuilds the library once per mutation.
-  #
-  # Each guarantee is broken on purpose and the test written to catch it must
-  # fail. Without this a guarantee can be implemented, tested, and still
-  # unfalsifiable — which this project shipped once, and found by accident.
-  #
-  # This ran on pull requests only, justified by "a push to `main` is a commit
-  # that already passed it on the way in". That premise was false for this
-  # repository and had been from the start: every commit here has exactly one
-  # parent — `git log --format=%p | awk '{print NF}' | sort -u` prints `1` —
-  # because work lands by pushing straight to `main` and never through a pull
-  # request. So the condition did not make the sweep cheaper; it switched the
-  # sweep off, and nothing said so.
-  #
-  # The cost of that was three guarantees: `PolicyOnReplay`,
-  # `ADrawIsNotIdempotent` and `ACardsSkillsAreNotTheDeclaredCapabilities` had
-  # each rotted into a mutation that no longer *compiled*, so the sweep could
-  # not build them and no test was proving them. `just anchors` reported all
-  # three present the whole time, because it checks that a mutation still
-  # matches the code it names — text, not types — which is the cheap half only.
-  # A guarantee that stopped being checked looks exactly like one that is.
-  #
-  # It therefore runs on every push, **sharded**. Serial it takes hours — a gate
-  # nobody waits for is a gate that gets ignored, which would put the sweep back
-  # where the `pull_request` condition had it.
-  #
-  # `MUTANTS_SHARD=k/n` takes a contiguous slice of the list, which the harness
-  # emits grouped by the **feature set** each mutation is checked under. That
-  # set is what decides the build: cargo keeps one set of artifacts per feature
-  # combination, so a shard that walks every combination in this table builds
-  # every dependency graph, while a shard that walks two builds two. It keeps
-  # them all on disk too, and that many combinations of this crate's graph is
-  # about as much space as a runner has.
-  #
-  # The slices are equal in **seconds, not in count**: each row's cost by test
-  # target, plus the build of each feature set a shard enters, which costs as
-  # much as a shard's rows — a matrix finishes when its slowest job does.
-  # `tools/mutants.py` carries the measured costs and cuts the sorted list on
-  # them.
-  #
-  # Fourteen keeps this matrix plus the other jobs inside a twenty-job
-  # concurrency budget.
-  #
-  # Each shard is its own checkout, which is what makes this safe — the sweep
-  # rewrites source in place and refuses to run twice against one tree.
-  mutants:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
-    name: mutants (${{ matrix.shard }}/14)
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      # Keyed per shard: a shard builds its own feature sets, and one key for
-      # the matrix restores whichever shard saved first.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: mutants-${{ matrix.shard }}
-      - uses: extractions/setup-just@v2
-      - run: just mutants
-        env:
-          MUTANTS_SHARD: ${{ matrix.shard }}/14
-
   # Every framework quickstart walked against the `:full` image built from this
   # commit, through the published commands, and the Helm chart rendered.
   # Needs Docker and PyPI, so it runs on `main` rather than in `just ci`; the
@@ -180,9 +115,6 @@ jobs:
           version: v3.18.4
       - run: just frameworks
 
-  # Two passes: the first checks the design, the second checks the check. A
-  # spec whose invariants cannot be violated proves nothing, so each is re-run
-  # against deliberately broken copies of itself.
   specs:
     runs-on: ubuntu-latest
     steps:

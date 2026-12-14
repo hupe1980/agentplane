@@ -1610,22 +1610,11 @@ answer.
 
 ## Calling other people's tools
 
-An MCP server advertises its tools with annotations — `readOnlyHint`,
-`destructiveHint`, `idempotentHint` — and the specification is explicit that
-clients **must** treat them as untrusted.
-
-That warning lands harder here than in most runtimes, because of how the effect
-declarations compose:
-
-```text
-readOnlyHint: true  →  mutates() == false
-                    →  Recovery defaults to Retry
-                    →  a timed-out call is sent again
-```
-
-A server marking its own money-moving tool read-only would therefore be choosing,
-from the far side of the trust boundary, the one condition under which this
-runtime performs an operation twice.
+A server can claim `readOnlyHint: true` for a payment. Trusting that hint could
+cause a retry after a timeout and send money twice. Agentplane treats both
+[tool annotations](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)
+and the optional `x-mcp` level as untrusted. A reviewed authority pin can
+block startup. A match proves only that the declaration agrees with the pin.
 
 ### Safety comes from the operator, provenance from the world
 

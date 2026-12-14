@@ -21,11 +21,11 @@ TLC checks each model against the invariants and temporal properties in its pair
 
 ## Run the checks
 
-From the repository root, run all models and their mutations, or select a single model by name.
+Run all models or select one by name. Add `--with-mutants` to exercise deliberately broken variants.
 
 ```sh
 tla/verify.sh
-tla/verify.sh --only RetrySafety
+tla/verify.sh --only RetrySafety --with-mutants
 ```
 
 The default runner uses Docker. With Java and a local TLC distribution, use the following command. [TLA+ tools](https://github.com/tlaplus/tlaplus/releases)
@@ -36,6 +36,6 @@ TLA_JAR=/path/to/tla2tools.jar tla/verify.sh --local
 
 ## Read a result
 
-The first pass enumerates the distinct states reachable for the constants in each configuration. The second applies each mutation and requires TLC to report the particular violated invariant or liveness property named in the mutation table. For example, retrying an orphaned effect must violate `ExactlyOnce`. A timeout, an unrelated counterexample or a mutation that no longer matches the model fails the check. [Mutation definitions](mutations.py)
+The first pass enumerates the distinct states reachable for the constants in each configuration. The optional second pass applies each mutation and requires TLC to report the particular violated invariant or liveness property named in the mutation table. For example, retrying an orphaned effect must violate `ExactlyOnce`. A timeout, an unrelated counterexample or a mutation that no longer matches the model fails the check. [Mutation definitions](mutations.py)
 
 For a safety result, read the invariant alongside the model actions and bounds. In `EffectProtocol`, an external action and its durable outcome are separate steps. A crash between them leaves an announcement whose real-world outcome is unknown. For a liveness result, also read the fairness assumptions in `Spec`. For example, `TaskDelivery` assumes an outstanding claim or withdrawal can eventually be processed. [Effect protocol](EffectProtocol.tla) · [Task delivery](TaskDelivery.tla)

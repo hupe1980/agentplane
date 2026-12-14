@@ -32,4 +32,4 @@ The runtime governs effects dispatched through its gate. Tool implementations ar
 
 ## Check a build {#how-to-check-any-of-this}
 
-Run `just ci` on the checkout. Use `just ci-full` for the formal specifications and mutation sweep. The Postgres and Vault recipes exercise those backends against running services. [Assurance methods](@/docs/assurance.md)
+Run `just ci` on the checkout. Use `just ci-full` for the formal specifications and browser checks. The Postgres and Vault recipes exercise those backends against running services. [Assurance methods](@/docs/assurance.md)

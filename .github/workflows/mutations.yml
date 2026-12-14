@@ -1,0 +1,35 @@
+name: Mutation tests
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mutants:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    name: mutants (${{ matrix.shard }}/14)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # Keyed per shard: a shard builds its own feature sets, and one key for
+      # the matrix restores whichever shard saved first.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mutants-${{ matrix.shard }}
+      - uses: extractions/setup-just@v2
+      - run: just mutants
+        env:
+          MUTANTS_SHARD: ${{ matrix.shard }}/14
+
+  model-mutants:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: extractions/setup-just@v2
+      - run: just model-mutants

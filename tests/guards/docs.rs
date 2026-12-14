@@ -2984,11 +2984,9 @@ fn every_recipe_ci_runs_is_in_the_local_gate() {
     /// Recipes the pipeline runs that `just ci` deliberately does not.
     const OWN_JOB: &[(&str, &str)] = &[
         ("ci", "the gate itself"),
-        ("ci-full", "the gate plus the two slow layers"),
-        (
-            "mutants",
-            "its own job: it rebuilds the library once per mutation",
-        ),
+        ("ci-full", "release checks with models and browser tests"),
+        ("model-mutants", "optional workflow dispatched manually"),
+        ("mutants", "optional workflow dispatched manually"),
         (
             "specs",
             "its own job: TLA+ model checking, minutes per spec",

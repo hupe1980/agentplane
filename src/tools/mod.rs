@@ -414,25 +414,23 @@ pub struct Advertised {
     pub idempotent: Option<bool>,
 }
 
-/// What a server says one of its tools is: a draft for a grant, and the
-/// reference a reviewed grant is compared with.
+/// An untrusted tool listing for review and drift detection.
 ///
-/// The description and schema are **model-steering text from the far side of
-/// a trust boundary** — a server can write instructions into them (tool
-/// poisoning) or change them after a person approved the tool (a rug pull). So
-/// nothing here reaches a model or decides anything. The grant does both: it
-/// carries the description and argument schema an operator reviewed, under the
-/// manifest digest, and [`drift`](Self::drift) names where the server has since
-/// moved away from it. [`digest`](Self::digest) pins what was reviewed for an
-/// embedder that keeps no grant file.
+/// Review the description and schema before exposing them to a model.
+/// Compare [`digest`](Self::digest) across listings to detect changes even
+/// when the server keeps the same name and hints.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Discovered {
     /// Keyed by the name this plane knows the server by, never the server's own.
     pub id: ToolId,
     pub advertised: Advertised,
+    /// Untrusted `_meta["x-mcp"]["level"]`, retained verbatim for comparison.
+    /// Missing or non-string declarations have no level. A caller may reject
+    /// a mismatch, but must never derive permissions from this claim.
+    pub authority_level: Option<String>,
     pub description: String,
     pub input_schema: Value,
-    /// Over the tool's name, description, schema and annotations, canonically.
+    /// Over the tool's name, description, schema, annotations and any declared authority, canonically.
     pub digest: crate::core::Digest,
 }
 
@@ -445,17 +443,34 @@ impl Discovered {
         description: impl Into<String>,
         input_schema: Value,
     ) -> Self {
+        Self::new_with_authority(id, advertised, description, input_schema, None)
+    }
+
+    /// Assemble a discovery record including the server's untrusted authority level.
+    #[must_use]
+    pub fn new_with_authority(
+        id: ToolId,
+        advertised: Advertised,
+        description: impl Into<String>,
+        input_schema: Value,
+        authority_level: Option<String>,
+    ) -> Self {
         let description = description.into();
-        let digest =
-            crate::core::Digest::of(&crate::core::canon::value_bytes(&serde_json::json!({
-                "name": id.tool,
-                "description": description,
-                "input_schema": input_schema,
-                "annotations": advertised,
-            })));
+        let mut record = serde_json::json!({
+            "name": id.tool,
+            "description": description,
+            "input_schema": input_schema,
+            "annotations": advertised,
+        });
+        // Preserve existing pins for servers without this extension.
+        if let Some(level) = &authority_level {
+            record["authority_level"] = Value::String(level.clone());
+        }
+        let digest = crate::core::Digest::of(&crate::core::canon::value_bytes(&record));
         Self {
             id,
             advertised,
+            authority_level,
             description,
             input_schema,
             digest,
@@ -470,6 +485,8 @@ pub enum Drift {
     Description,
     /// The server now takes a different argument schema.
     Arguments,
+    /// The reviewed authority declaration changed or disappeared.
+    Authority,
 }
 
 impl Advertised {

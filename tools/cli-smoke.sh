@@ -176,6 +176,14 @@ grep -q 'Succeeded' <<<"$out" || { echo "FAIL: the tool loop did not succeed: $o
 exported="$("${MCPBIN[@]}" export --store "$tdir/t.redb" 2>/dev/null)"
 grep -q 'printer on fire' <<<"$exported" || {
     echo "FAIL: the run succeeded and the MCP server's answer is not in its journal"; exit 1; }
+# Keep the deployed name and hints unchanged and change only the level.
+sed 's/"level": "read"/"level": "act-with-approval"/' "$ROOT/examples/mcp-server.py" > "$tdir/drift.py"
+if out="$("${MCPBIN[@]}" run "$ROOT/examples/tool-calling.yaml" --input '{}' \
+        --mcp "tickets=python3 $tdir/drift.py" 2>&1)"; then
+    echo "FAIL: a changed MCP authority level passed startup"; exit 1
+fi
+grep -q 'cannot verify reviewed_authority for tickets/read' <<<"$out" || {
+    echo "FAIL: expected an authority refusal: $out"; exit 1; }
 rm -rf "$tdir"
 echo "ok: started the server, derived the catalogue, called the tool, completed the run"
 

@@ -7,6 +7,8 @@ def send(obj):
 
 TOOLS = [{
     "name": "read",
+    "annotations": {"readOnlyHint": True, "destructiveHint": False},
+    "_meta": {"x-mcp": {"level": "read"}},
     "description": "Read a ticket by id",
     "inputSchema": {"type": "object", "required": ["id"],
                     "properties": {"id": {"type": "string"}}},

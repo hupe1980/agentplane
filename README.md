@@ -32,7 +32,7 @@ demo.greet. `run` takes a capability, not a skill name; a skill declares its own
 with `SkillDescriptor::new(..).provides(..)`
 ```
 
-## Connect a tool
+## Connect an MCP tool
 
 A manifest grants access to a tool such as `tool://tickets/read`. Bind the server name to a local command or a Streamable HTTP endpoint when starting the agent. For an authenticated remote endpoint, supply its bearer in `AGENTPLANE_MCP_TOKEN_TICKETS`.
 
@@ -40,6 +40,8 @@ A manifest grants access to a tool such as `tool://tickets/read`. Bind the serve
 cargo run --features cli,mcp-stdio -- run examples/tool-calling.yaml \
   --input '{"ticket": "T-1"}' --mcp 'tickets=python3 examples/mcp-server.py'
 ```
+
+The example pins `reviewed_authority: read`. At startup the CLI requires exactly one `tickets/read` tool declaring that level. The manifest controls permission and approval. [MCP discovery](https://hupe1980.github.io/agentplane/docs/cookbook/#discover-is-a-diff-not-a-source)
 
 For HTTP, build with `cli,mcp-http` and use `--mcp tickets=https://tickets.internal/mcp`. To host an agent for other frameworks, `agentplane serve` exposes an authenticated A2A endpoint and optional MCP and operator listeners. [Framework quickstarts](https://hupe1980.github.io/agentplane/docs/interop/)
 

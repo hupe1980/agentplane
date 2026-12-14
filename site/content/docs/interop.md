@@ -284,13 +284,10 @@ For manifested agents, `spec.context` — prompts, resources, and `task_input`
 for answering a server's input requests — is the review artifact and
 `McpAccess::from_manifest` is the deployment catalogue; the gate refuses a
 dispatch whose wired ceilings disagree with the grant's, in either direction.
-Server discovery is only a diff: an MCP server cannot grant itself a
-prompt, resource or tool, and `agentplane serve` prints each server's
-advertisement drift beside its negotiated version. Every call carries a
-whole-request deadline — the transport itself waits forever, and a wedged
-server would otherwise hang a step with nothing journaled — and a negotiated
-version outside the set this host speaks is refused at construction, because
-an unknown dialect cannot even be downgraded to.
+Discovery grants no access. The CLI reports changes to reviewed descriptions
+and schemas. A [pinned authority level](@/docs/cookbook.md#discover-is-a-diff-not-a-source)
+must match at startup. The client refuses unsupported protocol versions and
+applies a deadline to each request.
 
 **The negotiated protocol version is readable, because a downgrade costs
 silence.** MCP answers an offered version with one the server speaks, and the

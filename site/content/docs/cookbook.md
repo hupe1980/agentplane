@@ -1,26 +1,17 @@
 +++
 title = "Cookbook"
-description = "Task-shaped recipes: build an agent, keep large bytes out of the chain, require a human, undo work when a later step fails."
+description = "Build an AI agent in Rust, check MCP tool declarations, require human approval and undo a tool call when a later step fails."
 weight = 4
 
 [extra]
 group = "Build"
 +++
 
-Task-shaped recipes. Each one states the trap it avoids, because most of these
-have an obvious wrong version that works until it doesn't.
-
-For the vocabulary — effect, disposition, label — see
-[concepts](@/docs/concepts.md). For why any of it is shaped this way, see
-[architecture](@/docs/architecture.md).
-
----
+An agent combines skills, a plan and a policy. The runtime journals each step.
+See [concepts](@/docs/concepts.md) for definitions and
+[architecture](@/docs/architecture.md) for the execution model.
 
 ## 🧬 Build an agent {#build-an-agent}
-
-An agent here is not a class you subclass. It is **skills** (what it can do), a
-**plan** (which capability runs when), and a **policy** (what it may do) — held
-together by a `Runtime` that journals every step.
 
 Start with a skill. The system prompt lives in the prompt value, not in a
 separate setting, because the prompt is part of the effect key: change the
@@ -2336,52 +2327,28 @@ wired the other would get a **successful answer from the wrong server** under th
 first one's operator safety. A server nobody wired is `Unreachable`, and a grant naming
 one is refused at build rather than at the first call.
 
-### `discover()` drafts and diffs a grant; it is not a source {#discover-is-a-diff-not-a-source}
+### How do I detect a changed MCP tool? {#discover-is-a-diff-not-a-source}
 
-An MCP server advertises its tools with annotations — `readOnlyHint`,
-`destructiveHint`, `idempotentHint` — and the obvious convenience is to import
-that list and build a catalogue from it. **That is the one thing this client will
-not do**, and the specification agrees: clients *must* consider annotations
-untrusted.
+Set `reviewed_authority` to the exact level you reviewed. For example, a ticket lookup might declare
+`_meta: {"x-mcp":{"level":"read"}}`.
 
-The composition is what makes it dangerous here rather than merely untidy.
-`readOnlyHint: true` would mean the effect does not mutate; a non-mutating effect
-defaults to `Recovery::Retry`; and a retried call is a second real call. So a
-server that marked its own money-moving tool read-only would be choosing, from
-the far side of the trust boundary, the one condition under which this runtime
-does something twice.
-
-So `discover()` returns what the server says — annotations, description,
-argument schema and a digest over them — **to draft a grant and to compare a
-reviewed one with**:
-
-```rust
-for found in tickets.discover().await? {
-    if let Some(safety) = catalog.safety(&found.id) {
-        // Not an error — a server is entitled to describe itself and an
-        // operator is entitled to disagree. It is worth an alert because a
-        // server that *starts* claiming to be read-only after an update is
-        // what a swapped-out or compromised server looks like from here.
-        if found.advertised.overclaims(safety) {
-            tracing::warn!(id = %found.id, "server claims more safety than the operator granted");
-        }
-    }
-}
+```yaml
+ref: tool://tickets/read
+mutates: false
+reviewed_authority: read
 ```
 
-The description and schema are what a model reads, and the server writes
-them: instructions hidden in a description are tool poisoning, and one changed
-after review is a rug pull. So they reach a model only through a grant.
-`ToolGrant::drafted_from(&found)` drafts one that mutates whatever the
-annotations claim and grants no field; a reviewer reads the text, adds the
-field rules and commits it under the manifest digest. `found.drift(&grant)` then
-names what the server has changed since — `agentplane serve --mcp` prints it —
-and an embedder with no grant file pins `found.digest`.
+At startup, `--mcp tickets=…` requires exactly one matching tool with that level.
+If discovery fails or the level changes to `act-with-approval`, startup stops
+even when all hints stay the same. Review the change before updating the pin.
+Set `mutates` and `requires_approval` independently. The server cannot set either.
 
-**The trap:** treating discovery as configuration. A tool absent from the
-operator's catalogue cannot be called however the server advertises it, and that
-is the property. Auto-import would let a server widen its own authority — which
-is exactly what `Advertised` versus `ToolSafety` exists to prevent.
+In Rust, `McpClient::discover()` returns `found.authority_level` alongside
+`found.advertised`. Missing or non-string levels yield `None`.
+`ToolGrant::drafted_from(&found)` copies a present level for review and defaults
+to a mutating tool. Check `found.drift(&grant)` for `Drift::Authority` before
+wiring a client. Without a grant file, compare `found.digest` with the reviewed
+digest. It also covers the name, description, input schema and hints.
 
 ## 🧾 When the two parties really do differ {#when-the-two-parties-really-do-differ}
 
