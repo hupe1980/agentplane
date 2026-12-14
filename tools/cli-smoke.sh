@@ -428,30 +428,24 @@ status=0
 echo "ok: ungoverned history is partial, and a bundle or file it cannot read is refused"
 
 echo "── a flag belonging to another verb does not parse ──"
-# The defect the parser rewrite removed: one flag table for every verb meant
-# `run` silently accepted `--push-host`, `--url`, `--tokens` and friends and did
-# nothing with them. One of those is a security control, which makes it shape 1
-# at the command line — a declaration that does nothing.
+# Only an actual usage error proves rejection. A failed build or a killed
+# child must fail the smoke test too.
+expect_usage_error() {
+    local code=0
+    "${BIN[@]}" "$@" >/dev/null 2>&1 || code=$?
+    if [ "$code" -ne 2 ]; then
+        echo "FAIL: expected usage error (2) for $*, got $code"
+        exit 1
+    fi
+}
 for bad in --push-host --url --operator-addr --mcp-addr --tokens; do
-    if "${BIN[@]}" run "$YAML" --input '{}' "$bad" x >/dev/null 2>&1; then
-        echo "FAIL: \`run\` accepted the serve-only flag $bad"; exit 1
-    fi
+    expect_usage_error run "$YAML" --input '{}' "$bad" x
 done
-if "${BIN[@]}" validate "$YAML" --input '{}' >/dev/null 2>&1; then
-    echo "FAIL: \`validate\` accepted a run-only flag"; exit 1
-fi
-# `--key` and `--prior` are audit/verify evidence; an export neither checks
-# signatures nor compares checkpoints, so accepting them would be the same
-# defect — a security-sounding flag, silently ignored.
+expect_usage_error validate "$YAML" --input '{}'
 for bad in --key --prior; do
-    if "${BIN[@]}" export --store "$jdir/j.redb" "$bad" x >/dev/null 2>&1; then
-        echo "FAIL: \`export\` accepted the audit-only flag $bad"; exit 1
-    fi
+    expect_usage_error export --store "$jdir/j.redb" "$bad" x
 done
-# And a malformed key is refused with the shape named, not half-parsed.
-if "${BIN[@]}" verify "$jdir/history.jsonl" --key not-a-pair >/dev/null 2>&1; then
-    echo "FAIL: \`verify\` accepted a --key with no <key-id>=<hex> shape"; exit 1
-fi
+expect_usage_error verify "$jdir/history.jsonl" --key not-a-pair
 echo "ok: the audit verbs' evidence flags belong to the audit verbs"
 
 # The signed reference artifacts, under the fixed test keys published beside
@@ -473,15 +467,11 @@ echo "ok: each verb takes only its own flags"
 echo "── --strict belongs to replay, not run ──"
 # It used to be accepted and ignored, so a reader asking for a *verification*
 # replay got an ordinary one and no hint of the difference.
-if "${BIN[@]}" run "$YAML" --input '{}' --strict >/dev/null 2>&1; then
-    echo "FAIL: \`run\` accepted --strict, which only \`replay\` performs"; exit 1
-fi
+expect_usage_error run "$YAML" --input '{}' --strict
 echo "ok: --strict is a replay flag"
 
 echo "── the two input flags are mutually exclusive ──"
-if "${BIN[@]}" run "$YAML" --input '{}' --input-file /dev/null >/dev/null 2>&1; then
-    echo "FAIL: --input and --input-file were both accepted"; exit 1
-fi
+expect_usage_error run "$YAML" --input '{}' --input-file /dev/null
 echo "ok: refused, rather than one silently winning"
 
 echo "── admission-key retirement names its own window ──"
