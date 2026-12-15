@@ -4,6 +4,26 @@ Release notes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). P
 
 `Assurance` covers changes to verification. `Known` lists shipped limitations. Entries for 0.1.0–0.9.0 were reconstructed from tags and commit history.
 
+## [0.65.0] — 2026-12-15
+
+### Added
+
+- Chat Completions forwards `reasoning_effort`, including `"none"`. Use `FetchedMedia::chat_image()` for governed inline images.
+- Connect to a keyless Responses server with `OpenAi::at(base)` or `OPENAI_BASE_URL`. Gateways accept `.bearer(token)` or `OPENAI_BASE_API_KEY`.
+
+### Changed
+
+- **BREAKING** `OpenAi::new` rejects blank keys. The CLI uses only `OPENAI_BASE_API_KEY` when `OPENAI_BASE_URL` is set.
+
+### Security
+
+- Live chat tests no longer forward `HF_TOKEN` to custom endpoints.
+- Renew the [chrono exception](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) for the reviewed 0.65.0 lockfile only. Cedar and the A2A test SDK still depend on it.
+
+### Assurance
+
+- Restore signed-journal coverage in `just test-attestation` and bound PostgreSQL fixture connection attempts.
+
 ## [0.64.0] — 2026-12-14
 
 ### Changed

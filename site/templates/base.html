@@ -14,7 +14,7 @@
 {#- The homepage carries the keyword-bearing title; inner pages lead with their
     own name so a search result reads "Security model · agentplane". -#}
 {%- if this.extra.home | default(value=false) -%}
-  {%- set head_title = "agentplane — Durable AI agent runtime for Rust" -%}
+  {%- set head_title = "agentplane — Durable AI agent runtime for Rust and Python" -%}
 {%- elif page_title == config.title -%}
   {#- 404, which has no page of its own to be named after. -#}
   {%- set head_title = config.title -%}
@@ -58,9 +58,9 @@
   "description": {{ config.description | json_encode | safe }},
   "url": {{ config.base_url | json_encode | safe }},
   "codeRepository": {{ config.extra.repo | json_encode | safe }},
-  "programmingLanguage": "Rust",
-  "license": "https://spdx.org/licenses/MIT.html",
-  "keywords": "agent runtime, durable execution, deterministic replay, AI agent governance, Rust, EU AI Act, audit log"
+  "programmingLanguage": ["Rust", "Python"],
+  "license": ["https://spdx.org/licenses/MIT.html", "https://spdx.org/licenses/Apache-2.0.html"],
+  "keywords": ["AI agent runtime", "MCP", "Ollama", "durable execution", "offline replay"]
 }
 </script>
 {%- if page %}

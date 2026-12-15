@@ -1,10 +1,10 @@
 [package]
 name         = "agentplane"
-version      = "0.64.0"
+version      = "0.65.0"
 edition      = "2024"
 rust-version = "1.94.1"
 license      = "MIT OR Apache-2.0"
-description  = "Rust runtime for durable AI agents with MCP tool permissions and journal-backed replay"
+description  = "Durable AI agent runtime for Rust with MCP tool permissions, crash recovery and offline replay"
 repository   = "https://github.com/hupe1980/agentplane"
 homepage     = "https://hupe1980.github.io/agentplane/"
 documentation = "https://docs.rs/agentplane"

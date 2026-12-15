@@ -1,6 +1,6 @@
 # agentplane
 
-A Rust runtime for durable, policy-governed AI agents. Resume interrupted runs from a hash-chained journal. Strict replay reuses recorded model and tool results and reports the first JSON field that changed in the agent’s answer.
+A durable AI agent runtime for Rust and Python. Control MCP tool access and resume interrupted runs from a hash-chained journal. Strict replay uses recorded results and reports the first changed field in the answer.
 
 [![crates.io](https://img.shields.io/crates/v/agentplane.svg)](https://crates.io/crates/agentplane)
 [![API docs](https://img.shields.io/docsrs/agentplane)](https://docs.rs/agentplane)
@@ -31,6 +31,18 @@ Error: no skill provides capability 'demo.greeet' — this plane provides:
 demo.greet. `run` takes a capability, not a skill name; a skill declares its own
 with `SkillDescriptor::new(..).provides(..)`
 ```
+
+## Run a local model with Ollama
+
+With Ollama running, try a keyless chat request from the repository root.
+
+```sh
+ollama pull qwen3:8b
+CHAT_COMPLETIONS_BASE_URL=http://localhost:11434 \
+  cargo run --features cli -- run examples/ollama.yaml --input '{"ticket":"printer offline"}'
+```
+
+The example uses `reasoning_effort: "none"` to keep the output budget available for the answer. [Configure Responses, images and gateway authentication](https://hupe1980.github.io/agentplane/docs/cookbook/#run-a-hugging-face-model-locally)
 
 ## Connect an MCP tool
 

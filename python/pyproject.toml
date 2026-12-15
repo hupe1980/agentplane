@@ -1,7 +1,7 @@
 [project]
 name = "pyagentplane"
 dynamic = ["version", "readme"]
-description = "Run durable AI agents in Python and verify recorded tool calls and answers with strict replay."
+description = "Run durable AI agents in Python with Ollama or hosted models. Replay recorded calls and detect output changes offline."
 license = "MIT OR Apache-2.0"
 license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
 requires-python = ">=3.10"

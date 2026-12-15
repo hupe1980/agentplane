@@ -1,17 +1,10 @@
 #![cfg(all(feature = "providers", feature = "redb", feature = "testkit"))]
 
-//! The `OpenAI`-compatible **Chat Completions** wire, for real.
+//! Live Chat Completions tests.
 //!
-//! This driver is how the crate reaches every self-hosted engine — TGI, vLLM,
-//! Ollama, llama.cpp, LM Studio — and it had no live coverage at all, which is
-//! the same gap that let two `OpenAI` defects ship. Hugging Face's router *is*
-//! this endpoint and needs only a token, so the wire is testable without
-//! standing a server up.
-//!
-//! Gated on `HF_TOKEN` beside `AGENTPLANE_LIVE=1`, and it skips loudly without
-//! them. Point `CHAT_COMPLETIONS_BASE_URL` and `CHAT_COMPLETIONS_API_KEY`
-//! elsewhere to run the same battery against a local engine, which is the more
-//! useful thing to do before trusting one.
+//! Set `AGENTPLANE_LIVE=1` and either `HF_TOKEN` for the router or
+//! `CHAT_COMPLETIONS_BASE_URL` for a local engine. A custom endpoint
+//! receives only an explicit `CHAT_COMPLETIONS_API_KEY`.
 
 use std::sync::Arc;
 
@@ -26,23 +19,25 @@ const MODEL: &str = "openai/gpt-oss-20b";
 const ROUTER: &str = "https://router.huggingface.co/v1";
 
 /// The two signals, or `None` and a loud skip.
-fn live() -> Option<(Arc<dyn ModelProvider>, ModelId)> {
+async fn live() -> Option<(Arc<dyn ModelProvider>, ModelId)> {
     if std::env::var("AGENTPLANE_LIVE").as_deref() != Ok("1") {
         eprintln!("skipping: set AGENTPLANE_LIVE=1 to run tests that call a real provider");
         return None;
     }
-    let base = std::env::var("CHAT_COMPLETIONS_BASE_URL").unwrap_or_else(|_| ROUTER.to_owned());
     let model = std::env::var("CHAT_COMPLETIONS_MODEL").unwrap_or_else(|_| MODEL.to_owned());
-    let Ok(token) =
-        std::env::var("CHAT_COMPLETIONS_API_KEY").or_else(|_| std::env::var("HF_TOKEN"))
-    else {
-        eprintln!("skipping: neither CHAT_COMPLETIONS_API_KEY nor HF_TOKEN is set");
-        return None;
+    let driver: Arc<dyn ModelProvider> = if std::env::var_os("CHAT_COMPLETIONS_BASE_URL").is_some()
+    {
+        agentplane::model::env::from_env("chat-completions")
+            .await
+            .expect("local driver")
+    } else {
+        let Ok(token) = std::env::var("HF_TOKEN") else {
+            eprintln!("skipping: set HF_TOKEN or CHAT_COMPLETIONS_BASE_URL");
+            return None;
+        };
+        Arc::new(ChatCompletions::new(ROUTER).unwrap().bearer(token))
     };
-    let driver = ChatCompletions::new(base)
-        .expect("build the chat-completions driver")
-        .bearer(token);
-    Some((Arc::new(driver), ModelId::new("chat-completions", model)))
+    Some((driver, ModelId::new("chat-completions", model)))
 }
 
 /// One call: `None` when the far side says this account may not make it.
@@ -127,7 +122,7 @@ fn ask<'a>(
 /// no fake can exercise, because a fake accepts whatever it is handed.
 #[tokio::test]
 async fn a_compatible_server_answers_in_the_declared_schema() {
-    let Some((provider, model)) = live() else {
+    let Some((provider, model)) = live().await else {
         return;
     };
     let schema = json!({
@@ -169,7 +164,7 @@ async fn a_compatible_server_answers_in_the_declared_schema() {
 /// and the one a driver is most likely to get wrong.
 #[tokio::test]
 async fn a_compatible_server_accepts_our_tool_declaration_and_asks_for_it() {
-    let Some((provider, model)) = live() else {
+    let Some((provider, model)) = live().await else {
         return;
     };
     let prompt = json!({
@@ -219,7 +214,7 @@ async fn a_compatible_server_accepts_our_tool_declaration_and_asks_for_it() {
 /// that claims compatibility, not only the one that caught it.
 #[tokio::test]
 async fn a_compatible_server_accepts_the_plan_format() {
-    let Some((provider, model)) = live() else {
+    let Some((provider, model)) = live().await else {
         return;
     };
     // The shape `plan_schema` emits, which is private to the crate. Kept in

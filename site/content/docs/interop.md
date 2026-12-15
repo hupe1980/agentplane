@@ -976,7 +976,9 @@ A generated refusal consumes the reported usage. A transport failure before gene
   failure it was bought for. Each streaming driver therefore carries a test
   asserting the rung it claims.
 * **Reasoning effort is typed and digest-covered.** `none`, `minimal`, `low`,
-  `medium`, `high`, `xhigh` and `max` map to OpenAI `reasoning.effort`;
+  `medium`, `high`, `xhigh` and `max` pass through as `reasoning_effort`
+  on Chat Completions, subject to server and model support. Responses uses
+  `reasoning.effort` and refuses `max` before dispatch.
   Anthropic accepts its supported subset and renders adaptive thinking plus
   `output_config.effort`, refusing unsupported values before dispatch. The
   manifest field reaches declarative completion requests.

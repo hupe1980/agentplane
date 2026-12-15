@@ -704,6 +704,16 @@ impl FetchedMedia {
         })
     }
 
+    /// A Chat Completions content part. The nested URL becomes inline data
+    /// only when a live [`ModelCall`](crate::model::ModelCall) grants this image.
+    #[must_use]
+    pub fn chat_image(&self) -> Value {
+        json!({
+            "type": "image_url",
+            "image_url": { "url": self.materialization("data_url") },
+        })
+    }
+
     /// A Bedrock Converse image block whose bytes are materialized only inside
     /// a live [`ModelCall`](crate::model::ModelCall).
     #[must_use]
@@ -1553,6 +1563,7 @@ mod tests {
 mod block_shape_tests {
     use super::{FetchedMedia, MediaRetention};
     use crate::core::Digest;
+    #[cfg(feature = "bedrock")]
     use serde_json::Value;
 
     fn fetched(media_type: &str) -> FetchedMedia {
@@ -1573,6 +1584,7 @@ mod block_shape_tests {
 
     /// Substitute the marker the way live dispatch does, so the driver sees what
     /// it would really receive.
+    #[cfg(feature = "bedrock")]
     fn materialized(block: &Value, with: &str) -> Value {
         match block {
             Value::Object(o) if o.contains_key("$agentplane_media") => {
@@ -1598,6 +1610,7 @@ mod block_shape_tests {
         for (name, block) in [
             ("anthropic", media.anthropic_image()),
             ("openai", media.openai_image()),
+            ("chat-completions", media.chat_image()),
             ("bedrock", media.bedrock_image()),
         ] {
             let text = serde_json::to_string(&block).expect("serializable");

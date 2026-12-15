@@ -1,4 +1,4 @@
-"""Run the root audit with the maintainer-approved 0.64.0 exception."""
+"""Run the root audit with the maintainer-approved 0.65.0 exception."""
 
 import hashlib
 import os
@@ -6,12 +6,12 @@ import sys
 import tomllib
 from pathlib import Path
 
-REVIEWED_LOCK = "404dbedbea01f956aa9b70908d38c6c89fbb2a85f3abbda654b845a98b2c5153"
+REVIEWED_LOCK = "0c5f7cc261278c8727e8568e8454650b8e95830194fa22c57df7001f5edf92af"
 
 
 def audit_args(version, lock_sha256):
     args = ["cargo", "audit", "--deny", "warnings"]
-    if version == "0.64.0" and lock_sha256 == REVIEWED_LOCK:
+    if version == "0.65.0" and lock_sha256 == REVIEWED_LOCK:
         args.extend(["--ignore", "RUSTSEC-2026-0543"])
     return args
 

@@ -1,10 +1,8 @@
 +++
 title = "agentplane"
-description = "Build durable AI agents in Rust and Python. Review MCP tool permissions, resume interrupted runs and use strict replay to identify changed answers."
+description = "Build durable AI agents in Rust or Python. Connect Ollama or hosted models, control MCP tool access and replay recorded calls offline."
 template = "index.html"
 
 [extra]
-# Marks the one page whose <title> should lead with keywords rather than with a
-# page name — every other page reads better as "Security model · agentplane".
 home = true
 +++

@@ -1472,8 +1472,9 @@ pub struct Request<'a> {
 
 /// Provider-neutral reasoning depth.
 ///
-/// Providers and models support different subsets. An explicit unsupported
-/// value is refused before dispatch rather than silently downgraded.
+/// Providers and models support different subsets. Chat Completions forwards
+/// the selected spelling for server validation. Drivers with a fixed mapping
+/// refuse unsupported values before dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReasoningEffort {
@@ -3430,27 +3431,44 @@ mod tests {
                 policy: "test".to_owned(),
             },
         };
-        let provider = Arc::new(CapturingProvider::default());
-        let call = ModelCall::new(
-            Arc::clone(&provider) as Arc<dyn ModelProvider>,
-            ModelId::new("openai", "vision"),
-            json!({ "input": [{ "content": [fetched.openai_image()] }] }),
-        )
-        .with_media(blobs as Arc<dyn BlobStore>, [&fetched]);
+        for (driver, turns, image, kind, url_path) in [
+            (
+                "openai",
+                "input",
+                fetched.openai_image(),
+                "input_image",
+                "/image_url",
+            ),
+            (
+                "chat-completions",
+                "messages",
+                fetched.chat_image(),
+                "image_url",
+                "/image_url/url",
+            ),
+        ] {
+            let provider = Arc::new(CapturingProvider::default());
+            let call = ModelCall::new(
+                Arc::clone(&provider) as Arc<dyn ModelProvider>,
+                ModelId::new(driver, "vision"),
+                json!({ (turns): [{ "role": "user", "content": [image] }] }),
+            )
+            .with_media(blobs.clone() as Arc<dyn BlobStore>, [&fetched]);
 
-        let identity = serde_json::to_string(&call.descriptor()).unwrap();
-        assert!(identity.contains(&digest.to_hex()));
-        assert!(
-            !identity.contains("iVBOR"),
-            "media bytes entered the effect key"
-        );
+            let identity = serde_json::to_string(&call.descriptor()).unwrap();
+            assert!(identity.contains(&digest.to_hex()));
+            assert!(
+                !identity.contains("iVBOR"),
+                "media bytes entered the effect key"
+            );
 
-        call.perform().await.unwrap();
-        let prompt = provider.0.lock().unwrap().clone().unwrap();
-        let data_url = prompt["input"][0]["content"][0]["image_url"]
-            .as_str()
-            .unwrap();
-        assert!(data_url.starts_with("data:image/png;base64,iVBOR"));
+            call.perform().await.unwrap();
+            let prompt = provider.0.lock().unwrap().take().unwrap();
+            let part = &prompt[turns][0]["content"][0];
+            assert_eq!(part["type"], kind);
+            let url = part.pointer(url_path).unwrap().as_str().unwrap();
+            assert!(url.starts_with("data:image/png;base64,iVBOR"));
+        }
     }
 
     /// A granted image counts at the size it will have on the wire.

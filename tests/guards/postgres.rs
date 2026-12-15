@@ -11,17 +11,23 @@ use agentplane::testkit::conformance;
 
 /// Retry host connections while the newly mapped port becomes reachable.
 async fn connect_retrying(url: &str) -> PostgresStore {
-    let mut last = None;
-    for attempt in 0..10u64 {
-        match PostgresStore::connect(url).await {
-            Ok(store) => return store,
-            Err(e) => {
-                last = Some(e);
-                tokio::time::sleep(std::time::Duration::from_millis(250 * (attempt + 1))).await;
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+
+    // A published Docker port can accept TCP before forwarding a single
+    // PostgreSQL message. Bound the handshake too so a retry can actually run.
+    let mut attempt = 1;
+    loop {
+        match timeout(Duration::from_secs(10), PostgresStore::connect(url)).await {
+            Ok(Ok(store)) => return store,
+            Ok(Err(error)) if attempt == 10 => panic!("connect: {error}"),
+            Err(error) if attempt == 10 => {
+                panic!("PostgreSQL connection timed out after ten attempts: {error}")
             }
+            _ => sleep(Duration::from_millis(250 * attempt)).await,
         }
+        attempt += 1;
     }
-    panic!("connect: {:?}", last.expect("at least one attempt"));
 }
 
 #[tokio::test]

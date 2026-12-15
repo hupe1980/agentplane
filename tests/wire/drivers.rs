@@ -3508,6 +3508,7 @@ async fn chat_completions_maps_text_usage_and_the_request_shape() {
 
     let body = seen.lock().unwrap().clone().unwrap();
     assert_eq!(body["model"], "llama-3.3-70b");
+    assert!(body.get("reasoning_effort").is_none());
     assert_eq!(body["messages"][0]["role"], "system");
     assert_eq!(body["messages"][0]["content"], "Answer briefly.");
     assert_eq!(body["messages"][1]["role"], "user");
@@ -3530,20 +3531,98 @@ async fn chat_completions_maps_text_usage_and_the_request_shape() {
 }
 
 #[tokio::test]
-async fn chat_completions_refuses_reasoning_effort_rather_than_dropping_it() {
-    // No server: the refusal must happen before anything is sent.
-    let driver = ChatCompletions::new("http://127.0.0.1:9").unwrap();
+async fn chat_completions_forwards_effort() {
     let model = ModelId::new("chat-completions", "m");
     let prompt = json!("hello");
-    let mut request = cc_request(&model, &prompt);
-    request.reasoning_effort = Some(ReasoningEffort::High);
+    for (effort, expected, stream) in [
+        (ReasoningEffort::None, "none", false),
+        (ReasoningEffort::High, "high", true),
+        (ReasoningEffort::Max, "max", false),
+    ] {
+        // Even a server that rejects this value must see the exact request.
+        let (stub, seen) = canned(400, json!({"error":{"message":"unsupported effort"}}));
+        let driver = ChatCompletions::new(serve(stub).await).unwrap();
+        let driver = if stream { driver } else { driver.buffered() };
+        let mut req = cc_request(&model, &prompt);
+        req.reasoning_effort = Some(effort);
+        req.max_output_tokens = 32;
+        let error = driver.complete(req).await.unwrap_err();
+        assert!(matches!(error, ModelError::Refused { .. }));
+        let body = seen.lock().unwrap().take().unwrap();
+        assert_eq!(body["reasoning_effort"], expected);
+        assert!(body.get("reasoning").is_none());
+        assert_eq!(body["max_tokens"], 32);
+        assert_eq!(body.get("stream").is_some(), stream);
+    }
+}
 
-    let error = driver.complete(request).await.unwrap_err();
-    assert!(
-        matches!(&error, ModelError::Refused { .. }),
-        "a declared control was not refused: {error}"
+#[tokio::test]
+async fn chat_completions_inline_image() {
+    let (stub, seen) = canned(
+        200,
+        json!({
+            "choices":[{"message":{"content":"yes"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":2,"completion_tokens":1}
+        }),
     );
-    assert_eq!(error.disposition(), Disposition::DidNotHappen);
+    let driver = ChatCompletions::new(serve(stub).await).unwrap().buffered();
+    let model = ModelId::new("chat-completions", "vision");
+    let mut prompt = json!({"system":"describe","messages":[{"role":"user","content":[
+        {"type":"text","text":"what"},
+        {"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}
+    ]}]});
+    driver.complete(cc_request(&model, &prompt)).await.unwrap();
+    let body = seen.lock().unwrap().take().unwrap();
+    assert_eq!(body["messages"][1], prompt["messages"][0]);
+    prompt["messages"][0]["content"][1]["image_url"]["url"] = json!("https://example.org/a.png");
+    let error = driver
+        .complete(cc_request(&model, &prompt))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ModelError::Refused { .. }));
+    assert!(seen.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn responses_custom_auth() {
+    for (suffix, key) in [("", None), ("/v1/", Some("gateway-secret"))] {
+        let (stub, seen, headers) = canned_observed(
+            200,
+            json!({
+                "status":"completed",
+                "output":[{"type":"message","content":[{"type":"output_text","text":"OK"}]}],
+                "usage":{"input_tokens":2,"output_tokens":1}
+            }),
+        );
+        let url = serve(stub).await;
+        let driver = OpenAi::at(format!("{url}{suffix}")).unwrap().buffered();
+        let driver = if let Some(key) = key {
+            driver.bearer(key)
+        } else {
+            driver
+        };
+        assert!(!format!("{driver:?}").contains("gateway-secret"));
+        assert!(
+            !driver
+                .request_profile(&gpt())
+                .to_string()
+                .contains("gateway-secret")
+        );
+        let model = gpt();
+        let prompt = json!("hello");
+        let mut req = ask(&model, &prompt);
+        req.reasoning_effort = Some(ReasoningEffort::None);
+        driver.complete(req).await.unwrap();
+        assert_eq!(
+            seen.lock().unwrap().take().unwrap()["reasoning"]["effort"],
+            "none"
+        );
+        let headers = headers.lock().unwrap().take().unwrap();
+        assert_eq!(
+            headers.get("authorization").map(|v| v.to_str().unwrap()),
+            key.map(|_| "Bearer gateway-secret")
+        );
+    }
 }
 
 #[tokio::test]

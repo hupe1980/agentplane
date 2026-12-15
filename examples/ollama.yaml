@@ -1,0 +1,14 @@
+apiVersion: agentplane.hupe1980.github.io/v1alpha1
+kind: Agent
+metadata: { name: local-reader, version: "1.0.0" }
+spec:
+  execution: { kind: completion }
+  capabilities: { provides: [support.summarise] }
+  identity: { role: Summarise the support ticket in one sentence. }
+  model:
+    provider: chat-completions
+    model: "qwen3:8b"
+    reasoning_effort: "none"
+    max_tokens: 128
+  budgets: { max_tokens: 10000 }
+  security: { max_sensitivity_egress: internal }

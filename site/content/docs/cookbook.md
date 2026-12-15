@@ -1,6 +1,6 @@
 +++
 title = "Cookbook"
-description = "Build an AI agent in Rust, check MCP tool declarations, require human approval and undo a tool call when a later step fails."
+description = "Run local models with Ollama, send images, check MCP tool permissions and require approval for tool calls in Rust."
 weight = 4
 
 [extra]
@@ -231,27 +231,19 @@ not hash. The instruction is half of what the model was asked; if it can change
 without the effect key changing, a replay reads back an answer to a question
 that no longer exists, and nothing reports it.
 
-**Multimodal** uses the provider's inline image and document shapes. Inline
-bytes and OpenAI data URLs work; provider-native remote URL blocks are refused
-before dispatch. Two things to know before sending media, both consequences of
-the journal being the record of what happened:
+### How do I send an image without recording the bytes? {#governed-images}
 
-- The prompt is stored **in the journal**, which is append-only and hash-chained,
-  so an inlined image is kept forever and cannot be pruned. A record over
-  `Record::MAX_RECORD_BYTES` (1 MiB) is **refused**, not truncated — put the
-  bytes in a blob store and journal the digest instead (below).
-- A media **URL** would be fetched by the provider, outside this plane's egress
-  allowlist and journal, so the model effect and built-in drivers reject it.
-  Enable `media` and fetch it through `cx.fetch_media`: every DNS answer and
-  redirect is checked, the checked addresses are pinned into the connection,
-  and only a digest enters history.
+Enable `media`, fetch the image with `cx.fetch_media` and grant the result
+to the model call. The journal stores a digest and metadata. The driver
+inlines the bytes only during live dispatch.
 
-“Only a digest” applies to the **input artifact and effect identity**. The model
-completion is still journaled for replay and a provider may quote, transcribe,
-or otherwise reproduce media content in that output. Governed media prevents
-the original blob from becoming immortal by construction; it cannot promise
-that generated output contains no personal data. Apply output classification,
-minimization, and retention policy accordingly.
+Raw image data in a prompt can enter the journal. Records over 1 MiB are
+refused. Remote media URLs are also refused because a provider fetch would
+bypass the runtime’s egress policy. Governed fetches check DNS answers and
+redirects and pin the approved addresses.
+
+The journal still contains the answer. Apply your retention policy to any
+sensitive text the model extracts.
 
 ```rust
 use agentplane::media::{GovernedMedia, MediaPolicy};
@@ -285,8 +277,9 @@ let answer = cx
 ```
 
 Use `artifact.anthropic_image()` for Anthropic,
-`artifact.openai_image()` for OpenAI, and `artifact.bedrock_image()` or
-`artifact.bedrock_document()` for Bedrock Converse. All four produce digest
+`artifact.openai_image()` for Responses, `artifact.chat_image()` for Chat
+Completions, and `artifact.bedrock_image()` or `artifact.bedrock_document()`
+for Bedrock Converse. All five produce digest
 markers that materialize only during live dispatch. Bedrock documents use the
 constant neutral name `document`; AWS explicitly treats caller-chosen document
 names as prompt-injection-bearing content. Unsupported media types and every
@@ -1347,59 +1340,62 @@ effect identity is one a replay cannot account for.
 
 ---
 
-## 🏠 Run a Hugging Face model locally {#run-a-hugging-face-model-locally}
+## Run a local model with Ollama {#run-a-hugging-face-model-locally}
 
-The de-facto wire of self-hosted inference is the `OpenAI`-compatible
-`/v1/chat/completions` endpoint — TGI (Hugging Face's own server), vLLM,
-Ollama, llama.cpp's server and LM Studio all speak it, and Hugging Face's
-hosted router *is* one. So one driver reaches every local host, and the model
-stays behind a process boundary where an inference engine belongs — the plane
-never carries weights, a GPU toolchain, or an engine's faults.
+Start Ollama, then run this example from the repository root. No API key is required.
 
 ```sh
-ollama pull llama3.2            # or: TGI, vLLM, llama-server, LM Studio…
+ollama pull qwen3:8b
+CHAT_COMPLETIONS_BASE_URL=http://localhost:11434 \
+  agentplane run examples/ollama.yaml --input '{"ticket":"printer offline"}'
 ```
+
+### Which endpoint and key should I use?
+
+| Manifest provider | Base URL variable | Credential |
+|---|---|---|
+| `chat-completions` | `CHAT_COMPLETIONS_BASE_URL` | Optional `CHAT_COMPLETIONS_API_KEY` |
+| `openai` on a custom server | `OPENAI_BASE_URL` | Optional `OPENAI_BASE_API_KEY` |
+| `openai` hosted | Leave `OPENAI_BASE_URL` unset | Required `OPENAI_API_KEY` |
+
+For Ollama Responses, change `spec.model.provider` to `openai` and set
+`OPENAI_BASE_URL=http://localhost:11434`. Both drivers accept a root or a
+base ending in `/v1`. Custom endpoints ignore the hosted key. Use HTTPS
+beyond loopback.
+
+For vLLM, llama.cpp or the Hugging Face router, use `chat-completions` and
+the model ID served at that endpoint. Check whether the server reports
+usage and supports forced tools. Missing usage counts as zero. For native
+JSON Schema support, configure `.structured_via(SchemaMode::Native)`.
+
+In Rust, `ChatCompletions::new(base)?` and `OpenAi::at(base)?` start without
+credentials. Add `.bearer(token)` for a gateway. Changing an authenticated
+Responses driver’s `.base(...)` retains its key.
+
+### Why does chat return empty content with `finish_reason: length`?
+
+Reasoning can consume the entire output budget. The example sets
+`reasoning_effort: "none"` under `spec.model`. Omit it for the server default.
+Chat forwards the value unchanged. Support depends on the model and server.
+
+### Send a governed image
+
+Use a vision model. In the [governed image example](#governed-images), keep the grant and
+`.with_media(...)` call and change the prompt to native chat messages.
 
 ```rust
-use agentplane::model::chat_completions::ChatCompletions;
-
-let local = ChatCompletions::new("http://localhost:11434")?;
-let runtime = Runtime::builder(store)
-    .provider("chat-completions", Arc::new(local))
-    .agent(Agent::new(&manifest).skill(Triage))
-    .build();
+let prompt = fetched.map(|artifact| json!({
+    "messages": [{ "role": "user", "content": [
+        { "type": "text", "text": "Read the meter." },
+        artifact.chat_image()
+    ] }]
+}));
 ```
 
-Or with no Rust at all — the same manifest runs against Ollama on a laptop,
-TGI on a GPU box, or Hugging Face's hosted router, and its digest never
-changes, because where a model is served is deployment wiring, not part of the
-declaration:
-
-```yaml
-  models:
-    privileged: { provider: chat-completions, model: "llama3.2" }
-```
-
-```sh
-CHAT_COMPLETIONS_BASE_URL=http://localhost:11434 \
-    agentplane run triage.yaml --input '{"ticket": "printer on fire"}'
-
-# The identical declaration against Hugging Face's hosted endpoint:
-CHAT_COMPLETIONS_BASE_URL=https://router.huggingface.co/v1 \
-CHAT_COMPLETIONS_API_KEY=$HF_TOKEN \
-    agentplane run triage.yaml --input '{"ticket": "printer on fire"}'
-```
-
-**The trap:** believing "compatible" covers semantics. Every compatible server
-implements the shape; not every one counts. Usage is metered **as reported** —
-a server that reports none meters zero, visibly, rather than being backfilled
-with a guess — and structured output defaults to the forced-tool fallback
-because whether a server honours `json_schema` is exactly what cannot be
-assumed. A deployment that knows its server enforces it opts up with
-`.structured_via(SchemaMode::Native)`. Two controls are refused outright
-rather than silently dropped: `reasoning_effort` (no neutral spelling on this
-wire) and governed media (a per-server dialect). Against `api.openai.com`
-itself, use the `openai` driver — Responses is the current primitive there.
+The driver preserves part order. The grant supplies the bytes for
+`image_url.url` as an inline data URL at dispatch. Remote URLs are refused.
+Raw inline data URLs also pass through, but putting bytes directly into a
+prompt can include them in recorded request data.
 
 ## 🔁 Act on an at-least-once message exactly once {#act-on-an-at-least-once-message-exactly-once}
 

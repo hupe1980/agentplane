@@ -20,7 +20,7 @@ spec:
   execution: { kind: completion }
   capabilities: { provides: [summarise] }
   identity: { role: Summarise the ticket }
-  model: { provider: chat-completions, model: fixture }
+  model: { provider: chat-completions, model: fixture, reasoning_effort: "none" }
   budgets: { max_tokens: 10000 }
   security: { max_sensitivity_egress: internal }
 """
@@ -36,7 +36,7 @@ class ProviderTests(unittest.TestCase):
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                requests.append((self.path, body["model"]))
+                requests.append((self.path, body["model"], body.get("reasoning_effort")))
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
@@ -66,7 +66,7 @@ class ProviderTests(unittest.TestCase):
                 finally:
                     server.shutdown()
                     listener.join()
-            self.assertEqual(requests, [("/v1/chat/completions", "fixture")])
+            self.assertEqual(requests, [("/v1/chat/completions", "fixture", "none")])
             self.assertEqual(run.status, "succeeded", run.reason)
             self.assertEqual(run.output, {"text": "local reply"})
             self.assertEqual(run.output_label["trust"], "untrusted")

@@ -2,8 +2,8 @@ apiVersion: v2
 name: agentplane
 description: Serve agentplane over A2A and MCP with a separate operator endpoint.
 type: application
-version: 0.64.0
-appVersion: "0.64.0"
+version: 0.65.0
+appVersion: "0.65.0"
 home: https://hupe1980.github.io/agentplane/
 sources:
   - https://github.com/hupe1980/agentplane

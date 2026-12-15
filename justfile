@@ -184,7 +184,7 @@ test-embed:
 
 # signed journals, including a wholesale rewrite
 test-attestation:
-    cargo test --features signing,redb --test trust attestation::
+    cargo test --features signing,redb --test trust signature::
 
 # A2A and model-driver failure mappings
 test-drivers:

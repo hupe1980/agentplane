@@ -2,52 +2,18 @@
 //!
 //! Behind the `providers` feature.
 //!
-//! # Why this driver exists beside the Responses one
+//! Use [`ChatCompletions::new`] with an Ollama, vLLM or compatible server.
+//! Add [`ChatCompletions::bearer`] for an authenticated endpoint.
 //!
-//! Chat Completions is the de-facto wire of **self-hosted** inference: TGI,
-//! vLLM, Ollama, llama.cpp's server and LM Studio all speak it, and Hugging
-//! Face's hosted router is literally this endpoint. One driver therefore
-//! reaches every local host — and the whole Hugging Face catalogue those hosts
-//! serve — behind a process boundary, which is where an inference engine
-//! belongs: embedding one in-process would put gigabytes of weights and
-//! GPU faults inside the component whose one job is to keep the journal,
-//! leases and sweeper alive, and "serve models" is an explicit non-goal.
+//! * The server validates `reasoning_effort`. Omit it for the model default.
+//! * Images use inline `image_url` parts. Use `FetchedMedia::chat_image` for
+//!   governed media. Remote URLs are refused.
+//! * Missing usage counts as zero. Streaming servers must honor
+//!   `stream_options.include_usage` to report counts in the final chunk.
 //!
-//! Against `api.openai.com` itself, prefer the Responses driver: it is the
-//! current primitive there and reports what this crate needs more directly.
-//! This driver is for everything that *imitates* the older wire.
-//!
-//! # The honest smaller contract
-//!
-//! Compatible servers implement the shape, not the semantics, and this driver
-//! refuses to smooth the difference over:
-//!
-//! * **Usage is as-reported.** Every implementation returns `usage` on a
-//!   buffered call; on a stream it arrives only in the final chunk, and only
-//!   when `stream_options.include_usage` is honoured. A server that reports
-//!   nothing meters **zero** — visible in the journal as a completion with no
-//!   usage, not silently backfilled with a guess. Choosing a server that
-//!   cannot count is a deployment decision this driver declines to hide.
-//! * **`reasoning_effort` is refused.** The compatible wire has no
-//!   model-family-neutral spelling for it — the same refusal the Bedrock
-//!   driver makes, for the same reason: a control silently dropped is worse
-//!   than one honestly refused.
-//! * **Media is refused.** Multimodal content on this wire is a per-server
-//!   dialect; a driver that guessed one would ship bytes some servers
-//!   misread. Governed media stays on the drivers that declare it.
-//!
-//! # The failure table
-//!
-//! Status classification is shared doctrine in the crate's wire module,
-//! common to every HTTP driver. What is
-//! specific here is the success envelope: `choices[0].finish_reason` is
-//! `"length"` for a truncated answer (reported through
-//! [`Completion::truncated`], never as a silently shortened string), `stop`
-//! and `tool_calls` are the only reasons read as an answer — `content_filter`
-//! and anything unrecognised are a **metered** `Unusable` — a
-//! `message.refusal` is a **metered** decline, and tool-call arguments arrive
-//! as JSON strings that must parse — a malformed one is a loud, metered
-//! [`ModelError::Unusable`], not a dropped call.
+//! The driver accepts `stop` and `tool_calls`. A `length` finish sets
+//! [`Completion::truncated`]. Refusals, unknown finish reasons and malformed
+//! tool arguments remain metered.
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -962,23 +928,9 @@ impl ModelProvider for ChatCompletions {
             });
         }
 
-        // No model-family-neutral spelling exists on this wire. Refused
-        // rather than dropped: a declared control that silently does nothing
-        // is the shape this crate refuses everywhere.
-        if reasoning_effort.is_some() {
-            return Err(ModelError::Refused {
-                account: false,
-                model: model.clone(),
-                code: None,
-                detail: "the chat-completions wire has no neutral reasoning-effort \
-                         mapping; configure the model's own default instead"
-                    .to_owned(),
-            });
-        }
-
         self.check_egress(model)?;
 
-        let body = self.body(
+        let mut body = self.body(
             model,
             prompt,
             max_output_tokens,
@@ -988,6 +940,9 @@ impl ModelProvider for ChatCompletions {
             told,
             continuation,
         )?;
+        if let Some(effort) = reasoning_effort {
+            body["reasoning_effort"] = json!(effort.as_str());
+        }
         let mut http = crate::netguard::json_body(
             self.http
                 .post(format!("{}/chat/completions", self.base))

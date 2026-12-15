@@ -1,6 +1,6 @@
 +++
 title = "Python bindings"
-description = "Run a declarative agent in Python, keep its journal and verify it offline."
+description = "Use pyagentplane to run AI agents with Ollama or a hosted model, save a journal and check for output changes with offline replay."
 weight = 21
 
 [extra]
@@ -53,4 +53,14 @@ Release wheels target standard CPython 3.10+ on Linux and macOS, for x86-64 and 
 - Omit `store` for a disposable in-memory run. Use separate files for simultaneous durable calls or serialize access to a shared redb file.
 - In an async application, use `await agent.arun(...)` and `await agent.areplay(...)`. The event loop remains available. Cancelling an await can leave an already-started run executing. To retain its run ID after a timeout, keep the task and wait on `asyncio.shield(task)`.
 
-The `fake` provider runs offline. Manifests selecting `openai`, `anthropic`, `gemini` or `chat-completions` require `allow_live_providers=True` and the driver’s deployment configuration. Supply this option only for declarations you intend to run live. Use the hosted framework interface for remote tools and shared, concurrent operation. [Framework quickstarts](@/docs/interop.md)
+## Does Ollama need an API key?
+
+No. Set `CHAT_COMPLETIONS_BASE_URL=http://localhost:11434` for chat or
+`OPENAI_BASE_URL=http://localhost:11434` for Responses. Pass
+`allow_live_providers=True` to `agent.run()` or `agent.arun()` for any
+provider except `fake`, including local servers.
+[Choose a model and reasoning effort](@/docs/cookbook.md#run-a-hugging-face-model-locally).
+
+## Remote tools
+
+Use the hosted framework interface for remote tools and shared, concurrent operation. [Framework quickstarts](@/docs/interop.md)

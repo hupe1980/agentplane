@@ -353,16 +353,23 @@ peer call is made on somebody's behalf, and the flag names whose. `--peer`
 needs the `a2a` feature, and `--mcp` needs `mcp-stdio` for commands or `mcp-http` for URLs →
 [which verb needs which feature](@/docs/operations.md#cli-features).
 
-Keys come from the environment (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
-`GEMINI_API_KEY` — or `GOOGLE_API_KEY`), never from the file; Bedrock uses `AWS_REGION` and AWS's standard credential chain
-(SSO, roles and `aws login` sessions included) or a Bedrock API key in `AWS_BEARER_TOKEN_BEDROCK`,
-and a local or Hugging Face model is `provider: chat-completions` with
-`CHAT_COMPLETIONS_BASE_URL` pointing at any OpenAI-compatible server — Ollama,
-TGI, vLLM, llama.cpp, or `https://router.huggingface.co/v1` with
-`CHAT_COMPLETIONS_API_KEY=$HF_TOKEN`. An embedder builds a driver under the
-same conventions with `model::env::from_env`.
-Only the providers the manifest *names* are registered, so exporting the wrong
-variable cannot make the agent runnable on a model its declaration never named.
+### Which credentials does my model need? {#model-credentials}
+
+The CLI reads credentials from the environment for providers named in the
+manifest. Rust applications can use the same settings with `model::env::from_env`.
+
+| Provider | Configuration |
+|---|---|
+| Chat Completions | `CHAT_COMPLETIONS_BASE_URL` and optional `CHAT_COMPLETIONS_API_KEY` |
+| Custom Responses | `OPENAI_BASE_URL` and optional `OPENAI_BASE_API_KEY` |
+| Hosted OpenAI | `OPENAI_API_KEY` with `OPENAI_BASE_URL` unset |
+| Anthropic | `ANTHROPIC_API_KEY` |
+| Gemini | `GEMINI_API_KEY` or `GOOGLE_API_KEY` |
+| Bedrock | `AWS_REGION` and the AWS credential chain or `AWS_BEARER_TOKEN_BEDROCK` |
+
+Ollama accepts keyless requests at `http://localhost:11434`. A custom
+Responses endpoint ignores `OPENAI_API_KEY`.
+[Run a local model and send images](@/docs/cookbook.md#run-a-hugging-face-model-locally).
 
 ### Trying it on a page {#trying-it-on-a-page}
 

@@ -2,43 +2,12 @@
 //!
 //! Behind the `providers` feature.
 //!
-//! # Why Responses and not Chat Completions
+//! Use [`OpenAi::new`] for hosted requests or [`OpenAi::at`] for a custom
+//! endpoint. Add [`OpenAi::bearer`] when the endpoint requires a key.
 //!
-//! Responses is `OpenAI`'s current primitive and the recommended surface for new
-//! work; Chat Completions remains supported as an industry-standard shape, and
-//! the Assistants API sunsets in August 2026. Targeting the older surface would
-//! mean adopting a vocabulary that is already being migrated away from.
-//!
-//! It also reports what this crate needs more directly. Responses returns
-//! `usage.input_tokens` / `usage.output_tokens` — including
-//! `output_tokens_details.reasoning_tokens`, which are billed and which a
-//! completion-token count silently omits — and it carries an explicit `status`
-//! with `incomplete_details`, so "the answer was cut off" is a fact the API
-//! states rather than something inferred from a finish reason.
-//!
-//! # The failure table
-//!
-//! Status classification is shared doctrine, in `model::wire`; what is
-//! specific here is the *success* envelope, which has three outcomes that are
-//! easy to conflate:
-//!
-//! | Response | Meaning | Metered |
-//! |---|---|---|
-//! | `status: "completed"` | it answered | yes |
-//! | `status: "incomplete"`, `max_output_tokens` | it answered and was cut off | **yes**, and [`Completion::truncated`] |
-//! | `status: "failed"` | it started and gave up | **yes** |
-//! | any other status or incomplete reason | it stopped without an answer | **yes** |
-//! | a `refusal` content part | it generated, and declined | **yes** |
-//!
-//! The middle row is the one worth being careful about. A truncated answer is
-//! not an error — prose that stops early is still readable, and only the caller
-//! knows whether they were parsing JSON — but it must not be returned as a whole
-//! one. That is what [`Completion::truncated`] is for, and why this driver does
-//! not quietly hand back a shortened string.
-//!
-//! Reasoning tokens are counted. They are billed, and a driver that reported
-//! only visible output would tell a reasoning-heavy run's budget that it cost a
-//! fraction of what it did.
+//! Output usage includes reasoning tokens. An incomplete response caused
+//! by `max_output_tokens` sets [`Completion::truncated`]. Other incomplete
+//! responses, refusals and failures remain metered when usage is available.
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -57,7 +26,7 @@ use super::{
 /// Calls the `OpenAI` Responses API.
 pub struct OpenAi {
     http: reqwest::Client,
-    key: Secret,
+    key: Option<Secret>,
     base: String,
     /// Whether `OpenAI` may retain Responses objects after the call.
     ///
@@ -100,17 +69,61 @@ impl std::fmt::Debug for OpenAi {
     }
 }
 
+fn responses_base(base: &str) -> String {
+    let root = base.trim_end_matches('/');
+    match root.strip_suffix("/v1") {
+        Some(prefix) if prefix.contains("://") => prefix.to_owned(),
+        _ => root.to_owned(),
+    }
+}
+
 impl OpenAi {
     pub const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(5);
 
-    /// A ceiling every request carries.
+    /// Connect to hosted `OpenAI` with a bearer key. For a local server use [`Self::at`].
     ///
-    /// An output limit is the cheapest spend control there is. The run-level
-    /// ceilings in `core::budget` bound the run; this bounds the call.
     /// # Errors
     ///
-    /// If the HTTP client cannot be built.
+    /// If the key is blank or the HTTP client cannot be built.
     pub fn new(key: impl Into<String>) -> Result<Self, ModelError> {
+        let key = key.into();
+        if key.trim().is_empty() {
+            return Err(ModelError::Refused {
+                model: ModelId::new("openai", "*"),
+                account: false,
+                code: None,
+                detail: "OpenAI requires a key. Use OpenAi::at for a custom endpoint.".to_owned(),
+            });
+        }
+        Ok(Self::at("https://api.openai.com")?.bearer(key))
+    }
+
+    /// Connect to a Responses server without sending an Authorization header.
+    /// Accepts a server root or a base ending in `/v1`. Use [`Self::bearer`]
+    /// for an authenticated gateway.
+    ///
+    /// # Errors
+    ///
+    /// If the base is invalid or the HTTP client cannot be built.
+    pub fn at(base: impl AsRef<str>) -> Result<Self, ModelError> {
+        let base = base.as_ref();
+        let valid = reqwest::Url::parse(base).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+        });
+        if !valid {
+            return Err(ModelError::Refused {
+                model: ModelId::new("openai", "*"),
+                account: false,
+                code: None,
+                detail: "Expected an HTTP(S) Responses base without credentials, query or fragment"
+                    .to_owned(),
+            });
+        }
         let http = crate::netguard::guarded_client(crate::netguard::Reach::Configured)
             .build()
             .map_err(|e| ModelError::Unreachable {
@@ -119,8 +132,8 @@ impl OpenAi {
             })?;
         Ok(Self {
             http,
-            key: Secret::new(key),
-            base: "https://api.openai.com".to_owned(),
+            key: None,
+            base: responses_base(base),
             retain_responses: false,
             default_schema_mode: SchemaMode::Native,
             schema_modes: std::collections::BTreeMap::new(),
@@ -137,10 +150,17 @@ impl OpenAi {
         self
     }
 
-    /// Point at a different host — a gateway, or a test server.
+    /// Authenticate with a token for the configured Responses server.
+    #[must_use]
+    pub fn bearer(mut self, key: impl Into<String>) -> Self {
+        self.key = Some(Secret::new(key));
+        self
+    }
+
+    /// Change the endpoint, retaining the configured credential. For a keyless server use [`Self::at`].
     #[must_use]
     pub fn base(mut self, base: impl Into<String>) -> Self {
-        self.base = base.into();
+        self.base = responses_base(&base.into());
         self
     }
 
@@ -1229,11 +1249,13 @@ impl ModelProvider for OpenAi {
 
         self.check_egress(model)?;
 
-        let builder = self
+        let mut builder = self
             .http
             .post(format!("{}/v1/responses", self.base))
-            .timeout(self.timeout)
-            .bearer_auth(self.key.expose());
+            .timeout(self.timeout);
+        if let Some(key) = &self.key {
+            builder = builder.bearer_auth(key.expose());
+        }
         let body = self.body_with_max(
             model,
             prompt,
