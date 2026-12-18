@@ -1038,8 +1038,9 @@ impl Anthropic {
         let body = crate::netguard::intake::read(response, crate::netguard::intake::ANSWER)
             .await
             .map_err(|e| super::wire::classify_intake(model, Usage::default(), &e))?;
-        let parsed: ApiResponse =
-            serde_json::from_slice(&body).map_err(|e| ModelError::Unusable {
+        let parsed: ApiResponse = crate::tools::parse_arguments(&body)
+            .and_then(serde_json::from_value)
+            .map_err(|e| ModelError::Unusable {
                 // A 200 whose body will not parse still generated: the tokens are
                 // spent whatever the shape of what came back. Reporting zero usage
                 // here is the one place this path knowingly under-counts, and it is
@@ -1142,6 +1143,13 @@ impl Anthropic {
                 {
                     observer.event(crate::core::Tainted::with_label(delta, label.clone()));
                 }
+            }
+            if acc.invalid_json {
+                return Err(ModelError::Unusable {
+                    model: model.clone(),
+                    usage: Usage::default(),
+                    detail: "malformed or ambiguous JSON stream event".into(),
+                });
             }
             // An `error` event inside a 200. Handled as soon as it lands rather
             // than after the loop: the provider may hold the connection open

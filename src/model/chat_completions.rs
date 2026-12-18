@@ -397,19 +397,13 @@ fn person_turns(told: &[String]) -> impl Iterator<Item = Value> + '_ {
 
 /// One `tool` result message per exchange, for continuation accumulation.
 ///
-/// This wire has no `is_error` flag on a tool message — unlike Anthropic —
-/// so a failed exchange is distinguishable only by its content, which the
-/// runtime's failed-call text already carries. Nothing is dropped; the wire
-/// simply has one field fewer to say it in.
+/// Wrap both outcomes so success text cannot impersonate an error.
 fn tool_messages(exchanges: &[super::ToolExchange]) -> impl Iterator<Item = Value> + '_ {
     exchanges.iter().map(|e| {
         json!({
             "role": "tool",
             "tool_call_id": e.call.id,
-            "content": match &e.output {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            },
+            "content": e.wire_result(),
         })
     })
 }
@@ -586,8 +580,8 @@ impl ChatCompletions {
                 forced = Some(c.function.arguments.clone());
                 continue;
             }
-            let arguments =
-                serde_json::from_str(&c.function.arguments).map_err(|e| ModelError::Unusable {
+            let arguments = crate::tools::parse_arguments(c.function.arguments.as_bytes())
+                .map_err(|e| ModelError::Unusable {
                     model: model.clone(),
                     usage,
                     detail: format!(
@@ -697,8 +691,9 @@ impl ChatCompletions {
         let body = crate::netguard::intake::read(response, crate::netguard::intake::ANSWER)
             .await
             .map_err(|e| super::wire::classify_intake(model, Usage::default(), &e))?;
-        let parsed: ApiResponse =
-            serde_json::from_slice(&body).map_err(|e| ModelError::Unusable {
+        let parsed: ApiResponse = crate::tools::parse_arguments(&body)
+            .and_then(serde_json::from_value)
+            .map_err(|e| ModelError::Unusable {
                 // A 200 whose body will not parse still generated.
                 model: model.clone(),
                 usage: Usage::default(),
@@ -761,6 +756,13 @@ impl ChatCompletions {
                         label.clone(),
                     ));
                 }
+            }
+            if acc.invalid_json {
+                return Err(ModelError::Unusable {
+                    model: model.clone(),
+                    usage: Usage::default(),
+                    detail: "malformed or ambiguous JSON stream event".into(),
+                });
             }
             // An error object inside a 200, handled as soon as it lands: the
             // server may still send `[DONE]` after it, and settling the empty
@@ -1016,4 +1018,29 @@ mod prompt_tests {
             ]
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn failed_and_successful_identical_text_round_trip_separately() {
+    use super::{ToolCall, ToolExchange};
+    let call = ToolCall {
+        id: "1".into(),
+        name: "read".into(),
+        arguments: json!({}),
+    };
+    let failed = ToolExchange::failed(call.clone(), "refused");
+    let exchanges = [ToolExchange::ok(call, failed.output.clone()), failed];
+    let results: Vec<Value> = tool_messages(&exchanges)
+        .map(|v| serde_json::from_str(v["content"].as_str().unwrap()).unwrap())
+        .collect();
+    assert_eq!(results[0]["output"], results[1]["output"]);
+    assert_eq!(results[0]["failed"], false);
+    assert_eq!(results[1]["failed"], true);
+    assert!(
+        results[1]["output"]
+            .as_str()
+            .unwrap()
+            .starts_with("The goal was not reached.")
+    );
 }

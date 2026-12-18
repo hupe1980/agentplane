@@ -20,9 +20,8 @@
   <div class="grid">
     <article>
       <h3>Before dispatch</h3>
-      <p>Grant tools in a manifest and restrict where arguments come from.
-        Pin an MCP authority level to reject a changed declaration at startup.</p>
-      <a href="{{ get_url(path='@/docs/cookbook.md') }}#discover-is-a-diff-not-a-source">Check MCP tool declarations</a>
+      <p>Grant tools in a manifest. Check the owner and revision of every record the backend resolves before it acts.</p>
+      <a href="{{ get_url(path='@/docs/security.md') }}#governing-a-tool-call">Protect a tool call</a>
     </article>
     <article>
       <h3>After interruption</h3>
@@ -33,10 +32,8 @@
     </article>
     <article>
       <h3>During review</h3>
-      <p>Export the journal for an independent reader. Verify its hash chain,
-        supply trusted keys to check signatures, and compare an independently
-        obtained checkpoint to detect omissions.</p>
-      <a href="{{ get_url(path='@/docs/security.md') }}">Verify the evidence</a>
+      <p>Verify each journal entry against the admitted agent’s signing key. Compare the final hash with an independent checkpoint to detect missing entries.</p>
+      <a href="{{ get_url(path='@/docs/journal.md') }}#verify-one-agents-journal">Verify an agent’s journal</a>
     </article>
   </div>
 </section>

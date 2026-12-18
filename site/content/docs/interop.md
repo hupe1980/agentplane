@@ -1,16 +1,13 @@
 +++
 title = "Models, agents and peers"
-description = "Calling models, other agents and A2A peers: governed egress, MCP tools, media fetching, and exactly what crosses the wire."
+description = "Connect AI models, MCP tools and A2A peers. Configure outbound access, pass media and handle tool failures and denied requests."
 weight = 12
 
 [extra]
 group = "How it works"
 +++
 
-Everything this runtime calls that it does not own. The rule is the same at
-every boundary: the far side is untrusted, the destination is declared, and what
-comes back is labelled.
-
+agentplane checks outbound requests against the declared destination and labels responses as untrusted. Strict replay reads recorded responses offline.
 
 ## Calling a model
 
@@ -583,14 +580,10 @@ Message under reserved `$a2a_message`. Keeping the original roles, Parts,
 metadata, extensions and references in the admitted record is what lets
 `GetTask` reconstruct history rather than inventing a look-alike message later.
 
-Refusals carry the spec's codes rather than a generic error, because a caller
-has to tell *this agent cannot do that* from *you spelled it wrong*: one is
-worth reporting, the other worth retrying differently. For the same reason a
-policy denial comes back as a `Message` decline rather than `-32603` — an
-internal error reads as a transient fault, and the caller retries a decision
-that will never change. The decline says only that it was declined: the
-runtime's own denial names the action and resource the gate keyed on, which is
-enough to map this plane's authorization vocabulary by probing it.
+Policy and delegation refusals before admission return a JSON-RPC error
+(`-32004`) for both streaming and ordinary requests. The client treats this
+as a refusal before execution. No task exists to poll. The response omits
+rule details and identifies the missed goal.
 
 Back-pressure — a full quota refusing admission — answers with a
 server-defined code (`-32029`) **and** a `google.rpc.ErrorInfo` under this

@@ -1657,7 +1657,7 @@ async fn a_served_run_acts_as_its_caller_not_as_the_plane() {
     f.seen.lock().unwrap().clear();
     let (_, body) = send(&router, scoped("billing.*", "m-outside")).await;
     assert_eq!(
-        body["result"]["message"]["parts"][0]["text"], "this agent declined the request",
+        body["error"]["message"], "The goal was not reached. This agent declined the request.",
         "a caller whose chain excludes the skill was admitted under the plane's \
          wider chain: {body:#}"
     );
@@ -1712,7 +1712,7 @@ async fn a_chainless_caller_is_bounded_by_the_planes_chain() {
     // Outside the plane's chain: declined, though the caller named no scope.
     let (_, body) = send(&router_under("billing.*"), message("m-outside")).await;
     assert_eq!(
-        body["result"]["message"]["parts"][0]["text"], "this agent declined the request",
+        body["error"]["message"], "The goal was not reached. This agent declined the request.",
         "a chainless caller escaped the plane's ceiling: {body:#}"
     );
     assert!(f.seen.lock().unwrap().is_empty(), "nothing ran");
@@ -3453,8 +3453,6 @@ async fn a_rule_a_chainless_peers_run_cannot_evaluate_is_not_served() {
 ///
 /// Reported as `-32603 Internal error` this reads to a caller as "the far side
 /// is faulty, retry later" — and it retries a decision that will never change.
-/// A2A's response is a oneof precisely so an agent can answer with a message
-/// instead of a task.
 ///
 /// And the refusal says **nothing about why**. The runtime's own denial names
 /// the action and resource the gate keyed on — this crate's internal
@@ -3483,22 +3481,12 @@ async fn a_policy_denial_is_a_decline_not_a_server_fault() {
     .await;
 
     assert_eq!(status, StatusCode::OK, "{body:#}");
-    assert!(
-        body.get("error").is_none(),
-        "a declined request was reported as an error rather than an answer, so \
-         the caller cannot tell a refusal from an outage: {body:#}"
-    );
-    let message = &body["result"]["message"];
+    assert_eq!(body["error"]["code"], -32004);
     assert_eq!(
-        message["role"], "ROLE_AGENT",
-        "the decline must come back as a message from the agent: {body:#}"
+        body["error"]["message"],
+        "The goal was not reached. This agent declined the request."
     );
-    assert!(
-        body["result"].get("task").is_none(),
-        "nothing was admitted, so there is no task to poll — advertising one \
-         gives the caller an id that will never resolve: {body:#}"
-    );
-
+    assert!(body.get("result").is_none());
     let said = serde_json::to_string(&body).unwrap();
     assert!(
         !said.contains("may not"),

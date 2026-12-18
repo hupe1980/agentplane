@@ -1,6 +1,6 @@
 [package]
 name         = "agentplane"
-version      = "0.65.0"
+version      = "0.66.0"
 edition      = "2024"
 rust-version = "1.94.1"
 license      = "MIT OR Apache-2.0"
@@ -183,7 +183,7 @@ http = "1"
 # Validate wire responses against OpenAPI even in builds without manifest support.
 jsonschema = { version = "0.56.0", default-features = false }
 rmcp = { version = "3.12.1", default-features = false, features = ["server", "transport-io", "macros"] }
-testcontainers-modules = { version = "0.15.0", features = ["postgres"] }
+testcontainers-modules = { version = "0.16.0", features = ["postgres"] }
 tokio = { version = "1", features = ["full"] }
 tower = { version = "0.5.3", features = ["util"] }
 # Capture emitted telemetry in tests.

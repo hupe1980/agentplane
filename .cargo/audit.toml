@@ -1,6 +1,3 @@
+# Release-specific exceptions are bound to the lock digest in tools/release/audit.py.
 [advisories]
-ignore = [
-    # Test-only Postgres and Vault fixtures depend on astral-tokio-tar.
-    # Remove when testcontainers ships a maintained archive dependency.
-    "RUSTSEC-2026-0440",
-]
+ignore = []

@@ -34,6 +34,10 @@
 //! data. Nothing in the catalogue can change that: the catalogue governs
 //! authority, not provenance.
 
+mod arguments;
+pub mod gateway;
+pub use arguments::parse_arguments;
+
 #[cfg(feature = "mcp")]
 mod mcp;
 /// Serving MCP: the other direction from the host side of this module, where a
@@ -519,6 +523,12 @@ impl Advertised {
 /// Why a tool call could not be made, or did not work.
 #[derive(Debug, thiserror::Error)]
 pub enum ToolError {
+    /// The backend snapshot changed after approval. Return control to the caller.
+    #[error(
+        "The goal was not reached. '{tool}' changed after hand-off. Review the current record before continuing."
+    )]
+    Changed { tool: ToolId },
+
     /// The call never left. Safe to repeat.
     #[error("could not reach '{tool}': {detail}")]
     Unreachable { tool: ToolId, detail: String },
@@ -552,7 +562,9 @@ impl ToolError {
     #[must_use]
     pub const fn disposition(&self) -> Disposition {
         match self {
-            Self::Unreachable { .. } | Self::Refused { .. } => Disposition::DidNotHappen,
+            Self::Changed { .. } | Self::Unreachable { .. } | Self::Refused { .. } => {
+                Disposition::DidNotHappen
+            }
             Self::TimedOut { .. } => Disposition::InDoubt,
             // The tool ran. Both of these mean the far side did work.
             Self::ToolFailed { .. } | Self::Malformed { .. } => Disposition::Landed,
@@ -1080,6 +1092,13 @@ impl ToolCall {
                 tool: id,
             });
         }
+        if crate::policy::requests::requires_projection(&arguments) {
+            return Err(ToolError::Refused {
+                tool: id,
+                detail: "tool arguments contain reserved label metadata that policy cannot inspect"
+                    .into(),
+            });
+        }
         Ok(Self {
             safety: safety.clone(),
             id,
@@ -1187,6 +1206,9 @@ impl Effect for ToolCall {
     }
 
     fn rebind(&mut self, arguments: Value) -> bool {
+        if crate::policy::requests::requires_projection(&arguments) {
+            return false;
+        }
         self.arguments = arguments;
         true
     }
@@ -1230,6 +1252,13 @@ impl Effect for ToolCall {
             .await
             .map_err(|e| {
                 let detail = e.to_string();
+                if matches!(e, ToolError::Changed { .. }) {
+                    return EffectError::Refused {
+                        detail,
+                        code: Some("agentplane.stale_handoff".into()),
+                        account: false,
+                    };
+                }
                 // The disposition is what decides whether this is ever tried
                 // again, so the mapping is explicit rather than a default arm.
                 match e.disposition() {

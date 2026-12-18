@@ -42,6 +42,7 @@ use serde_json::Value;
 /// A Responses answer being rebuilt from events.
 #[derive(Debug, Default)]
 pub struct Accumulator {
+    pub(super) invalid_json: bool,
     /// The terminal event's `response` object, in the same shape the
     /// non-streaming call returns — so the driver reuses one parser for both.
     terminal: Option<Value>,
@@ -116,7 +117,8 @@ impl Accumulator {
     /// families regularly, and a driver that rejected them would break on a
     /// release that changed nothing it uses.
     pub fn event(&mut self, name: &str, data: &str) -> Option<super::ModelStreamEvent> {
-        let Ok(value) = serde_json::from_str::<Value>(data) else {
+        let Ok(value) = crate::tools::parse_arguments(data.as_bytes()) else {
+            self.invalid_json |= data.trim() != "[DONE]";
             return None;
         };
         let kind = if name.is_empty() {

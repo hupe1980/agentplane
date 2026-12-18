@@ -367,6 +367,22 @@ async fn authenticate(State(guard): State<Guard>, mut request: Request, next: Ne
     {
         return (StatusCode::NOT_FOUND, "Not Found: Session not found").into_response();
     }
+    // rmcp consumes bytes and exposes only a normalized map. Check uniqueness
+    // before that boundary, forwarding the original bytes without re-encoding.
+    if request.method() == Method::POST {
+        let (parts, body) = request.into_parts();
+        let Ok(bytes) = axum::body::to_bytes(body, 4 * 1024 * 1024).await else {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        };
+        if super::parse_arguments(&bytes).is_err() {
+            return (
+                StatusCode::BAD_REQUEST,
+                "The goal was not reached. Invalid or ambiguous JSON.",
+            )
+                .into_response();
+        }
+        request = Request::from_parts(parts, axum::body::Body::from(bytes));
+    }
     let closing = request.method() == Method::DELETE;
     request.extensions_mut().insert(caller);
     let response = next.run(request).await;

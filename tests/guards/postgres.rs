@@ -2057,6 +2057,15 @@ async fn admitted_run(
     run: agentplane::core::RunId,
     owner: &str,
 ) -> agentplane::journal::Lease {
+    admitted_as(store, run, owner, None).await
+}
+
+async fn admitted_as(
+    store: &PostgresStore,
+    run: agentplane::core::RunId,
+    owner: &str,
+    agent: Option<agentplane::journal::AgentIdentity>,
+) -> agentplane::journal::Lease {
     use agentplane::journal::{Append, RecordKind};
     let lease = store
         .acquire(run, owner, std::time::Duration::from_mins(1))
@@ -2069,7 +2078,7 @@ async fn admitted_run(
                 run,
                 RecordKind::RunAdmitted {
                     capability: "admitted".into(),
-                    governed_by: None,
+                    governed_by: agent.map(Box::new),
                     input_label: agentplane::core::Label::trusted(),
                     input_field_labels: std::collections::BTreeMap::new(),
                     input: serde_json::Value::Null,
@@ -3253,4 +3262,52 @@ async fn the_feed_holds_behind_a_transaction_still_running() {
         1,
         "the record behind the horizon never arrived"
     );
+}
+
+#[tokio::test]
+async fn postgres_keeps_the_agent_key_across_append_transactions() {
+    use agentplane::core::{Digest, RunId, Signer};
+    use agentplane::journal::{AgentIdentity, Append, Record, RecordKind};
+    use agentplane::testkit::StubSigner;
+    let Some(database) = start_postgres().await else {
+        return;
+    };
+    let url = format!(
+        "postgresql://postgres:postgres@127.0.0.1:{}/postgres",
+        database.port
+    );
+    let digest = Digest::of(b"reviewed");
+    let key = Arc::new(StubSigner::new("agent-a"));
+    let store = connect_retrying(&url)
+        .await
+        .signing_by_agent([(digest, key.clone() as Arc<dyn Signer>)].into())
+        .unwrap();
+    let run = RunId::generate();
+    let lease = admitted_as(
+        &store,
+        run,
+        "owner",
+        Some(AgentIdentity {
+            name: "a".into(),
+            version: "1".into(),
+            digest,
+            publisher: None,
+        }),
+    )
+    .await;
+    store
+        .append(
+            lease.epoch,
+            vec![Append::new(
+                run,
+                RecordKind::Note {
+                    text: "later".into(),
+                },
+            )],
+        )
+        .await
+        .unwrap();
+    let records = store.read(run, 1).await.unwrap();
+    assert_eq!(records.len(), 2);
+    Record::verify_agent(&records, digest, "agent-a", key.as_ref()).unwrap();
 }

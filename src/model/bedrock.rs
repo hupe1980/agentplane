@@ -2713,6 +2713,12 @@ mod tests {
             name: "list_files".to_owned(),
             arguments: json!({}),
         };
+        let failed = ToolExchange::failed(call.clone(), "permission denied");
+        let block = tool_result_from_json(&tool_result_json(&failed), &model).unwrap();
+        assert_eq!(
+            block.as_tool_result().unwrap().status(),
+            Some(&ToolResultStatus::Error)
+        );
         let content = |exchange: ToolExchange| {
             let messages =
                 Bedrock::messages(&model, &json!({"input": "files?"}), &[exchange], &[], None)
@@ -2739,7 +2745,7 @@ mod tests {
         }
         assert_eq!(
             content(ToolExchange::failed(call, "permission denied")),
-            text("permission denied"),
+            text("The goal was not reached. permission denied"),
         );
     }
 

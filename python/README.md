@@ -2,13 +2,13 @@
 
 Run durable AI agents in Python. Strict replay checks recorded calls, run status and returned JSON without contacting the model.
 
-Install from the repository root with Rust and a CPython 3.10+ virtual environment.
+Install on CPython 3.10+ in a virtual environment.
 
 ```sh
-python -m pip install ./python
+python -m pip install pyagentplane
 ```
 
-If you already have a compatible wheel, install it with `python -m pip install ./pyagentplane-*.whl`.
+To build from source, install Rust and run `python -m pip install ./python` from the repository root.
 
 ```python
 from pyagentplane import Agent
@@ -52,3 +52,7 @@ print(run.output["text"])
 ```
 
 [Images and gateway credentials](https://hupe1980.github.io/agentplane/docs/cookbook/#run-a-hugging-face-model-locally)
+
+## Tool failures
+
+The Rust runtime marks unsuccessful tool calls explicitly. A failed operation may have reached the backend. Check the recorded disposition before retrying. The [tool gateway guide](https://hupe1980.github.io/agentplane/docs/security/#governing-a-tool-call) describes backend checks and the Rust operator inbox.

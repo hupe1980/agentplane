@@ -1,30 +1,15 @@
 +++
 title = "Security model"
-description = "The trust boundary, information-flow labels, delegation and egress — with an explicit account of what is not covered."
+description = "Control AI agent tool calls with grants, policy checks and backend authorization. Protect tenant data, handle stale approvals and route failures to operators."
 weight = 15
 
 [extra]
 group = "Trust"
 +++
 
-> **Evaluating this against a control catalogue?** The questions evaluators
-> ask, with a link to where each is answered, are one table on the regulation
-> page: [evaluator questions](@/docs/regulation.md#evaluator-questions).
+agentplane checks who may act before each effect and what data may leave at each destination. A tool grant alone cannot establish ownership of a record that the backend joins.
 
-What this runtime defends, how, and — the part most security documents omit —
-**what it does not cover**. The residual column in every table below is not
-decoration: a threat model without one is marketing.
-
-The short version. Two questions are usually conflated and are answered by
-different machinery here:
-
-- *May this **principal** act?* → authorization, evaluated before every effect.
-- *May this **value** go there?* → information-flow labels, checked at every sink.
-
-A system that answers only the first will happily let an authorized agent post a
-secret it read three steps ago to a legitimate endpoint.
-
----
+[Protect a tool call](#governing-a-tool-call) · [Evaluator questions](@/docs/regulation.md#evaluator-questions)
 
 ## Information-flow labels
 
@@ -2026,3 +2011,68 @@ wrongly:
 | **Implicit flows** | Labels track explicit data flow. Not side channels, not a model leaking through phrasing |
 | **A compromised allowlisted endpoint** | Egress allowlisting decides *where* traffic may go, not what the far side does with it |
 | **Egress allowlisting on Bedrock** | The HTTP model drivers refuse an ungranted base URL; the Bedrock driver takes no `Egress`, because the AWS SDK will not disclose the endpoint it dialled. What stands in its place is the deployment's own network policy |
+
+## Governing a tool call
+
+Decode raw JSON with `agentplane::tools::parse_arguments`. Pass the same value to validation and dispatch. The parser rejects repeated names at any depth, including escaped equivalents. The runtime refuses label-shaped payloads when policy would hide `data_subjects`.
+
+| Input | Where to check for repeated keys |
+|---|---|
+| Model HTTP responses and streamed arguments | The adapter rejects ambiguous JSON. |
+| MCP HTTP | The listener checks authenticated POST bodies up to 4 MiB before rmcp decodes them. |
+| Buffered Bedrock, MCP stdio and custom providers | Enforce uniqueness upstream. A decoded map can already have discarded repeated keys. |
+
+Live admission, release and effect checks allow two seconds and 64 concurrent evaluations per process. Errors, panics, timeouts and saturation refuse the request. A timed-out worker keeps its slot until it exits. Keep policy evaluation free of I/O.
+
+### Protect the resolved records
+
+The backend knows which records a lookup actually reaches. Hold the transaction open while resolving the root, checking each joined owner and applying the operation. Capture the expected identity and revision at hand-off using authenticated state. A revision must cover every relevant row.
+
+```rust
+use agentplane::tools::{ToolId, gateway::HandOff};
+use serde_json::json;
+
+let approved = HandOff { owner: "supplier-a", object: "location-4", revision: "7" };
+let current = approved;
+let args = json!({"location": "location-4"});
+let tool = ToolId::new("records", "read");
+let answer = approved.execute(&tool, &args, current, &["supplier-b"], |_| {
+    panic!("a foreign customer must never be returned")
+});
+assert!(answer.is_err());
+```
+
+A different owner refuses access. A changed revision returns `ToolError::Changed`. Propagate this error through the tool client so the declarative loop stops and the caller can arrange a fresh review. For a database that cannot hold a snapshot, use a conditional update covering the checked revision. The runtime cannot discover hidden joins on a remote server.
+
+### Give the model a route to an operator
+
+Create a bounded inbox and attach it through the ordinary tool router.
+
+```rust
+use agentplane::tools::{ToolRouter, gateway::OperatorInbox};
+use std::sync::Arc;
+
+let (inbox, mut reports) = OperatorInbox::new(32);
+let router = ToolRouter::new().server("operator", Arc::new(inbox));
+```
+
+Pass the router and `ToolCatalog::from_manifest(&manifest)` to the runtime builder's `.tools()`. Include this entry in the manifest's tools list.
+
+```yaml
+- ref: tool://operator/report_to_operator
+  description: Ask an operator to investigate a problem.
+  mutates: true
+  max_sensitivity: internal
+  arguments:
+    type: object
+    additionalProperties: false
+    properties:
+      message: { type: string }
+    required: [message]
+```
+
+Keep the normal approval rules for mutations. Drain `reports.recv().await` in the operator service. Treat the message as untrusted text and restrict access to the receiving tenant. Queue acceptance confirms local delivery only. The inbox rejects blank messages, extra fields, messages over 4096 bytes and sends when full or closed. A process crash can lose queued messages. For durable ticketing use a persistent tool implementation keyed by run and dispatch. Strict replay reads the journal and never sends another report.
+
+### Interpret failure
+
+Responses and Chat Completions receive a JSON string containing `failed` and `output` on both outcomes. Anthropic, Bedrock, Gemini and MCP retain native failure signals. Model-facing failures say “The goal was not reached.” A landed error may already have changed the world. Reconcile uncertain outcomes before authorizing another attempt.

@@ -2200,10 +2200,7 @@ async fn stream_method(
                     crate::core::RuntimeError::PolicyDenied(_)
                     | crate::core::RuntimeError::Delegation(_),
                 ) => {
-                    return Err(RpcError::new(
-                        code::UNSUPPORTED_OPERATION,
-                        "this agent declined the request",
-                    ));
+                    return Err(declined());
                 }
                 Err(crate::core::RuntimeError::QuotaExceeded(e)) => {
                     return Err(quota_refusal(&e));
@@ -2640,7 +2637,7 @@ async fn send_message(
             Err(
                 crate::core::RuntimeError::PolicyDenied(_)
                 | crate::core::RuntimeError::Delegation(_),
-            ) => Ok(json!({ "message": declined(&skill) })),
+            ) => Err(declined()),
             Err(crate::core::RuntimeError::QuotaExceeded(e)) => Err(quota_refusal(&e)),
             Err(crate::core::RuntimeError::Draining) => {
                 Err(RpcError::new(code::DRAINING, DRAINING_MESSAGE))
@@ -2652,18 +2649,12 @@ async fn send_message(
 
     let admission = match run_a2a(server, &skill, input, terms).await {
         Ok(admission) => admission,
-        // A policy denial is the agent *declining*, not the agent breaking.
-        // Reported as `-32603 Internal error` it reads as "this server is
-        // faulty, retry later", and the caller retries a decision that will
-        // never change.
-        //
-        // Answered as a `Message` rather than a rejected `Task` because no task
-        // exists: nothing was admitted, so there is no id to poll and no
-        // history to fetch. A2A's response is a oneof for exactly this.
+        // A successful Message would let callers record the denial as
+        // completed work. No task exists before admission.
         Err(
             crate::core::RuntimeError::PolicyDenied(_) | crate::core::RuntimeError::Delegation(_),
         ) => {
-            return Ok(json!({ "message": declined(&skill) }));
+            return Err(declined());
         }
         // Back-pressure, not a fault. `-32603` reads as "the far side is
         // broken, retry later" and a caller may well retry the same second;
@@ -3659,25 +3650,11 @@ fn task_id(params: &CommonParams) -> Result<RunId, RpcError> {
 /// can send messages and read refusals can map the policy by probing it. The
 /// operator sees the reason in the journal, where it belongs; the peer sees that
 /// it was declined, which is all it can act on anyway.
-fn declined(skill: &str) -> A2aMessage {
-    A2aMessage {
-        message_id: format!("declined-{skill}"),
-        role: "ROLE_AGENT".to_owned(),
-        parts: vec![Part {
-            text: Some("this agent declined the request".to_owned()),
-            data: None,
-            raw: None,
-            url: None,
-            filename: None,
-            media_type: Some("text/plain".to_owned()),
-            metadata: None,
-        }],
-        context_id: None,
-        task_id: None,
-        metadata: None,
-        extensions: Vec::new(),
-        reference_task_ids: Vec::new(),
-    }
+fn declined() -> RpcError {
+    RpcError::new(
+        code::UNSUPPORTED_OPERATION,
+        "The goal was not reached. This agent declined the request.",
+    )
 }
 
 pub(super) fn task_of(run: RunId, state: TaskState, detail: &str, case: Option<String>) -> A2aTask {

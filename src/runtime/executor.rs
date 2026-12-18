@@ -4721,7 +4721,7 @@ impl Runtime {
     /// A denial here leaves no journal at all, which is correct: nothing
     /// happened, and a run record for something that was never allowed to start
     /// would be a run nobody can explain.
-    fn authorize_admission(
+    async fn authorize_admission(
         &self,
         capability: &str,
         governed_by: Option<&crate::journal::AgentIdentity>,
@@ -4771,7 +4771,8 @@ impl Runtime {
         // be evaluated would open the door it exists to hold — the fail-open a
         // widened vocabulary creates for free unless the permit is the arm that
         // has to be named.
-        let decision = engine.authorize(&request.as_request());
+        let principal = request.principal.clone();
+        let decision = super::guard::evaluate(engine, request).await;
         let malformed = decision.is_malformed();
         let Some(reason) = decision.reason().map(ToOwned::to_owned) else {
             return Ok(());
@@ -4788,7 +4789,7 @@ impl Runtime {
             .count(metrics::POLICY_DENIALS, crate::core::ACTION_ADMIT);
         Err(RuntimeError::PolicyDenied(
             crate::core::PolicyError::Denied {
-                principal: request.principal,
+                principal,
                 action: crate::core::ACTION_ADMIT.to_owned(),
                 resource: capability.to_owned(),
             },
@@ -4890,7 +4891,8 @@ impl Runtime {
             terms.acting_as.ceiling(self.identity.as_ref()),
             chain.is_some(),
         )?;
-        self.authorize_admission(&agent, governed_by.as_ref(), chain, input.peek())?;
+        self.authorize_admission(&agent, governed_by.as_ref(), chain, input.peek())
+            .await?;
         let input = self.admit_content(&agent, input)?;
 
         self.admit_reserved(run, plan, input, terms, agent, governed_by)

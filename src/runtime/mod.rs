@@ -12,6 +12,7 @@ pub use declarative::PREVIEW_EVIDENCE_BYTES;
 pub mod effects;
 mod executor;
 pub mod group;
+mod guard;
 pub mod metrics;
 mod pass_journal;
 #[cfg(feature = "manifest")]

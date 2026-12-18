@@ -7,6 +7,8 @@ FROM rust:${RUST_VERSION}-bookworm AS build
 # Release builds select the slim or full feature set.
 ARG FEATURES=cli
 
+RUN cargo install --locked cargo-auditable --version 0.7.7
+
 WORKDIR /src
 COPY . .
 
@@ -15,7 +17,7 @@ COPY . .
 # would be a second dependency truth.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked --bin agentplane --features "${FEATURES}" \
+    cargo auditable build --release --locked --bin agentplane --features "${FEATURES}" \
  && install -Dm755 target/release/agentplane /out/agentplane
 
 # The TLS verifier uses the OS trust store. The binary also needs libgcc.

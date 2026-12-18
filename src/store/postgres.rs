@@ -387,7 +387,7 @@ pub struct PostgresStore {
     /// See the `SQLite` backend: only the store knows a record's chain hash,
     /// because it assigns `seq` and `prev_hash` in the same transaction that
     /// writes.
-    signer: Option<Arc<dyn crate::core::Signer>>,
+    signer: super::signing::Signing,
     /// Names this plane's Merkle log in every checkpoint.
     origin: String,
     /// Whose rows this handle can name. Every statement carries it.
@@ -430,8 +430,23 @@ impl PostgresStore {
     /// and prove nothing.
     #[must_use]
     pub fn signing_as(mut self, signer: Arc<dyn crate::core::Signer>) -> Self {
-        self.signer = Some(signer);
+        self.signer = super::signing::Signing::Plane(signer);
         self
+    }
+
+    /// Sign every entry with the key registered for the admitted manifest digest.
+    ///
+    /// The binding survives restarts through the first journal entry. Keep
+    /// standalone assessments and ungoverned runs in a separate store.
+    ///
+    /// # Errors
+    /// An empty registry, blank key ID or shared key ID is refused.
+    pub fn signing_by_agent(
+        mut self,
+        keys: std::collections::BTreeMap<crate::core::Digest, Arc<dyn crate::core::Signer>>,
+    ) -> Result<Self, StoreError> {
+        self.signer = super::signing::Signing::agents(keys)?;
+        Ok(self)
     }
 
     /// Read records through this upcaster instead of the one this build ships.
@@ -904,7 +919,7 @@ impl PostgresStore {
             .map_err(|e| be(&e))?;
         Ok(Self {
             pool,
-            signer: None,
+            signer: super::signing::Signing::Unsigned,
             origin: "agentplane".to_owned(),
             tenant: crate::core::TenantId::default(),
             upcaster: crate::journal::current_upcaster(),
@@ -1084,6 +1099,20 @@ impl PostgresStore {
             None => (0, Digest::ZERO),
         };
 
+        let mut selected = if self.signer.needs_admission(seq) {
+            let first = tx
+                .query_one(
+                    "SELECT raw FROM journal WHERE tenant = $1 AND run_id = $2 AND seq = 1",
+                    &[&self.tenant_name(), &run.to_string()],
+                )
+                .await
+                .map_err(|e| be(&e))?;
+            let body =
+                crate::journal::RecordBody::read_through(self.upcaster.as_ref(), first.get(0))?;
+            self.signer.select(&body)?
+        } else {
+            None
+        };
         let mut sealed = Vec::with_capacity(batch.len());
         let mut conclusion: Option<String> = None;
         let mut claimed: Option<String> = None;
@@ -1112,7 +1141,10 @@ impl PostgresStore {
                 _ => {}
             }
             tracked.note(seq, &body.kind);
-            let record = Record::seal_at(body, written, prev, self.signer.as_deref())?;
+            if body.seq == 1 || !self.signer.needs_admission(body.seq) {
+                selected = self.signer.select(&body)?;
+            }
+            let record = Record::seal_at(body, written, prev, selected.as_deref())?;
             prev = record.hash;
 
             let effect = record.effect_key().map(EffectKey::to_hex);

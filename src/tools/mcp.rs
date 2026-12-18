@@ -1256,6 +1256,7 @@ fn mcp_effect_error(server: &str, operation: &str, error: &ServiceError) -> Effe
     let tool = ToolId::new(server, operation);
     let error = McpClient::classify(&tool, error);
     match error {
+        ToolError::Changed { .. } => EffectError::refused(error.to_string()),
         ToolError::Unreachable { .. } | ToolError::Refused { .. } => {
             EffectError::Rejected(error.to_string())
         }

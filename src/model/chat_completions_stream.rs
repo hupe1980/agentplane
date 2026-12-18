@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 /// A Chat Completions answer being rebuilt from chunks.
 #[derive(Debug, Default)]
 pub struct Accumulator {
+    pub(super) invalid_json: bool,
     content: String,
     refusal: String,
     /// Keyed by the wire's `index`, which is the only field present on every
@@ -85,7 +86,10 @@ impl Accumulator {
             self.done = true;
             return None;
         }
-        let chunk: Value = serde_json::from_str(data).ok()?;
+        let Ok(chunk) = crate::tools::parse_arguments(data.as_bytes()) else {
+            self.invalid_json = true;
+            return None;
+        };
         if let Some(error) = chunk.get("error").filter(|e| !e.is_null()) {
             self.error = Some(error.clone());
             return None;

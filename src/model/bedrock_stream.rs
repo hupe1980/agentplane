@@ -154,7 +154,7 @@ impl Accumulator {
                     let input = if input.is_empty() {
                         serde_json::Value::Object(serde_json::Map::new())
                     } else {
-                        serde_json::from_str(&input)
+                        crate::tools::parse_arguments(input.as_bytes())
                             .map_err(|error| format!("streamed tool input was not JSON: {error}"))?
                     };
                     Ok(ContentBlock::ToolUse(

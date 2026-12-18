@@ -497,7 +497,7 @@ impl ApiResponse {
                     .ok_or_else(|| {
                         format!("function call '{id}' for '{name}' carried no arguments")
                     })?;
-                let arguments = serde_json::from_str(raw).map_err(|error| {
+                let arguments = crate::tools::parse_arguments(raw.as_bytes()).map_err(|error| {
                     format!(
                         "function call '{id}' for '{name}' carried malformed JSON arguments: {error}"
                     )
@@ -622,10 +622,7 @@ fn function_outputs(exchanges: &[super::ToolExchange]) -> impl Iterator<Item = V
         json!({
             "type": "function_call_output",
             "call_id": exchange.call.id,
-            "output": match &exchange.output {
-                Value::String(value) => value.clone(),
-                other => other.to_string(),
-            },
+            "output": exchange.wire_result(),
         })
     })
 }
@@ -995,8 +992,9 @@ impl OpenAi {
         let body = crate::netguard::intake::read(response, crate::netguard::intake::ANSWER)
             .await
             .map_err(|e| super::wire::classify_intake(model, Usage::default(), &e))?;
-        let parsed: ApiResponse =
-            serde_json::from_slice(&body).map_err(|e| ModelError::Unusable {
+        let parsed: ApiResponse = crate::tools::parse_arguments(&body)
+            .and_then(serde_json::from_value)
+            .map_err(|e| ModelError::Unusable {
                 // A 200 whose body will not parse still generated: those tokens are
                 // spent whatever shape came back. Reporting zero here is the one
                 // place this path knowingly under-counts, bounded by one response.
@@ -1075,6 +1073,13 @@ impl OpenAi {
                 {
                     observer.event(crate::core::Tainted::with_label(delta, label.clone()));
                 }
+            }
+            if acc.invalid_json {
+                return Err(ModelError::Unusable {
+                    model: model.clone(),
+                    usage: Usage::default(),
+                    detail: "malformed or ambiguous JSON stream event".into(),
+                });
             }
             if let Some(error) = acc.error() {
                 return Err(stream_error(model, &acc, error));
@@ -1973,4 +1978,29 @@ mod prompt_tests {
         let body = body(&json!({ "system": "s", "input": { "order": 7 } }));
         assert_eq!(body["input"], r#"{"order":7}"#);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn failed_and_successful_identical_text_round_trip_separately() {
+    use super::{ToolCall, ToolExchange};
+    let call = ToolCall {
+        id: "1".into(),
+        name: "read".into(),
+        arguments: json!({}),
+    };
+    let failed = ToolExchange::failed(call.clone(), "refused");
+    let exchanges = [ToolExchange::ok(call, failed.output.clone()), failed];
+    let results: Vec<Value> = function_outputs(&exchanges)
+        .map(|v| serde_json::from_str(v["output"].as_str().unwrap()).unwrap())
+        .collect();
+    assert_eq!(results[0]["output"], results[1]["output"]);
+    assert_eq!(results[0]["failed"], false);
+    assert_eq!(results[1]["failed"], true);
+    assert!(
+        results[1]["output"]
+            .as_str()
+            .unwrap()
+            .starts_with("The goal was not reached.")
+    );
 }

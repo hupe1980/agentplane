@@ -629,7 +629,8 @@ impl<'a> StepCtx<'a> {
             // or demonstrably did not", read rather than re-derived from the
             // variant list.
             StepError::Effect(inner)
-                if inner.disposition() != crate::core::Disposition::InDoubt =>
+                if inner.disposition() != crate::core::Disposition::InDoubt
+                    && inner.code() != Some("agentplane.stale_handoff") =>
             {
                 let label = failed.unwrap_or_else(crate::core::Label::trusted);
                 Some(Tainted::with_label(inner.to_string(), label))
@@ -3232,7 +3233,7 @@ impl<'a> StepCtx<'a> {
         // moment the vocabulary grows. `Malformed` is refused like a denial
         // and journaled like one; what differs is the operator's telemetry,
         // because the fix is the policy set rather than the request.
-        let decision = engine.authorize(&request.as_request());
+        let decision = super::guard::evaluate(engine, request).await;
         let malformed = decision.is_malformed();
         let Some(reason) = decision.reason().map(ToOwned::to_owned) else {
             return Ok(());
@@ -4683,15 +4684,12 @@ impl<'a> StepCtx<'a> {
         // regardless. A release is the one call that switches those off for a
         // value, so an ungoverned release would let any skill lower a label
         // below a ceiling nobody agreed to lift.
-        let decision = self.policy.as_ref().map_or_else(
-            || {
-                crate::core::PolicyDecision::deny(
-                    "this plane has no policy engine, and a release lowers a label \
-                     only when a rule permits it — wire one that permits `data:release`",
-                )
-            },
-            |engine| engine.authorize(&request.as_request()),
-        );
+        let decision = match &self.policy {
+            Some(engine) => super::guard::evaluate(engine, request).await,
+            None => crate::core::PolicyDecision::deny(
+                "this plane has no policy engine, and a release lowers a label only when a rule permits it — wire one that permits `data:release`",
+            ),
+        };
         let malformed = decision.is_malformed();
         let Some(reason) = decision.reason().map(ToOwned::to_owned) else {
             return Ok(());

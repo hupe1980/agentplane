@@ -2603,7 +2603,10 @@ async fn a_refusal_tells_the_model_nothing_it_can_differentiate() {
 
     assert_eq!(
         told,
-        vec![agentplane::core::REFUSED.to_owned()],
+        vec![format!(
+            "The goal was not reached. {}",
+            agentplane::core::REFUSED
+        )],
         "the model was told something it can differentiate"
     );
     for text in &told {
@@ -3075,4 +3078,140 @@ async fn a_builder_that_refuses_stops_the_step_and_calls_nothing() {
         refused_client.calls.lock().unwrap().is_empty(),
         "the catalogue was consulted before anything reached a server"
     );
+}
+
+#[tokio::test]
+async fn replay_does_not_send_a_second_operator_report() {
+    use agentplane::tools::gateway::OperatorInbox;
+    #[derive(Debug)]
+    struct Report(Arc<OperatorInbox>);
+    #[async_trait::async_trait]
+    impl Skill for Report {
+        fn descriptor(&self) -> SkillDescriptor {
+            SkillDescriptor::new("report").provides("report")
+        }
+        async fn invoke(
+            &self,
+            cx: &mut StepCtx<'_>,
+            _: Tainted<Value>,
+        ) -> Result<Outcome, SkillError> {
+            let id = OperatorInbox::id();
+            let catalog = ToolCatalog::new().allow(id.clone(), ToolSafety::default());
+            let args = json!({"message":"review needed"});
+            let call = ToolCall::prepare(&catalog, self.0.clone(), id, args.clone(), None).unwrap();
+            Ok(Outcome::done(cx.sink(call, &Tainted::trusted(args)).await?))
+        }
+    }
+    let (inbox, mut reports) = OperatorInbox::new(2);
+    let rt = Runtime::builder(Arc::new(RedbStore::open_in_memory().unwrap()))
+        .skill(Report(Arc::new(inbox)))
+        .build();
+    let out = rt
+        .start("report", Tainted::trusted(json!({})))
+        .run()
+        .await
+        .unwrap();
+    assert!(
+        matches!(out.status, RunStatus::Succeeded),
+        "{:?}",
+        out.status
+    );
+    assert_eq!(reports.try_recv().unwrap().run, out.run_id);
+    rt.replay(out.run_id, agentplane::runtime::Mode::Strict)
+        .await
+        .unwrap();
+    assert!(reports.try_recv().is_err());
+}
+
+#[cfg(all(feature = "manifest", feature = "testkit"))]
+#[tokio::test]
+async fn changed_handoff_returns_control_without_another_model_turn() {
+    use agentplane::{manifest::Manifest, runtime::Agent, testkit::FakeProvider};
+    let manifest = Manifest::parse(&tool_calling_agent("      max_sensitivity: internal")).unwrap();
+    let provider = FakeProvider::new();
+    provider.will_call_tool("call_1", "ledger__read", json!({"account":"AC-1"}));
+    provider.will_say("should never be asked");
+    let client = Fake::new(vec![Err(ToolError::Changed {
+        tool: ToolId::new("ledger", "read"),
+    })]);
+    let rt = Runtime::builder(Arc::new(RedbStore::open_in_memory().unwrap()))
+        .provider("fake", provider.clone())
+        .agent(Agent::new(&manifest))
+        .tools(
+            Arc::new(ToolCatalog::from_manifest(&manifest)),
+            client.clone(),
+        )
+        .build();
+    let out = rt
+        .start("ledger.ask", Tainted::trusted(json!({})))
+        .run()
+        .await
+        .unwrap();
+    assert!(
+        matches!(out.status, RunStatus::Failed(_)),
+        "{:?}",
+        out.status
+    );
+    assert_eq!(provider.asked().len(), 1);
+    assert_eq!(client.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn tool_dispatch_cannot_differ_from_the_policy_view() {
+    use agentplane::core::{RunId, StepId};
+    use agentplane::policy::requests::{Acting, effect};
+    use agentplane::tools::parse_arguments;
+    #[derive(Debug, Default)]
+    struct Capture(Mutex<Vec<Value>>);
+    #[async_trait::async_trait]
+    impl ToolClient for Capture {
+        fn destination(&self, _: &ToolId) -> agentplane::tools::Destination {
+            agentplane::tools::Destination::Local
+        }
+        async fn call(
+            &self,
+            _: &ToolId,
+            args: &Value,
+            _: Option<&agentplane::core::Provenance>,
+        ) -> Result<Value, ToolError> {
+            self.0.lock().unwrap().push(args.clone());
+            Ok(Value::Null)
+        }
+    }
+    let client = Arc::new(Capture::default());
+    let catalog = ToolCatalog::new().allow(transfer(), ToolSafety::default());
+    let acting = Acting {
+        tenant: "local",
+        capability: "pay",
+        agent: None,
+        chain: None,
+    };
+    let mut checked = Vec::new();
+    for raw in [
+        r#"{"nested":[{"id":"a"},42]}"#,
+        r#"{"id":1,"id":2}"#,
+        r#"{"nested":[{"trust":0,"sensitivity":0,"provenance":0,"data_subjects":["private"]}]}"#,
+        r#"{"id":"\u0061","amount":100.5}"#,
+    ] {
+        let Ok(value) = parse_arguments(raw.as_bytes()) else {
+            continue;
+        };
+        let Ok(call) = ToolCall::prepare(&catalog, client.clone(), transfer(), value, None) else {
+            continue;
+        };
+        let descriptor = call.descriptor();
+        let request = effect(
+            &acting,
+            RunId::generate(),
+            StepId(1),
+            &descriptor.kind,
+            &descriptor.args,
+            true,
+            None,
+        );
+        checked.push(request.context["args"]["arguments"].clone());
+        call.perform().await.unwrap();
+    }
+    assert_eq!(checked.len(), 2);
+    assert_eq!(*client.0.lock().unwrap(), checked);
 }

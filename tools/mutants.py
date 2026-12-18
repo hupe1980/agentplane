@@ -540,7 +540,8 @@ pub struct Label {""",
         "the loop invites it to reach the same effect another way while the "
         "first may still be in flight",
         """            StepError::Effect(inner)
-                if inner.disposition() != crate::core::Disposition::InDoubt =>
+                if inner.disposition() != crate::core::Disposition::InDoubt
+                    && inner.code() != Some("agentplane.stale_handoff") =>
             {""",
         """            StepError::Effect(inner) => {""",
     ),
@@ -1272,42 +1273,24 @@ pub struct Label {""",
         "the effect gate adds a context key after the shared builder returns, so "
         "the live gate asks a question the record cannot rebuild and an offline "
         "verdict is about a request nobody asked",
-        "        let decision = engine.authorize(&request.as_request());",
-        """        let decision = engine.authorize(
-            &{
-                let mut asked = request.clone();
-                asked.context["smuggled"] = Value::Bool(true);
-                asked
-            }
-            .as_request(),
-        );""",
+        '        let decision = super::guard::evaluate(engine, request).await;',
+        '        let decision = super::guard::evaluate(engine, {let mut asked = request; asked.context["smuggled"] = serde_json::Value::Bool(true); asked}).await;',
     ),
     "TheReleaseGateAddsAKeyOutsideTheBuilder": (
         "src/runtime/ctx.rs",
         "a_rebuilt_request_equals_the_one_the_gate_was_asked",
         "the release gate adds a context key after the shared builder returns, so "
         "a release's verdict cannot be re-derived from `Released`",
-        "            |engine| engine.authorize(&request.as_request()),",
-        """            |engine| {
-                let mut asked = request.clone();
-                asked.context["smuggled"] = Value::Bool(true);
-                engine.authorize(&asked.as_request())
-            },""",
+        '            Some(engine) => super::guard::evaluate(engine, request).await,',
+        '            Some(engine) => super::guard::evaluate(engine, {let mut asked = request; asked.context["smuggled"] = serde_json::Value::Bool(true); asked}).await,',
     ),
     "TheAdmissionGateAddsAKeyOutsideTheBuilder": (
         "src/runtime/executor.rs",
         "a_rebuilt_request_equals_the_one_the_gate_was_asked",
         "admission adds a context key after the shared builder returns, so the "
         "run's admission cannot be re-derived from `RunAdmitted`",
-        "        let decision = engine.authorize(&request.as_request());",
-        """        let decision = engine.authorize(
-            &{
-                let mut asked = request.clone();
-                asked.context["smuggled"] = serde_json::Value::Bool(true);
-                asked
-            }
-            .as_request(),
-        );""",
+        '        let decision = super::guard::evaluate(engine, request).await;',
+        '        let decision = super::guard::evaluate(engine, {let mut asked = request; asked.context["smuggled"] = serde_json::Value::Bool(true); asked}).await;',
     ),
     "TheRecordKeepsTheEffectsOwnMutates": (
         "src/runtime/ctx.rs",
@@ -2705,19 +2688,8 @@ pub struct Label {""",
         "an_ungoverned_plane_refuses_a_release",
         "a plane with no policy engine permits every release, so any skill can "
         "lower a label below a ceiling nobody agreed to lift",
-        """        let decision = self.policy.as_ref().map_or_else(
-            || {
-                crate::core::PolicyDecision::deny(
-                    "this plane has no policy engine, and a release lowers a label \\
-                     only when a rule permits it — wire one that permits `data:release`",
-                )
-            },
-            |engine| engine.authorize(&request.as_request()),
-        );""",
-        """        let Some(engine) = self.policy.as_ref() else {
-            return Ok(());
-        };
-        let decision = engine.authorize(&request.as_request());""",
+        '            None => crate::core::PolicyDecision::deny(\n                "this plane has no policy engine, and a release lowers a label only when a rule permits it — wire one that permits `data:release`",\n            ),',
+        "            None => crate::core::PolicyDecision::Permit,",
     ),
     "PreflightAsksOnlyAReadWithoutALabel": (
         "src/runtime/executor.rs",
@@ -3635,11 +3607,13 @@ pub struct Label {""",
                     && let Some(p) = delta.get("partial_json").and_then(Value::as_str)
                     && let Some(block) = self.tools.get_mut(&index)
                 {
+                    block.decoded.take();
                     block.json.push_str(p);
                 }""",
         """                if let Some(p) = delta.get("partial_json").and_then(Value::as_str)
                     && let Some((_, block)) = self.tools.iter_mut().next()
                 {
+                    block.decoded.take();
                     block.json.push_str(p);
                 }""",
     ),
@@ -9788,7 +9762,7 @@ pub struct Label {""",
         "        Err(\n"
         "            crate::core::RuntimeError::PolicyDenied(_) | crate::core::RuntimeError::Delegation(_),\n"
         "        ) => {\n"
-        "            return Ok(json!({ \"message\": declined(&skill) }));\n"
+        "            return Err(declined());\n"
         "        }",
         "",
     ),
@@ -9801,11 +9775,11 @@ pub struct Label {""",
         "        Err(\n"
         "            crate::core::RuntimeError::PolicyDenied(_) | crate::core::RuntimeError::Delegation(_),\n"
         "        ) => {\n"
-        "            return Ok(json!({ \"message\": declined(&skill) }));\n"
+        "            return Err(declined());\n"
         "        }",
         "        Err(why @ crate::core::RuntimeError::PolicyDenied(_))\n"
         "        | Err(why @ crate::core::RuntimeError::Delegation(_)) => {\n"
-        "            return Ok(json!({ \"message\": declined(&why.to_string()) }));\n"
+        "            return Err(RpcError::new(code::UNSUPPORTED_OPERATION, why.to_string()));\n"
         "        }",
     ),
     "APeersMessageArrivesTrusted": (

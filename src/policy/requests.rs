@@ -146,13 +146,26 @@ fn args_for_policy(args: &Value) -> Value {
     args
 }
 
+fn embeds_subjects(map: &serde_json::Map<String, Value>) -> bool {
+    map.contains_key("data_subjects")
+        && ["provenance", "trust", "sensitivity"]
+            .iter()
+            .all(|key| map.contains_key(*key))
+}
+
+// A policy projection must never hide fields the tool will execute.
+pub(crate) fn requires_projection(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => embeds_subjects(map) || map.values().any(requires_projection),
+        Value::Array(items) => items.iter().any(requires_projection),
+        _ => false,
+    }
+}
+
 fn strip_subjects(value: &mut Value) {
     match value {
         Value::Object(map) => {
-            if ["provenance", "trust", "sensitivity"]
-                .iter()
-                .all(|key| map.contains_key(*key))
-            {
+            if embeds_subjects(map) {
                 map.remove("data_subjects");
             }
             map.values_mut().for_each(strip_subjects);

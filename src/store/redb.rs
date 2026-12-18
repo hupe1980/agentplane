@@ -261,7 +261,7 @@ pub struct RedbStore {
     /// store knows a record's chain hash — it assigns `seq` and `prev_hash`
     /// inside the same transaction that writes. Signing anywhere else would be
     /// signing a guess about what the hash will be.
-    signer: Option<Arc<dyn crate::core::Signer>>,
+    signer: super::signing::Signing,
     /// Names this plane's Merkle log in every checkpoint.
     origin: String,
     /// Which tenant's keyspace this handle addresses.
@@ -406,7 +406,7 @@ impl RedbStore {
     fn with(db: Db) -> Self {
         Self {
             db: Arc::new(db),
-            signer: None,
+            signer: super::signing::Signing::Unsigned,
             origin: "agentplane".to_owned(),
             tenant: crate::core::TenantId::default(),
             upcaster: crate::journal::current_upcaster(),
@@ -496,8 +496,23 @@ impl RedbStore {
     /// attested and prove nothing.
     #[must_use]
     pub fn signing_as(mut self, signer: Arc<dyn crate::core::Signer>) -> Self {
-        self.signer = Some(signer);
+        self.signer = super::signing::Signing::Plane(signer);
         self
+    }
+
+    /// Sign every entry with the key registered for the admitted manifest digest.
+    ///
+    /// The binding survives restarts through the first journal entry. Keep
+    /// standalone assessments and ungoverned runs in a separate store.
+    ///
+    /// # Errors
+    /// An empty registry, blank key ID or shared key ID is refused.
+    pub fn signing_by_agent(
+        mut self,
+        keys: std::collections::BTreeMap<crate::core::Digest, Arc<dyn crate::core::Signer>>,
+    ) -> Result<Self, StoreError> {
+        self.signer = super::signing::Signing::agents(keys)?;
+        Ok(self)
     }
 
     /// Read records through this upcaster instead of the one this build ships.
@@ -1163,6 +1178,19 @@ impl JournalStore for RedbStore {
                 }
 
                 let mut head = head_of(&journal, &key)?;
+                let mut selected = if signer.needs_admission(head.seq) {
+                    let row = journal
+                        .get((key.as_str(), 1u64))
+                        .map_err(|e| be(&e))?
+                        .ok_or_else(|| StoreError::Corrupt {
+                            seq: 1,
+                            detail: "missing admission".into(),
+                        })?;
+                    let first = Row::decode(row.value())?.into_record(upcaster.as_ref())?;
+                    signer.select(&first.body)?
+                } else {
+                    None
+                };
                 let mut sealed = Vec::with_capacity(batch.len());
                 // Positions taken in the transaction that writes the records
                 // they point at, so the feed cannot hold a position for a
@@ -1205,7 +1233,10 @@ impl JournalStore for RedbStore {
                         crate::journal::RecordKind::RunSuspended { reason } => Some(reason.clone()),
                         _ => None,
                     };
-                    let record = Record::seal_at(body, written, head.hash, signer.as_deref())?;
+                    if body.seq == 1 || !signer.needs_admission(body.seq) {
+                        selected = signer.select(&body)?;
+                    }
+                    let record = Record::seal_at(body, written, head.hash, selected.as_deref())?;
                     let seq = record.seq();
 
                     // Exactly-once. The key is the constraint: a prior value

@@ -1598,6 +1598,48 @@ impl Record {
         Ok(prev)
     }
 
+    /// Verify a run from admission against a trusted registry digest and key ID.
+    ///
+    /// # Errors
+    /// Rejects missing admissions, changed identities, mixed runs, unsigned
+    /// entries, wrong keys and broken chains.
+    pub fn verify_agent(
+        records: &[Self],
+        expected: Digest,
+        key_id: &str,
+        verifier: &dyn Verifier,
+    ) -> Result<Digest, StoreError> {
+        let invalid = |seq| StoreError::Corrupt {
+            seq,
+            detail: "journal does not match the expected agent and signing key".into(),
+        };
+        let first = records.first().ok_or_else(|| invalid(1))?;
+        let head = Self::verify_signed(records, Digest::ZERO, verifier, true)?;
+        let reader = super::current_upcaster();
+        for r in records {
+            let body = RecordBody::read_through(reader.as_ref(), r.raw())?;
+            if body != r.body
+                || body.run != first.body.run
+                || r.signature.as_ref().is_none_or(|sig| sig.key_id != key_id)
+            {
+                return Err(invalid(r.seq()));
+            }
+            match &body.kind {
+                RecordKind::RunAdmitted {
+                    governed_by: Some(agent),
+                    ..
+                } if body.seq == 1 && agent.digest == expected => (),
+                RecordKind::RunAdmitted { .. } => return Err(invalid(r.seq())),
+                _ if body.seq == 1 => return Err(invalid(1)),
+                _ => (),
+            }
+        }
+        if first.seq() != 1 {
+            return Err(invalid(1));
+        }
+        Ok(head)
+    }
+
     /// Verify the chain **and** that a known key signed every record.
     ///
     /// Two separate questions, deliberately answered by two separate calls. The

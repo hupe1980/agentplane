@@ -525,7 +525,7 @@ fn host_has_tasks(context: &RequestContext<RoleServer>) -> bool {
 /// run has concluded neither way, and stays listed among the waiting runs.
 fn waiting_without_tasks(run: RunId) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(format!(
-        "run {run} is waiting on this plane and has not concluded; this host did not \
+        "The goal was not reached. run {run} is waiting on this plane and has not concluded; this host did not \
          negotiate the {} extension, so the call cannot be handed back as a task",
         rmcp::model::TASKS_EXTENSION_ID
     ))])
@@ -553,7 +553,7 @@ fn finished(
             CallToolResult::structured(output.map_or(serde_json::Value::Null, |o| o.peek().clone()))
         }
         other => CallToolResult::error(vec![ContentBlock::text(format!(
-            "run {run} did not succeed: {}",
+            "The goal was not reached. run {run} did not succeed: {}",
             other.as_str()
         ))]),
     }
@@ -561,7 +561,9 @@ fn finished(
 
 /// The one answer a declined call gets: the reason stays operator-side.
 fn declined() -> CallToolResult {
-    CallToolResult::error(vec![ContentBlock::text("this agent declined the request")])
+    CallToolResult::error(vec![ContentBlock::text(
+        "The goal was not reached. This agent declined the request.",
+    )])
 }
 
 /// The URI an agent's declaration is served at.
@@ -997,7 +999,10 @@ impl ServerHandler for McpServer {
             // The distinction is not lost, it is in the journal, which is where
             // somebody who can act on it looks.
             Some(other) => TaskPayload::Failed {
-                error: error_object(&format!("the run did not succeed: {}", other.as_str())),
+                error: error_object(&format!(
+                    "The goal was not reached. The run did not succeed: {}",
+                    other.as_str()
+                )),
             },
         };
         let now = protocol_now();

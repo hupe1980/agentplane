@@ -1,15 +1,13 @@
 +++
 title = "How this is proven"
-description = "Model-checked TLA+ specifications, every crash point without a fault injector, and a mutation sweep that breaks each guarantee on purpose."
+description = "Verify CLI release provenance, inspect Rust dependencies and reproduce the runtime’s crash recovery, mutation and TLA+ checks."
 weight = 13
 
 [extra]
 group = "Trust"
 +++
 
-A green test suite is not an argument. A guarantee is only worth what its
-tests can falsify, so each one here is broken on purpose and the test written for
-it must fail.
+[Verify a CLI archive](#verify-a-downloaded-cli-archive) before installing it. To assess runtime guarantees, use the test map below to find the checks for each failure mode.
 
 ## Testing
 
@@ -265,3 +263,16 @@ with the reason.
 dead-variant check reads its own doc comment naming an example, and an
 interaction matrix reads its own detection literals as a test exercising every
 feature. So they strip comments, and the matrix skips `layering.rs`.
+
+## Verify a downloaded CLI archive
+
+Use Python 3.11+ and a trusted [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify). From a reviewed checkout, set `ARCHIVE` to the downloaded file with its original name and `REVISION` to the full commit hash from an independent release record. For Apple Silicon, run
+
+```sh
+python3 tools/release/verify-artifact.py "${ARCHIVE:?}" \
+  --revision "${REVISION:?}" --target aarch64-apple-darwin
+```
+
+Only `verified` exits zero. One signed statement must bind the archive name and SHA-256 to the repository ID, workflow, tag, commit and GitHub-hosted runner. Stop on mismatch (exit 1) or missing evidence (exit 2). The helper prints the digest without extracting the archive. Recheck it if the file may have changed.
+
+Release assets include `agentplane.cdx.json`, a CycloneDX 1.6 inventory of the root Rust lockfile including development, optional and build dependencies. It covers all targets. Python dependencies and OS packages are outside its scope. The CLI embeds its compiled Rust dependency metadata.

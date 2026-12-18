@@ -4,6 +4,24 @@ Release notes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). P
 
 `Assurance` covers changes to verification. `Known` lists shipped limitations. Entries for 0.1.0–0.9.0 were reconstructed from tags and commit history.
 
+## [0.66.0] — 2026-12-18
+
+### Added
+
+- Verify an entire run against the admitted manifest and its dedicated signing key. Both journal stores support this mode.
+- Check resolved objects and their revisions with `HandOff`. Route `report_to_operator` to a bounded local inbox.
+- Generate a CycloneDX 1.6 lockfile inventory with release assets and embed dependency metadata in CLI builds.
+
+### Security
+
+- **BREAKING** Chat Completions and Responses encode tool results as JSON with `failed` and `output` fields.
+- Reject repeated JSON keys in raw model inputs and MCP HTTP requests. Reject arguments that would hide fields from policy.
+- **BREAKING** A2A refuses denied admissions with a JSON-RPC error instead of returning a successful message.
+- Limit live policy checks to two seconds and stop the model loop when a backend reports a stale hand-off.
+- Upgrade the database and Vault test fixtures to remove the unmaintained archive library.
+- Limit the [chrono exception](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) to the reviewed 0.66.0 lock digest.
+- Check downloaded CLI archives against GitHub provenance with `tools/release/verify-artifact.py`.
+
 ## [0.65.0] — 2026-12-15
 
 ### Added

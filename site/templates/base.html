@@ -16,7 +16,6 @@
 {%- if this.extra.home | default(value=false) -%}
   {%- set head_title = "agentplane — Durable AI agent runtime for Rust and Python" -%}
 {%- elif page_title == config.title -%}
-  {#- 404, which has no page of its own to be named after. -#}
   {%- set head_title = config.title -%}
 {%- else -%}
   {%- set head_title = page_title ~ " · " ~ config.title -%}
@@ -60,7 +59,7 @@
   "codeRepository": {{ config.extra.repo | json_encode | safe }},
   "programmingLanguage": ["Rust", "Python"],
   "license": ["https://spdx.org/licenses/MIT.html", "https://spdx.org/licenses/Apache-2.0.html"],
-  "keywords": ["AI agent runtime", "MCP", "Ollama", "durable execution", "offline replay"]
+  "keywords": ["AI agent runtime", "Model Context Protocol (MCP)", "A2A", "Ollama", "durable execution", "offline replay"]
 }
 </script>
 {%- if page %}
@@ -77,7 +76,7 @@
   "url": {{ page.permalink | json_encode | safe }},
   "inLanguage": "en",
   "isPartOf": {"@type": "WebSite", "name": "agentplane", "url": {{ config.base_url | json_encode | safe }}},
-  "about": {"@type": "SoftwareSourceCode", "name": "agentplane", "programmingLanguage": "Rust"}
+  "about": {"@type": "SoftwareSourceCode", "name": "agentplane", "url": {{ config.base_url | json_encode | safe }}, "programmingLanguage": ["Rust", "Python"]}
 }
 </script>
 <script type="application/ld+json">

@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 /// Reassembles streamed chunks into one `GenerateContentResponse`.
 #[derive(Debug, Default)]
 pub(super) struct Accumulator {
+    pub(super) invalid_json: bool,
     /// Parts in arrival order, adjacent text-only ones already merged.
     parts: Vec<Value>,
     /// The role the model answered under, as it named it.
@@ -67,7 +68,10 @@ impl Accumulator {
     /// [`take_thought`](Self::take_thought), and the part itself is kept for
     /// the continuation.
     pub(super) fn push(&mut self, data: &str) -> Option<String> {
-        let chunk: Value = serde_json::from_str(data).ok()?;
+        let Ok(chunk) = crate::tools::parse_arguments(data.as_bytes()) else {
+            self.invalid_json = true;
+            return None;
+        };
         // Read before requiring a candidate: the chunk that carries only
         // `promptFeedback` (a blocked prompt) or a trailing `usageMetadata`
         // has no candidates at all, and bailing on the missing array first

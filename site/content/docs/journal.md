@@ -1,15 +1,13 @@
 +++
 title = "The journal"
-description = "An append-only, hash-chained journal with per-record signatures and a per-plane Merkle log — what it proves, and the claims it refuses to make."
+description = "Verify a hash-chained agent journal, bind signatures to a manifest and detect missing records with an independent checkpoint."
 weight = 10
 
 [extra]
 group = "How it works"
 +++
 
-The journal is the product. Recovery, audit, cost accounting and regression
-testing are all reads of one append-only structure, which is why they cannot
-disagree with each other.
+agentplane records each run in an append-only journal. Recovery, replay and audit read the same records. [Verify an agent’s signatures](#verify-one-agents-journal).
 
 ## The journal
 
@@ -345,3 +343,9 @@ evolving without rewriting history:
 3. **Upcasters are pure and total.** Same input, same output, in this process
    and in one started a year from now.
 4. Hash the wire bytes (above).
+
+## Verify one agent's journal {#verify-one-agents-journal}
+
+Use `signing_by_agent` on a redb or PostgreSQL store for a deployment of manifest-governed agents. Supply a map from the approved canonical manifest digest to a dedicated `Arc<dyn Signer>`. Keep signer material in the service. Missing registrations, blank key IDs and reused IDs fail closed. Provision distinct private keys independently. Standalone assessments and runs without a manifest require a separate store.
+
+The first record fixes the manifest for subsequent append transactions. Keep the corresponding key available through recovery. For independent verification, call `Record::verify_agent(&records, expected_digest, expected_key_id, &verifier)` starting at sequence one. Obtain both expectations from trusted deployment configuration. A valid signature from another trusted key is refused. Check the returned head against a witnessed checkpoint to detect a missing suffix. Plane signing and unsigned development stores do not provide this per-agent guarantee.

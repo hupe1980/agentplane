@@ -2058,3 +2058,36 @@ async fn a_compensation_the_policy_refuses_quarantines_instead_of_running() {
         "the refused undo is not on the record"
     );
 }
+
+#[tokio::test]
+async fn broken_and_late_guards_cannot_dispatch() {
+    #[derive(Debug)]
+    struct Broken(bool);
+    impl PolicyEngine for Broken {
+        fn bundle(&self) -> PolicyBundleIdentity {
+            test_bundle(b"broken")
+        }
+        fn authorize(&self, request: &PolicyRequest<'_>) -> PolicyDecision {
+            if request.action == ACTION_PERFORM {
+                if !self.0 {
+                    return PolicyDecision::malformed("bad rule");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2200));
+            }
+            PolicyDecision::Permit
+        }
+    }
+    for late in [false, true] {
+        let world: World = Arc::default();
+        let store = db();
+        let rt = runtime(&store, &world, Some(Arc::new(Broken(late))));
+        let out = rt
+            .start("pay", Tainted::trusted(json!({})))
+            .run()
+            .await
+            .unwrap();
+        assert!(matches!(out.status, RunStatus::Failed(_)));
+        assert!(world.lock().unwrap().is_empty());
+        assert!(store.read(out.run_id,1).await.unwrap().iter().any(|r| matches!(r.kind(),RecordKind::PolicyDenied{reason,..} if reason.contains(if late {"timed out"} else {"bad rule"}))));
+    }
+}

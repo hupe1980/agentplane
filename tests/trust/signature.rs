@@ -2230,3 +2230,75 @@ fn a_small_order_key_is_not_trusted() {
         "an ordinary key was refused"
     );
 }
+
+#[tokio::test]
+async fn another_trusted_agent_cannot_sign_this_run() {
+    use agentplane::core::{Label, RunId, Signer};
+    use agentplane::journal::{AgentIdentity, Append, RecordKind};
+    let a = signer("a", PLANE_A);
+    let b = signer("b", PLANE_B);
+    let verifier = Ed25519Verifier::new()
+        .trust("a", &a.verifying_key())
+        .unwrap()
+        .trust("b", &b.verifying_key())
+        .unwrap();
+    let digest = Digest::of(b"manifest-a");
+    let store = RedbStore::open_in_memory()
+        .unwrap()
+        .signing_by_agent(
+            [
+                (digest, a as Arc<dyn Signer>),
+                (Digest::of(b"manifest-b"), b.clone() as Arc<dyn Signer>),
+            ]
+            .into(),
+        )
+        .unwrap();
+    let run = RunId::generate();
+    let lease = store
+        .acquire(run, "test", std::time::Duration::from_secs(60))
+        .await
+        .unwrap();
+    let admission = RecordKind::RunAdmitted {
+        capability: "demo".into(),
+        governed_by: Some(Box::new(AgentIdentity {
+            name: "a".into(),
+            version: "1".into(),
+            digest,
+            publisher: None,
+        })),
+        input_label: Label::trusted(),
+        input_field_labels: std::collections::BTreeMap::new(),
+        input: json!({}),
+        policy_bundle: None,
+        canon: agentplane::core::canon::VERSION,
+        idempotency_key: None,
+        admitted_by: None,
+        served_unchained: false,
+        plane_chain: false,
+    };
+    store
+        .append(lease.epoch, vec![Append::new(run, admission)])
+        .await
+        .unwrap();
+    store
+        .append(
+            lease.epoch,
+            vec![Append::new(
+                run,
+                RecordKind::Note {
+                    text: "test".into(),
+                },
+            )],
+        )
+        .await
+        .unwrap();
+    let mut records = store.read(run, 1).await.unwrap();
+    Record::verify_agent(&records, digest, "a", &verifier).unwrap();
+    assert!(Record::verify_agent(&records, Digest::of(b"manifest-b"), "a", &verifier).is_err());
+    records[1] =
+        Record::seal_signed(records[1].body.clone(), records[0].hash, Some(b.as_ref())).unwrap();
+    Record::verify_signed(&records, Digest::ZERO, &verifier, true).unwrap();
+    assert!(Record::verify_agent(&records, digest, "a", &verifier).is_err());
+    records[1].signature = None;
+    assert!(Record::verify_agent(&records, digest, "a", &verifier).is_err());
+}

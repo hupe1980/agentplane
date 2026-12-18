@@ -35,11 +35,23 @@ struct ToolBlock {
     name: String,
     /// Fragments of the argument object, in arrival order.
     json: String,
+    decoded: std::sync::OnceLock<Result<Value, String>>,
+}
+
+impl ToolBlock {
+    fn input(&self) -> Result<Value, String> {
+        self.decoded
+            .get_or_init(|| {
+                crate::tools::parse_arguments(self.json.as_bytes()).map_err(|e| e.to_string())
+            })
+            .clone()
+    }
 }
 
 /// A message being rebuilt from events.
 #[derive(Debug, Default)]
 pub struct Accumulator {
+    pub(super) invalid_json: bool,
     text: String,
     /// Complete provider-native content blocks, in their original order.
     ///
@@ -164,7 +176,7 @@ impl Accumulator {
     #[must_use]
     pub fn forced_tool_input(&self) -> Option<Value> {
         let index = self.tool_index?;
-        serde_json::from_str(&self.tools.get(&index)?.json).ok()
+        self.tools.get(&index)?.input().ok()
     }
 
     /// Tool calls the model asked for, excluding this crate's forced one.
@@ -188,7 +200,7 @@ impl Accumulator {
                 let arguments = if block.json.is_empty() {
                     serde_json::Value::Object(serde_json::Map::new())
                 } else {
-                    serde_json::from_str(&block.json).map_err(|error| {
+                    block.input().map_err(|error| {
                         format!(
                             "Anthropic tool_use '{}' arguments did not form JSON: {error}",
                             block.id
@@ -214,7 +226,7 @@ impl Accumulator {
                     let mut block = block.clone();
                     if block.get("type").and_then(Value::as_str) == Some("tool_use")
                         && let Some(tool) = self.tools.get(index)
-                        && let Ok(input) = serde_json::from_str::<Value>(&tool.json)
+                        && let Ok(input) = tool.input()
                     {
                         block["input"] = input;
                     }
@@ -234,10 +246,8 @@ impl Accumulator {
     /// assembled from — a second, weaker parse at the call site is how an
     /// observer and the journal end up describing two different streams.
     pub fn event(&mut self, name: &str, data: &str) -> Option<super::ModelStreamEvent> {
-        let Ok(value) = serde_json::from_str::<Value>(data) else {
-            // A single malformed event must not lose the answer. If it mattered,
-            // the absence shows up as missing text or a missing stop reason,
-            // both of which the caller already reports.
+        let Ok(value) = crate::tools::parse_arguments(data.as_bytes()) else {
+            self.invalid_json |= data.trim() != "[DONE]";
             return None;
         };
         // The SSE `event:` name and the JSON `type` always agree; prefer the
@@ -294,6 +304,7 @@ impl Accumulator {
                             id: str_of("id"),
                             name,
                             json: String::new(),
+                            decoded: std::sync::OnceLock::new(),
                         },
                     );
                 }
@@ -359,6 +370,7 @@ impl Accumulator {
                     && let Some(p) = delta.get("partial_json").and_then(Value::as_str)
                     && let Some(block) = self.tools.get_mut(&index)
                 {
+                    block.decoded.take();
                     block.json.push_str(p);
                 }
             }

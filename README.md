@@ -15,7 +15,7 @@ From the repository root, run the summariser with its deterministic example prov
 cargo run --features cli -- run examples/summariser.yaml --input '{"ticket": "printer on fire"}'
 ```
 
-For Python, run `python -m pip install ./python` from this checkout with CPython 3.10+ and Rust installed. Load the manifest with `Agent.from_file()`, execute it with `agent.run()` and verify the journal with `agent.replay()`. [Python guide](https://hupe1980.github.io/agentplane/docs/python/)
+For Python 3.10+, run `python -m pip install pyagentplane`. [Run and replay a Python agent](https://hupe1980.github.io/agentplane/docs/python/).
 
 To embed the runtime in Rust, run these examples. The first defines and replays one skill. The second demonstrates crash recovery and reports where an edited workflow diverges from its recorded history.
 
@@ -24,7 +24,7 @@ cargo run --example hello_skill
 cargo run --example durable_pipeline
 ```
 
-Start a skill by the capability it provides. A misspelling produces this diagnostic.
+Start a skill by capability name. A typo produces this diagnostic.
 
 ```text
 Error: no skill provides capability 'demo.greeet' — this plane provides:
@@ -58,6 +58,12 @@ The example pins `reviewed_authority: read`. At startup the CLI requires exactly
 For HTTP, build with `cli,mcp-http` and use `--mcp tickets=https://tickets.internal/mcp`. To host an agent for other frameworks, `agentplane serve` exposes an authenticated A2A endpoint and optional MCP and operator listeners. [Framework quickstarts](https://hupe1980.github.io/agentplane/docs/interop/)
 
 Try the support-ticket walkthrough to see one permitted creation, a Cedar policy refusal and a queue refused by the manifest. The same example runs through OpenAI Agents SDK and LangGraph. [Create a governed ticket](https://hupe1980.github.io/agentplane/docs/getting-started/#zero-to-governed)
+
+## Guard a backend operation
+
+Use `tools::parse_arguments` on raw JSON, then check every record the backend resolves with `tools::gateway::HandOff`. A changed revision stops the model loop. Route and grant `report_to_operator` to queue a message for an operator. [Tool checks and operator inbox](https://hupe1980.github.io/agentplane/docs/security/#governing-a-tool-call)
+
+For manifest-governed runs, configure `signing_by_agent` and verify the journal against the expected manifest digest and key ID. [Journal verification](https://hupe1980.github.io/agentplane/docs/journal/#verify-one-agents-journal) · [Report a vulnerability](https://github.com/hupe1980/agentplane/blob/main/SECURITY.md)
 
 ## Documentation
 

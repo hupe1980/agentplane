@@ -11,13 +11,15 @@ group = "Start here"
 
 ## Run and replay
 
-From the repository root, install the bindings into a virtual environment using a standard CPython 3.10+ build and the Rust toolchain.
+Use CPython 3.10+ and run the example from the repository root so it can load the sample manifest.
 
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install ./python
+python -m pip install pyagentplane
 ```
+
+For a source build, install Rust and use `python -m pip install ./python` instead.
 
 ```python
 from pathlib import Path

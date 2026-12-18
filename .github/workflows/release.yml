@@ -36,6 +36,11 @@ jobs:
           [ "$tag" = "$crate" ] || { echo "::error::tag v$tag != Cargo.toml $crate"; exit 1; }
 
       - uses: taiki-e/install-action@cargo-audit
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
+      - name: Check dependency sources and advisories with cargo deny
+        run: python3 tools/release/audit.py --deny
       - name: Audit the tagged dependencies
         run: |
           tools/release/check-lock.sh "$GITHUB_SHA"
@@ -114,8 +119,11 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: extractions/setup-just@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-auditable@0.7.7
       - name: Build
-        run: cargo build --release --locked --bin agentplane --target "$TARGET" --features "$(just --evaluate FULL_FEATURES)"
+        run: cargo auditable build --release --locked --bin agentplane --target "$TARGET" --features "$(just --evaluate FULL_FEATURES)"
       - name: Archive
         run: |
           version=${GITHUB_REF_NAME#v}
@@ -154,7 +162,8 @@ jobs:
       - uses: actions/attest-build-provenance@v2
         with:
           subject-path: dist/*.tar.gz
-      - run: gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.sha256 dist/SHA256SUMS --clobber
+      - run: python3 tools/release/inventory.py > dist/agentplane.cdx.json
+      - run: gh release upload "$GITHUB_REF_NAME" dist/agentplane.cdx.json dist/*.tar.gz dist/*.sha256 dist/SHA256SUMS --clobber
         env:
           GH_TOKEN: ${{ github.token }}
       - uses: actions/upload-artifact@v4

@@ -1818,12 +1818,17 @@ impl ToolExchange {
         }
     }
 
+    #[cfg(feature = "providers")]
+    fn wire_result(&self) -> String {
+        serde_json::json!({"failed":self.failed,"output":self.output}).to_string()
+    }
+
     /// A tool that failed, with what to tell the model.
     #[must_use]
     pub fn failed(call: ToolCall, detail: impl Into<String>) -> Self {
         Self {
             call,
-            output: Value::String(detail.into()),
+            output: Value::String(format!("The goal was not reached. {}", detail.into())),
             failed: true,
         }
     }

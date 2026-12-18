@@ -925,11 +925,12 @@ impl Gemini {
         let body = crate::netguard::intake::read(response, crate::netguard::intake::ANSWER)
             .await
             .map_err(|e| super::wire::classify_intake(model, Usage::default(), &e))?;
-        let parsed: Value = serde_json::from_slice(&body).map_err(|e| ModelError::Unusable {
-            model: model.clone(),
-            usage: Usage::default(),
-            detail: format!("the response did not parse: {e}"),
-        })?;
+        let parsed: Value =
+            crate::tools::parse_arguments(&body).map_err(|e| ModelError::Unusable {
+                model: model.clone(),
+                usage: Usage::default(),
+                detail: format!("the response did not parse: {e}"),
+            })?;
         self.interpret(&parsed, model, schema)
     }
 
@@ -994,6 +995,13 @@ impl Gemini {
                         observer.event(crate::core::Tainted::with_label(delta, label.clone()));
                     }
                 }
+            }
+            if acc.invalid_json {
+                return Err(ModelError::Unusable {
+                    model: model.clone(),
+                    usage: Usage::default(),
+                    detail: "malformed or ambiguous JSON stream event".into(),
+                });
             }
         }
         if !acc.done() {
@@ -1327,4 +1335,19 @@ mod prompt_tests {
             json!([{ "role": "user", "parts": [{ "text": "hi" }] }])
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_failed_function_response_carries_an_error() {
+    let call = super::ToolCall {
+        id: "1".into(),
+        name: "read".into(),
+        arguments: json!({}),
+    };
+    let turn = Gemini::user_turn(&[super::ToolExchange::failed(call, "refused")], &[]);
+    assert_eq!(
+        turn["parts"][0]["functionResponse"]["response"],
+        json!({"error":"The goal was not reached. refused"})
+    );
 }

@@ -28,7 +28,7 @@ For feature work, use Spec Kit with the Codex integration and ThreatSpec. The co
 
 ```sh
 specify init --here --integration codex
-specify extension add threatspec --from https://github.com/hupe1980/spec-kit-threatspec/archive/refs/tags/v0.4.3.zip
+specify extension add threatspec --from https://github.com/hupe1980/spec-kit-threatspec/archive/refs/tags/v0.5.0.zip
 ```
 
 On an initialized checkout, use `specify integration install codex` and `specify integration use codex` to activate Codex. The local planning artifacts are gitignored. Run Spec Kit Analyze after generating tasks and ThreatSpec convergence against the implementation. [Spec Kit](https://github.com/github/spec-kit) · [ThreatSpec](https://github.com/hupe1980/spec-kit-threatspec)
@@ -125,6 +125,10 @@ signature *spans*, not `fn` lines, so a parameter on a line of its own is seen.
 
 **Changelog.** Add user-visible changes under the candidate version in `CHANGELOG.md`. For a breaking change, state what users need to do.
 
+## Dependency review
+
+Run `just audit` and `python3 tools/release/audit.py --deny` to apply the same reviewed lockfile policy as CI. A changed digest or version expires the exception. Plain `cargo deny check advisories` shows the unfiltered result. Generate the release inventory with `python3 tools/release/inventory.py`. It includes all packages in the root lockfile, including development, optional and build dependencies. It excludes Python and OS dependencies. CLI binary metadata describes the compiled graph.
+
 ## 📦 Releases
 
 Tag a commit with `v<version>` after `just ci-full` passes. The release workflow publishes the crate, CLI archives, Homebrew formula, signed images and Python distributions. Both registries trust `hupe1980/agentplane` and `release.yml`. The crate uses the tag-restricted `crates-io` environment and Python uses `pypi`.
@@ -206,7 +210,7 @@ dependencies, enforced by a test), is in
 mechanism does not do what the docs say. Include what you expected, from which
 document, and what happened. If a mutation survives that shouldn't, say which.
 
-**A security issue** should not go in a public issue. The threat model, including
+**Report security issues privately** using [SECURITY.md](SECURITY.md). The threat model, including
 what is deliberately *not* covered, is in [security](site/content/docs/security.md#what-is-not-covered)
 — please check there first, since several gaps are known and recorded rather than
 undiscovered.

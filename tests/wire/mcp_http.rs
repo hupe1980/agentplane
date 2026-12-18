@@ -947,6 +947,11 @@ async fn the_shipped_call_reports_each_refusal_as_a_tool_error() {
         let reply = host.call_tool(call).await.expect("MCP reply");
         assert_eq!(reply.is_error.unwrap_or(false), refused, "{reply:?}");
         if refused {
+            assert!(
+                serde_json::to_string(&reply)
+                    .unwrap()
+                    .contains("The goal was not reached.")
+            );
             assert!(recorder.calls.lock().unwrap().is_empty(), "{arguments}");
         } else {
             assert_eq!(reply.structured_content.as_ref(), Some(&receipt));
@@ -1216,4 +1221,16 @@ async fn one_key_sent_to_two_tools_is_two_calls() {
         "the second tool's answer is not its own run's: {answer:?}"
     );
     client.cancel().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn repeated_mcp_arguments_are_rejected_before_admission() {
+    let plane = auditor_plane(Except(&[]));
+    let service = http(&plane, AUDITOR);
+    let response=service.router().oneshot(Request::post("/mcp")
+        .header("host","127.0.0.1:8081").header("authorization",format!("Bearer {EVE}"))
+        .header("content-type","application/json").header("accept","application/json, text/event-stream")
+        .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"audit","arguments":{"id":1,"id":2}}}"#)).unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(runs(&plane).await, [] as [agentplane::core::RunId; 0]);
 }
