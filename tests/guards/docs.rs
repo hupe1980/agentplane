@@ -3031,6 +3031,7 @@ fn every_recipe_ci_runs_is_in_the_local_gate() {
             "dev-page-smoke",
             "needs a Chromium; in `ci-full` and its own job",
         ),
+        ("docker-smoke", "needs Docker; its own job and the release"),
         (
             "agui-smoke",
             "needs Node and npm; in `ci-full` and its own job",

@@ -302,7 +302,7 @@ agui-smoke:
 # that caught `open_in_memory` needing a writable temp directory, which every
 # in-repo test missed because they all run on a writable filesystem.
 #
-# Needs Docker; not in `ci` for that reason. The release workflow runs it.
+# Needs Docker; not in `ci` for that reason. Pull requests and releases run it.
 #
 # the container image: builds it, then proves it does what it exists for
 docker-smoke features="cli":
