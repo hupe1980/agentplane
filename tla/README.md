@@ -1,23 +1,23 @@
 # Formal specifications
 
-TLC checks each model against the invariants and temporal properties in its paired `.cfg`. These are bounded models of the runtime protocols. Rust integration tests exercise the implementation.
+Each TLA+ model describes a runtime protocol. TLC explores the states allowed by its `.cfg` file and checks the listed invariants and temporal properties. The results apply to those bounds and assumptions. [Rust integration tests](../tests/) exercise the implementation.
 
 | Spec | Question it answers |
 |---|---|
-| [`EffectProtocol.tla`](EffectProtocol.tla) | Can a crash — anywhere — cause an effect to be performed twice, or to happen with no durable trace? |
-| [`RetrySafety.tla`](RetrySafety.tla) | When a call fails without saying whether it landed, is repeating it ever safe — and does asking the provider help? |
-| [`Saga.tla`](Saga.tla) | When a step fails, what may be undone — and what must be left exactly where it is? |
-| [`EffectGroup.tla`](EffectGroup.tla) | Below a step: when several calls must take together, what may be held until the group is certain, what commits *with* the journal, and what can no longer be taken back? |
-| [`Fencing.tla`](Fencing.tla) | Can a paused instance wake up after its run was taken over and still land a write? |
-| [`Authorization.tla`](Authorization.tla) | Can a replay re-open a decision policy already made, and is a refusal always on the record? |
-| [`Delegation.tla`](Delegation.tla) | Can authority grow as it is passed on, and is a chain read from storage trusted or re-checked? |
-| [`Quota.tla`](Quota.tla) | Can a period's admitted work settle past its ceiling — through suspended holds, crashes, recovery, a period boundary mid-pass or a resume in a later period — and does one tenant's ceiling ever refuse another's work? |
-| [`RateWindow.tla`](RateWindow.tla) | Does a rate ceiling hold over every window ending now, with a retry spending once and two runs' identical calls each spending? |
-| [`SinkGate.tla`](SinkGate.tla) | Is every value judged where it is sent live — a resume's live tail included — and is a recorded verdict read back on replay rather than judged again under an edited configuration? |
-| [`KeyLifecycle.tla`](KeyLifecycle.tla) | Is an outage ever reported as an erasure, does a rotation drop a version still admitted, and can a destroyed scope be written into again? |
-| [`Delivery.tla`](Delivery.tla) | Is each inbound message journaled once, by the one wait that took it — through crashes between store and match, a run concluding first, a second turn on one key, and a message sent to one run by name — and is a timer's wake recorded at most once? |
-| [`TaskDelivery.tla`](TaskDelivery.tla) | Does a human task's answer reach its run at most once, never after its conclusion, and is a decider told the truth when the run concluded first? |
-| [`Equivocation.tla`](Equivocation.tla) | An operator shows two histories of one log. Which reader still sees it — and which way of combining several witnesses' answers stops seeing it? |
+| [`EffectProtocol.tla`](EffectProtocol.tla) | Can a crash cause a second dispatch or leave an external action without a durable trace? |
+| [`RetrySafety.tla`](RetrySafety.tla) | Which failures allow a retry, and when must the provider reconcile an unknown outcome? |
+| [`Saga.tla`](Saga.tla) | Which completed steps may be reversed after a later failure? |
+| [`EffectGroup.tla`](EffectGroup.tla) | Which group members can be deferred, committed atomically or reversed? |
+| [`Fencing.tla`](Fencing.tla) | Can an earlier owner write after another worker takes over? |
+| [`Authorization.tla`](Authorization.tla) | Does replay preserve prior policy decisions, including refusals? |
+| [`Delegation.tla`](Delegation.tla) | Can delegated authority grow, and are stored chains checked again? |
+| [`Quota.tla`](Quota.tla) | Do per-tenant ceilings hold across suspensions, crashes and period boundaries? |
+| [`RateWindow.tla`](RateWindow.tla) | Does each sliding window charge distinct calls while counting retries once? |
+| [`SinkGate.tla`](SinkGate.tla) | Are live outbound values checked and recorded decisions reused on replay? |
+| [`KeyLifecycle.tla`](KeyLifecycle.tla) | Can an outage look like erasure, or can a destroyed scope accept new data? |
+| [`Delivery.tla`](Delivery.tla) | Can competing waits consume a message twice or a timer wake the same run twice? |
+| [`TaskDelivery.tla`](TaskDelivery.tla) | Can a human decision reach a run twice or arrive after the run ends? |
+| [`Equivocation.tla`](Equivocation.tla) | Which combinations of independent witnesses detect conflicting histories? |
 
 ## Run the checks
 

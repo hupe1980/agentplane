@@ -215,6 +215,41 @@ pub enum BuildError {
         remedy: &'static str,
     },
 
+    /// An agent declares a conversation on a plane that cannot wait for one.
+    #[error(
+        "agent '{agent}' declares `spec.conversation`, so its runs wait for the next message or \
+         for their idle time, whichever is first — but this plane has no {missing}. Wire it \
+         with `RuntimeBuilder::{remedy}(..)`"
+    )]
+    ConversationUnreachable {
+        agent: String,
+        missing: &'static str,
+        remedy: &'static str,
+    },
+
+    /// An agent declares a trigger on a plane that cannot start it once.
+    #[error(
+        "agent '{agent}' declares `spec.triggers`, so an event starts it once, in a case of its \
+         own, under a rate limit — but this plane has no {missing}. Wire it with \
+         `RuntimeBuilder::{remedy}(..)`"
+    )]
+    TriggerUnreachable {
+        agent: String,
+        missing: &'static str,
+        remedy: &'static str,
+    },
+
+    /// Two agents would start for one event.
+    #[error(
+        "agents '{first}' and '{second}' both answer the event '{event}' from the same sender, \
+         and one event starts one run — give each its own `event`, or its own `from`"
+    )]
+    TriggerOverlap {
+        first: String,
+        second: String,
+        event: String,
+    },
+
     /// An agent reads or writes memories on a plane that has nowhere to keep
     /// them.
     ///
@@ -440,6 +475,19 @@ pub enum BuildError {
     ToolDrift {
         agent: String,
         problems: Vec<String>,
+    },
+
+    /// A grant pins `reviewed_authority` and nothing verified it.
+    #[error(
+        "agent '{agent}' pins `reviewed_authority` on '{tool}' and it is not verified: \
+         {problem}. Give the build the server's own listing with \
+         `RuntimeBuilder::tool_listing(name, client.discover().await?)`; a peer publishes \
+         none, so drop the pin there"
+    )]
+    AuthorityUnverified {
+        agent: String,
+        tool: String,
+        problem: crate::tools::ReviewProblem,
     },
 
     /// Two agents grant one tool and declare it differently.

@@ -289,6 +289,8 @@ pub struct Inclusion {
 pub struct Cancellation {
     pub actor: crate::core::Operator,
     pub reason: String,
+    /// Whether the finished work is taken back or kept.
+    pub mode: crate::core::StopMode,
 }
 
 /// Append-only, hash-chained run history.
@@ -1068,17 +1070,13 @@ pub trait JournalStore: Send + Sync + Debug {
     /// the hash chain without letting an unfenced writer append to it.
     ///
     /// Idempotent: returns `false` if a request was already recorded, so a
-    /// retried or duplicated call does not overwrite the original asker.
+    /// retried or duplicated call overwrites neither the original asker nor
+    /// the mode they chose. Actor, reason and mode are one write.
     ///
     /// # Errors
     ///
     /// If the store is unreachable.
-    async fn request_cancel(
-        &self,
-        run: RunId,
-        actor: &crate::core::Operator,
-        reason: &str,
-    ) -> Result<bool, StoreError>;
+    async fn request_cancel(&self, run: RunId, stop: &Cancellation) -> Result<bool, StoreError>;
 
     /// The pending stop request for a run, if one was made.
     ///

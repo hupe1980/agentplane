@@ -1,16 +1,7 @@
-//! Cases, correlation, and deadlines.
-//!
-//! A run is one goal, one lifetime. A business process is not: it spans days,
-//! many inbound messages, and several runs — and something has to know they all
-//! belong together, and what is owed by when.
+//! Case correlation and deadlines across multiple runs.
 
-// Tests sit outside the deterministic zone: they drive the runtime rather than
-// run inside it, so reading a clock here is the harness establishing "now",
-// not a step smuggling non-determinism past the journal.
+// The test harness sets the reference time outside the replayable skill.
 #![allow(clippy::disallowed_methods)]
-// These exercise the runtime end to end, which needs a store. Gated so
-// `--no-default-features` still builds and tests cleanly: an embedder who
-// brings their own backend must not be forced to compile SQLite.
 #![cfg(feature = "redb")]
 
 use std::sync::Arc;
@@ -231,6 +222,62 @@ async fn the_case_binding_is_journaled() {
         records.iter().all(|r| r.body.case == case),
         "all records in a case-bound run must carry the case id"
     );
+}
+
+/// **A binding records every key the case answers to**, those it just learned
+/// included, and keys naming two matters admit nothing.
+#[tokio::test]
+async fn a_binding_journals_the_keys_the_case_learned() {
+    let store = Arc::new(RedbStore::open_in_memory().unwrap());
+    let rt = runtime_with_cases(&store);
+    let run = |keys: Vec<agentplane::core::CorrelationKey>| {
+        let rt = Arc::clone(&rt);
+        async move {
+            rt.start("accumulates", Tainted::trusted(json!(1)))
+                .terms(RunTerms::default().correlated("matter", &keys))
+                .run()
+                .await
+        }
+    };
+    let (order, invoice, meter) = (
+        key("order", "O-1"),
+        key("invoice", "I-1"),
+        key("meter", "M-1"),
+    );
+    run(vec![order.clone()]).await.unwrap();
+    let joined = run(vec![order.clone(), invoice.clone(), order.clone()])
+        .await
+        .unwrap();
+    let records = store.read(joined.run_id, 1).await.unwrap();
+    let bound = records.iter().find_map(|r| match r.kind() {
+        RecordKind::CaseBound {
+            opened,
+            correlation,
+            ..
+        } => Some((*opened, correlation.clone())),
+        _ => None,
+    });
+    assert_eq!(bound, Some((false, vec![invoice.clone(), order.clone()])));
+    let later = run(vec![invoice.clone()]).await.unwrap();
+    assert_eq!(
+        store.read(later.run_id, 1).await.unwrap()[0].body.case,
+        records[0].body.case,
+        "the key the case learned names another matter"
+    );
+
+    run(vec![meter.clone()]).await.unwrap();
+    let before = store.runs_by_id(None, 50).await.unwrap();
+    let refused = run(vec![meter, invoice]).await;
+    assert!(
+        matches!(
+            refused,
+            Err(agentplane::core::RuntimeError::Store(
+                agentplane::core::StoreError::CorrelationConflict { .. }
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(store.runs_by_id(None, 50).await.unwrap(), before);
 }
 
 /// Different keys are different matters.
@@ -1752,10 +1799,10 @@ impl CaseStore for InstrumentedCases {
     }
     async fn holds(
         &self,
-        after: Option<agentplane::core::CaseId>,
+        after: Option<agentplane::case::HeldCase>,
         limit: usize,
     ) -> Result<
-        Vec<(agentplane::core::CaseId, agentplane::core::LegalHold)>,
+        Vec<(agentplane::case::HeldCase, agentplane::core::LegalHold)>,
         agentplane::core::StoreError,
     > {
         self.inner.holds(after, limit).await
@@ -1792,8 +1839,11 @@ impl CaseStore for InstrumentedCases {
         case: &agentplane::core::Case,
         deadlines: &[agentplane::core::Deadline],
         blobs: &[Digest],
+        unnoted: &[String],
     ) -> Result<(), agentplane::core::StoreError> {
-        self.inner.import_case(case, deadlines, blobs).await
+        self.inner
+            .import_case(case, deadlines, blobs, unnoted)
+            .await
     }
     async fn attach_run(
         &self,
@@ -2405,9 +2455,8 @@ impl Skill for Answers {
 }
 
 /// Admit a correlated run whose process dies inside `attach_run`, let its
-/// lease lapse, and sweep. Returns the case's runs and the runs with a
-/// journal.
-async fn crash_in_attach(when: u8) -> (Vec<agentplane::RunId>, Vec<agentplane::RunId>) {
+/// lease lapse, and sweep. `settled` closes the case before the sweep.
+async fn crash_then_sweep(when: u8, settled: bool) -> (Arc<RedbStore>, agentplane::core::CaseId) {
     use std::time::Duration;
 
     let store = Arc::new(RedbStore::open_in_memory().unwrap());
@@ -2437,16 +2486,24 @@ async fn crash_in_attach(when: u8) -> (Vec<agentplane::RunId>, Vec<agentplane::R
         })
     };
     assert!(admitting.await.is_err(), "the admission was meant to die");
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    rt.sweep(Timestamp::now_utc(), Duration::from_secs(3600))
-        .await
-        .unwrap();
-
     let case = store
         .correlate(&[key("matter", "M-1")])
         .await
         .unwrap()
         .expect("the case was opened");
+    if settled {
+        store.close(case).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    rt.sweep(Timestamp::now_utc(), Duration::from_secs(3600))
+        .await
+        .unwrap();
+    (store, case)
+}
+
+/// The case's runs after such a crash, and those of them with a journal.
+async fn crash_in_attach(when: u8) -> (Vec<agentplane::RunId>, Vec<agentplane::RunId>) {
+    let (store, case) = crash_then_sweep(when, false).await;
     let listed = store.case(case).await.unwrap().expect("the case").runs;
     let mut journaled = Vec::new();
     for run in &listed {
@@ -2484,6 +2541,33 @@ async fn a_crash_before_attaching_is_attached_by_the_recovery() {
     let (listed, journaled) = crash_in_attach(CRASH_BEFORE_ATTACH).await;
     assert_eq!(listed.len(), 1, "the recovered run is not on its case");
     assert_eq!(listed, journaled);
+}
+
+/// **A run whose matter closed before it was attached is quarantined.**
+///
+/// The case takes no run again, so an error here would send the recovery back
+/// to the same refusal every tick. A quarantine is listed, and a person answers
+/// it.
+#[tokio::test]
+async fn a_run_whose_case_closed_before_attaching_is_quarantined() {
+    let (store, case) = crash_then_sweep(CRASH_BEFORE_ATTACH, true).await;
+    let journal = store as Arc<dyn JournalStore>;
+    // The sweep writes a run of its own beside the one bound to the case.
+    let mut records = Vec::new();
+    for run in journal.runs_by_id(None, 10).await.unwrap() {
+        let read = journal.read(run, 1).await.unwrap();
+        if read.iter().any(|r| r.body.case == Some(case)) {
+            records = read;
+        }
+    }
+    assert!(
+        matches!(
+            records.last().map(agentplane::journal::Record::kind),
+            Some(agentplane::journal::RecordKind::RunConcluded { outcome, .. })
+                if outcome == "quarantined"
+        ),
+        "the recovery left the run open to be refused again"
+    );
 }
 
 /// **A run whose registration failed is concluded over the head it sits on.**

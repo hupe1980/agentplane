@@ -560,10 +560,9 @@ impl JournalStore for RefusesAppends {
     async fn request_cancel(
         &self,
         run: RunId,
-        actor: &agentplane::core::Operator,
-        reason: &str,
+        stop: &agentplane::journal::Cancellation,
     ) -> Result<bool, StoreError> {
-        self.inner.request_cancel(run, actor, reason).await
+        self.inner.request_cancel(run, stop).await
     }
     async fn cancellation(
         &self,
@@ -981,6 +980,7 @@ async fn only_a_concluded_run_is_assessed() {
                     admitted_by: None,
                     served_unchained: false,
                     plane_chain: false,
+                    conversation: None,
                 },
             )],
         )

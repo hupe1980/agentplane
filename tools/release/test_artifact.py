@@ -51,6 +51,18 @@ class ArchiveTests(unittest.TestCase):
                                                self.claim(self.cert, renamed))[0], "rejected")
         self.assertNotEqual(self.check_claims(self.claim({}, self.subject), self.claim(self.cert, {}))[0], "verified")
 
+    def test_tampering_is_told_from_an_outage(self):
+        def decide(*answers):
+            runs = [subprocess.CompletedProcess([], code, out) for code, out in answers]
+            with patch("subprocess.run", side_effect=runs):
+                return verify(self.archive, SHA, TARGET)
+
+        attested = (0, json.dumps({"attestations": [{}]}))
+        self.assertEqual(decide((1, ""), (0, '{"attestations": []}')), ("rejected", "digest-not-attested"))
+        self.assertEqual(decide((1, ""), attested, (0, "")), ("rejected", "origin-mismatch"))
+        self.assertEqual(decide((1, ""), attested, (1, ""))[0], "unavailable")
+        self.assertEqual(decide((4, ""), (4, ""))[0], "unavailable")
+
     def test_unavailable_provenance_never_installs(self):
         with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("gh", 60)) as run:
             self.assertEqual(verify(self.archive.with_name("$(exit 1)"), SHA, TARGET)[0], "rejected")

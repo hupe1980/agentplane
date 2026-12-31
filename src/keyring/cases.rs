@@ -19,7 +19,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::Value;
 
-use crate::case::{CaseStore, Correlation};
+use crate::case::{CaseStore, Correlation, HeldCase};
 use crate::core::{
     Case, CaseId, CaseStatus, CaseVersion, CorrelationKey, Deadline, DeadlineState, Digest,
     LegalHold, RunId, StoreError, TenantId, Timestamp,
@@ -273,8 +273,11 @@ impl CaseStore for SealedCases {
         case: &Case,
         deadlines: &[crate::core::Deadline],
         blobs: &[crate::core::Digest],
+        unnoted: &[String],
     ) -> Result<(), StoreError> {
-        self.inner.import_case(case, deadlines, blobs).await
+        self.inner
+            .import_case(case, deadlines, blobs, unnoted)
+            .await
     }
 
     async fn attach_run(&self, case: CaseId, run: RunId) -> Result<(), StoreError> {
@@ -347,9 +350,9 @@ impl CaseStore for SealedCases {
 
     async fn holds(
         &self,
-        after: Option<CaseId>,
+        after: Option<HeldCase>,
         limit: usize,
-    ) -> Result<Vec<(CaseId, LegalHold)>, StoreError> {
+    ) -> Result<Vec<(HeldCase, LegalHold)>, StoreError> {
         self.inner.holds(after, limit).await
     }
 

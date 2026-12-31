@@ -282,6 +282,32 @@ impl EventStore for SealedEvents {
         }
     }
 
+    async fn claim_start(&self, source: &str, id: &str, at: Timestamp) -> Result<bool, StoreError> {
+        self.inner.claim_start(source, id, at).await
+    }
+
+    async fn conclude_start(
+        &self,
+        source: &str,
+        id: &str,
+        run: Option<RunId>,
+    ) -> Result<(), StoreError> {
+        self.inner.conclude_start(source, id, run).await
+    }
+
+    async fn pending_starts(&self, limit: usize) -> Result<Vec<BufferedEvent>, StoreError> {
+        // One whose key was destroyed starts nothing: what the run would read
+        // is not what the sender sent.
+        let mut opened = Vec::new();
+        for mut pending in self.inner.pending_starts(limit).await? {
+            if let Some(payload) = self.payload(&pending.event).await? {
+                pending.event.payload = payload;
+                opened.push(pending);
+            }
+        }
+        Ok(opened)
+    }
+
     async fn subscribe(&self, sub: &Subscription, at: Timestamp) -> Result<(), StoreError> {
         self.inner.subscribe(sub, at).await
     }
@@ -635,6 +661,25 @@ mod aad_tests {
             at: Timestamp,
         ) -> Result<TargetedDelivery, StoreError> {
             self.0.deliver_to(run, e, at).await
+        }
+        async fn claim_start(
+            &self,
+            source: &str,
+            id: &str,
+            at: Timestamp,
+        ) -> Result<bool, StoreError> {
+            self.0.claim_start(source, id, at).await
+        }
+        async fn conclude_start(
+            &self,
+            source: &str,
+            id: &str,
+            run: Option<RunId>,
+        ) -> Result<(), StoreError> {
+            self.0.conclude_start(source, id, run).await
+        }
+        async fn pending_starts(&self, limit: usize) -> Result<Vec<BufferedEvent>, StoreError> {
+            self.0.pending_starts(limit).await
         }
         async fn unsubscribe(&self, run: RunId, effect: EffectKey) -> Result<(), StoreError> {
             self.0.unsubscribe(run, effect).await

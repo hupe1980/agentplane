@@ -1,23 +1,18 @@
 +++
-title = "Publishing and pinning agents"
-description = "A content-addressed agent manifest, signed and published, and a registry that refuses to rewrite a version once it exists."
-weight = 6
+title = "Publishing and pinning"
+description = "Sign and publish a manifest, then deploy the exact revision you reviewed by pinning its digest."
+weight = 11
 
 [extra]
+search_title = "Sign, publish and pin agent manifests"
 group = "Build"
 +++
 
-An agent is a document with a digest. This page is how that document is
-published, how a deployment pins one, and why the registry refuses to let a
-version mean something different tomorrow.
+A version is a name for a release. A digest identifies its exact declaration. Use both so a deployment can check that the manifest it received matches the one a reviewer approved.
 
-## The manifest, and the registry it is pinned in
+## The manifest and the registry {#the-manifest-and-the-registry-it-is-pinned-in}
 
-Everything security-relevant about an agent can be expressed as a builder call.
-The problem is not that builder calls are wrong — it is that **a builder call is
-invisible in review and a file is not.** A tool grant added by editing three
-lines of Rust is a grant nobody notices; the same grant added to a manifest is a
-diff with a reviewer's name on it.
+This example declares the agent’s role, delegation limit and budget together. Replace the sample model ID with one available to your deployment and review the tool grants before publishing.
 
 ```yaml
 apiVersion: agentplane.hupe1980.github.io/v1alpha1
@@ -34,9 +29,7 @@ spec:
     constraints: "Isolate structural failures. Enforce semantic rule-packs strictly."
   security:
     max_sensitivity_egress: internal
-    # Zero, because the role above is `specialist`. A specialist that may hand
-    # off is an orchestrator nobody reviewed as one, so the pair is refused at
-    # parse rather than accepted and quietly ignored.
+    # Specialists cannot delegate to other agents.
     max_delegation_depth: 0
   budgets:
     max_tokens: 120000
@@ -64,17 +57,9 @@ spec:
       max_sensitivity: internal
 ```
 
-### An agent that is only a file
+### Declare behavior in YAML {#an-agent-that-is-only-a-file}
 
-Everywhere else in this crate, behaviour is a `Skill` somebody wrote. That is the
-right answer when an agent does real work — a solver, a database, a calculation a
-model cannot be trusted with. It is the wrong answer for the large class of
-agents that are *a prompt, a model, and a result shape*, because the code adds
-nothing a reviewer can check while removing something they could: **the digest
-then covers only part of the agent.**
-
-`spec.execution.kind` closes that gap. It names a behaviour this crate
-implements, the runtime registers it, and nothing else is written:
+If an agent needs only a prompt, model and output schema, set `spec.execution.kind` to `completion`. The runtime supplies the implementation.
 
 ```yaml
 spec:
@@ -83,41 +68,20 @@ spec:
 ```
 
 ```rust
-// The only Rust. Which driver answers to the name `fake` is deployment wiring —
-// an agent's declaration must not change when its API key does.
+// Register the driver named in the manifest. Here m uses the fake provider.
 let rt = Runtime::builder(store)
     .provider("fake", provider)
     .agent(Agent::new(&m))
     .build();
 ```
 
-A declarative agent here is content-addressed **in its entirety**, *and* every
-step it takes is journaled, *and* the run replays deterministically: the file
-is both the whole definition of the agent and the thing whose execution
-replays.
+The digest covers the parsed declaration. Keep the runtime version, driver configuration and any custom Rust code with the deployment record. The runtime rejects a missing driver instead of choosing a different model.
 
-Two refusals keep it honest. A manifest declaring `execution` with no capability
-is refused — an agent nothing can call is a file that does nothing. And a
-provider the manifest names but no driver is registered for is refused rather
-than defaulted to whatever driver happens to be present, because falling back
-would run the agent on a model its own declaration does not name, which is the
-exact substitution this layer exists to prevent.
+A declarative agent provides one capability. If you omit `spec.capabilities.provides`, it defaults to `metadata.name` before the digest is computed. See [execution kinds](@/docs/manifest.md#spec-execution) for tool loops, plans and direct calls.
 
-`kind` is an enum, deliberately short, and every variant is a behaviour that is
-implemented and tested. A config format whose behaviours are open-ended is one
-nobody can review, because the reviewer would have to know what the string does.
-Four exist: `completion` (one model call, answered in the declared shape),
-`tool-calling` (call tools until the model stops asking), `planned` (plan
-once over trusted input, then execute with step outputs routed by reference
-rather than back through a model's context) and `call` (dispatch the one
-granted tool with the input as its arguments, calling no model) →
-[`spec.execution`](@/docs/manifest.md#spec-execution).
+### Require a reviewer {#oversight-declared-without-a-predicate}
 
-### Oversight, declared without a predicate
-
-The Article 14 half. It is declarable *because* the machinery already exists —
-durable worklists, four-eyes, declared expiry — so it lands on the binding side
-of the rule rather than the intent side:
+The following fragment asks a compliance officer to review each answer. The deployment’s calendar defines a working day.
 
 ```yaml
 spec:
@@ -129,44 +93,13 @@ spec:
     on_expiry: deny             # the default
 ```
 
-The declarative agent then opens a task with the answer as the proposal — the
-answer itself, not a description of it, because a reviewer who cannot see what
-will happen is not reviewing — and returns only on approval. A refusal names who
-refused and why, since "the agent failed" is not something an operator can act
-on.
+The reviewer sees the actual answer. A refusal records the decision and reason. Expiry defaults to denial. To escalate, set `escalate_to` and limit the original audience. To proceed after a timeout, explicitly set `allow_unattended: true` alongside `on_expiry: proceed`.
 
-Four refusals:
+Answer approval happens after any tool calls. Use a grant with `requires_approval` to review a proposed call before dispatch. For follow-up tasks that depend on the result, use [triage rules](@/docs/manifest.md#spec-oversight-triage).
 
-* **`oversight` without `execution` is rejected.** A hand-written skill picks its
-  own moment to ask, so there is nothing here for the runtime to apply. Allowing
-  it would let a file claim a human is in the loop when no human ever is — the
-  precise decoration the binding rule exists to prevent.
-* **`on_expiry: proceed` needs `allow_unattended: true`.** In Rust the same
-  consent is the one spelling `Expiry::ProceedUnattended`; the file demands it
-  as a second field, so the decision is greppable in the document a reviewer
-  reads rather than only in code they do not. Both are the author's: there is
-  no deployment switch that grants or withholds unattended proceed.
-* **`on_expiry: escalate` needs `escalate_to`, and bounded audiences.** Widening
-  the audience is escalation's one enforceable meaning — the declared roles join
-  the reviewers, the stale claim is cleared — so the declaration must say who is
-  added, and an empty audience is refused because it already means *anyone*,
-  which no list can widen.
-* **An unstated `on_expiry` denies.** The safe direction is the one nobody has to
-  remember to choose.
+### Where the runtime checks the manifest {#what-a-manifest-is-worth-it-binds}
 
-**What you will not find is a condition.** "Require approval when severity is
-high" is a predicate, and a predicate is one step from an `if` — the point where
-config stops being config. An agent whose oversight depends on what it found is a
-skill, written in a language built for decisions.
-
-### What a manifest is worth: it binds
-
-A field read by convention is two independent copies of one decision. The
-reviewer approves `model: haiku`, the code calls opus, and nothing anywhere
-disagrees — worse than useless, because it manufactures confidence. So the rule
-is: **a field either has an enforcement point, or it is refused.**
-
-What enforces before dispatch:
+The runtime checks declarations when it builds the agent and again when a skill asks to perform an effect. For example, a skill cannot substitute a model outside its declared set through `StepCtx`.
 
 | Field | Refused when | Reported as |
 |---|---|---|
@@ -177,26 +110,11 @@ What enforces before dispatch:
 | `security.max_sensitivity_egress` | a labeled value exceeds the stricter of manifest and sink ceilings | `EgressCeiling` |
 | `security.max_delegation_depth` | the configured identity or a handoff chain exceeds the reviewed ceiling | build refusal or `DelegationDepth` |
 
-Build-time refusals are the same set through either entry point. `build()`
-panics with the diagnosis, which is right for a binary wiring its own skills —
-every one of them is a bug in code the author is looking at. `try_build()`
-returns the refusal as a typed `BuildError` instead, for a plane assembled from
-a manifest that arrived at *runtime*: resolved from a registry, read from disk,
-or supplied per tenant. There a bad declaration is an input rather than a bug,
-and a panic would report one tenant's typo by taking every other tenant's
-in-flight run down with it. One implementation underneath both, so they cannot
-come to disagree about what is refused.
+Use `try_build()` to handle a configuration error as a `BuildError`. The convenience method `build()` runs the same checks and panics on failure.
 
-The refusal carries a **distinct action** from a Cedar denial, because the two
-accuse different parties: a policy denial is the deployment's rules saying no to
-something the agent was built to do; a manifest refusal is the agent doing
-something its own reviewed declaration never mentioned, which is a defect in the
-code rather than a tightening of the rules.
+A manifest refusal means the request exceeded the reviewed declaration. A Cedar refusal means the deployment policy rejected it. Check the recorded action before changing either.
 
-There are no review-only security fields. `spec.output.schema` is carried to the
-provider, into the effect key, and is checked against the value that comes back
-— a parseable but non-conforming answer is a metered unusable result, not data
-that reaches downstream code.
+The runtime sends `spec.output.schema` to the provider, includes it in the effect key and validates the response. A response that fails validation can still incur usage charges.
 
 ### The prompt is part of the declaration
 

@@ -15,6 +15,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE="${IMAGE:-agentplane:smoke}"
 FEATURES="${FEATURES:-cli}"
+# What the image carries: `cli-full` is a list Cargo.toml owns.
+SURFACES="$FEATURES"
+[[ ",$FEATURES," == *,cli-full,* ]] && SURFACES="$(grep '^cli-full = ' "$ROOT/Cargo.toml")"
 
 echo "==> building $IMAGE (features: $FEATURES)"
 docker build --build-arg "FEATURES=$FEATURES" -t "$IMAGE" "$ROOT"
@@ -79,7 +82,7 @@ fi
 # variant whose extra features nothing can reach is a declaration that does
 # nothing — the shape this repository keeps a catalogue of. So when they are
 # built in, the image has to prove it can actually host an agent.
-if [[ "$FEATURES" == *a2a-server* && "$FEATURES" == *cedar* ]]; then
+if [[ "$SURFACES" == *a2a-server* && "$SURFACES" == *cedar* ]]; then
   echo "==> the full image serves an A2A peer"
   # The shipped token file holds placeholders `serve` refuses, so the smoke
   # test does what the file tells a reader to: generate the two tokens.
@@ -98,7 +101,7 @@ if [[ "$FEATURES" == *a2a-server* && "$FEATURES" == *cedar* ]]; then
   # No `--rm`: a server that exits at startup must leave its logs behind for
   # the refusal below to print. The trap removes the container either way.
   mcp_flags=()
-  [[ "$FEATURES" == *mcp-server-http* ]] &&
+  [[ "$SURFACES" == *mcp-server-http* ]] &&
     mcp_flags=(--mcp-addr 0.0.0.0:8081 --mcp-allowed-host localhost:18081)
   cid=$(docker run -d -p 18080:8080 -p 19090:9090 -p 18081:8081 -v "$ROOT/examples:/work:ro" \
           -v "$secrets:/secrets:ro" "$IMAGE" \
@@ -166,7 +169,7 @@ if [[ "$FEATURES" == *a2a-server* && "$FEATURES" == *cedar* ]]; then
   # The MCP door a framework walks through: refused without a token, and one
   # authenticated `tools/call` in a `2025-11-25` session — the revision most
   # framework SDKs negotiate.
-  if [[ "$FEATURES" == *mcp-server-http* ]]; then
+  if [[ "$SURFACES" == *mcp-server-http* ]]; then
     mcp="http://localhost:18081/mcp"
     hdr=(-H 'content-type: application/json' -H 'accept: application/json, text/event-stream')
     init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}'
@@ -206,7 +209,7 @@ fi
 #
 # Asserted rather than skipped silently: if a base image ever gained a runtime,
 # this line is where somebody would notice the assumption changed.
-if [[ "$FEATURES" == *mcp-stdio* ]]; then
+if [[ "$SURFACES" == *mcp-stdio* ]]; then
   echo "==> the image has no interpreter, so a scripted MCP server cannot run in it"
   if docker run --rm --entrypoint /usr/bin/python3 "$IMAGE" --version >/dev/null 2>&1; then
     echo "REFUSED: the base image gained an interpreter; the docs say it has none"; exit 1

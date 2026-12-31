@@ -434,6 +434,7 @@ async fn a_run_under_another_canonicalization_rule_cannot_be_replayed() {
                     admitted_by: None,
                     served_unchained: false,
                     plane_chain: false,
+                    conversation: None,
                 },
             )],
         )

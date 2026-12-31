@@ -1,27 +1,22 @@
 +++
-title = "The effect protocol"
-description = "At-most-once outward calls: intent before action, unknown outcomes that stay unknown, sagas, transactional effect groups, and what stopping a run does."
-weight = 9
+title = "Effects and recovery"
+description = "See how the runtime handles a crash during a tool call, retries safe operations and stops or compensates a run."
+weight = 14
 
 [extra]
+search_title = "Crash recovery for AI agent tool calls"
 group = "How it works"
 +++
 
-Every outward call — a model completion, a tool call, a clock read, a payment —
-crosses one protocol. This page is that protocol, the saga rules built on it, the
-transactional group that sits between an effect and a step, how case state and
-run ownership stay inside it, what an operator stopping a run does to work
-already done, and how memory is governed by the same rules.
+If a worker crashes after sending an invoice, the next worker needs to know whether the invoice was issued. A recorded result answers that question. An incomplete entry requires a recovery policy. The same protocol covers model calls, tools and clock reads.
 
 ## The effect protocol
 
 <figure class="diagram">
 <svg viewBox="0 0 640 200" role="img" aria-labelledby="ep-t ep-d" xmlns="http://www.w3.org/2000/svg">
   <title id="ep-t">The effect protocol and its two crash points</title>
-  <desc id="ep-d">An effect is announced to the journal, then performed against the
-    world, then its outcome is recorded. A crash between announce and act means the
-    call did not happen. A crash between act and record means the outcome is
-    unknown — the in-doubt case.</desc>
+  <desc id="ep-d">The runtime records intent, sends a request and records the result.
+    A crash before or after dispatch can leave the same incomplete history.</desc>
 
   <rect class="box" x="8"   y="60" width="150" height="52" rx="9"/>
   <rect class="box" x="245" y="60" width="150" height="52" rx="9"/>
@@ -38,9 +33,9 @@ already done, and how memory is governed by the same rules.
   <path class="arrow" d="M395 86 H476" marker-end="url(#ah)"/>
 
   <path class="danger" d="M201 60 V26"/>
-  <text class="danger-lbl" x="201" y="18" text-anchor="middle">crash → DidNotHappen</text>
+  <text class="danger-lbl" x="201" y="18" text-anchor="middle">crash before dispatch</text>
   <path class="danger" d="M438 112 V150"/>
-  <text class="danger-lbl" x="438" y="166" text-anchor="middle">crash → InDoubt</text>
+  <text class="danger-lbl" x="438" y="166" text-anchor="middle">crash after dispatch</text>
 
   <defs>
     <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
@@ -48,53 +43,27 @@ already done, and how memory is governed by the same rules.
     </marker>
   </defs>
 </svg>
-<figcaption>The order is the guarantee. Announcing <em>before</em> acting is what makes
-the second gap survivable: a record exists naming a call whose outcome nobody knows,
-so the run can be quarantined rather than retried blindly or unwound as if it never
-happened.</figcaption>
+<figcaption>Both crash points leave an announcement without a result. The journal alone cannot distinguish them.</figcaption>
 </figure>
 
-```
-    announce            act              record
-  EffectStarted  ──►  perform()  ──►  EffectDone
-       │                                   │
-       └── durable before anything         └── durable after
-           externally visible happens          it happened
-```
+On restart the runtime distinguishes three cases.
 
-Three rules:
+1. **No announcement.** The runtime has not dispatched this effect. A resumed run can start it.
+2. **Recorded outcome.** Replay reuses the result.
+3. **Announcement without an outcome.** The process could have stopped on either side of dispatch. Use the effect’s `Recovery` policy.
 
-1. Announce intent durably **before** acting.
-2. Record the outcome durably **after** acting.
-3. On restart, an announcement with no outcome is **undecidable**.
-
-Rule 3 is the one that is tempting to get wrong. A crash between "sent the
-request" and "recorded the answer" leaves no way to know whether the action
-landed. Retrying looks helpful and is exactly how a duplicate invoice gets
-issued. So every effect declares its recovery semantics:
-
-| `Recovery` | Meaning |
+| `Recovery` | Behavior on resume |
 |---|---|
-| `Retry` | Pure read or idempotent write — safe to re-run |
-| `Idempotent { key }` | Provider honors a key; replay reuses it |
-| `Reconcile` | Ask the provider whether it landed — see below |
-| `RequiresOperator` | Undecidable. Escalate. Never guess. |
+| `Retry` | Repeat a safe operation such as a pure read or idempotent write. |
+| `Idempotent { key }` | Retry with the same provider idempotency key. |
+| `Reconcile` | Query the provider to find out what happened. |
+| `RequiresOperator` (default) | Quarantine the run for a person to resolve. |
 
-`RequiresOperator` is the **default**, so an effect that forgets to declare
-itself gets the conservative treatment rather than the convenient one.
-
-Which is why a plane that is asked to stop **drains** rather than being cut where
-it stands. A rolling deploy, a scale-in and a spot reclamation are all a
-supervisor sending `SIGTERM`, and a process killed inside `perform` produces
-exactly the announcement-with-no-outcome above — for a `RequiresOperator` effect,
-a person's afternoon, on a schedule. See [stopping an
-instance](@/docs/operations.md#stopping-an-instance).
+Strict replay never resends a call. During deployment, [drain the instance](@/docs/operations.md#stopping-an-instance) to give in-flight calls time to record their outcomes before shutdown.
 
 ### Retries, and the failures that must not be retried
 
-Rule 3 above is about a *crash* leaving the outcome unknown. A call that fails
-on its own leaves exactly the same unknown, reached from the other direction —
-and the runtime knows exactly as much in both cases, which is nothing.
+A reported failure can also leave the outcome unknown. A connection may close after the provider acts but before its reply reaches the runtime.
 
 The distinction that makes repeating safe is **not** whether the error looked
 transient. A refused connection and a timed-out request are both transient; only
@@ -250,8 +219,8 @@ undoing everything *except* the one thing nobody can account for leaves a worse
 mess than stopping. So a quarantined run compensates nothing. A suspended run
 does not unwind either — it is healthy and waiting. Cancellation obeys the same
 rule from the other direction: a cancel against a quarantined run is *refused*,
-because "stop" promises to put the world back and that is the one thing this run
-may not do.
+because a stop either puts the world back or accepts what was done, and neither
+is possible while nobody knows what was done.
 
 Which is why a quarantine has verbs of its own. A person supplies the fact the
 journal lacks, the runtime still supplies the verdict, and giving up is a
@@ -264,7 +233,7 @@ included a ceiling; its mutations stand, because the operator's two honest
 options both need them standing. Raise the ceiling and resume — the resume
 re-evaluates the recorded budget refusal against the current ledger and
 journals a `BudgetReadmitted` record — or cancel, which unwinds through the
-ordinary path.
+ordinary path or keeps the work as it stands.
 
 ### Compensation is exempt from the budget
 
@@ -616,9 +585,9 @@ frame is persisted and the step re-runs from the top on resume, rebuilding the
 group from the journal as it replays the members, so a group may legitimately
 span a durable wait. The handle cannot outlive the wait, which borrows the
 context, so the step takes the group up again by the same name and footprint
-afterwards — the same group, not a nested one. A cancel of a run paused that way re-runs the paused step
+afterwards — the same group, not a nested one. A stop that undoes a run paused that way re-runs the paused step
 once to abandon the group — its reversals run — and then unwinds the steps
-before it.
+before it. One that keeps quarantines the run with the group as it is.
 
 ## Case state and ownership
 
@@ -683,8 +652,8 @@ most runtimes omit is the ability to intervene and **stop**.
 observes it before its next effect: at a step boundary, and at every live
 dispatch inside a step — a model turn, a tool call, a peer hop, a commission, a
 group member. A dispatch that finds a stop announces nothing, records
-`RunCancelled` at its own key, and ends the step; the run then unwinds as for
-any stop. So a tool-calling agent stopped mid-loop makes no further model turn
+`RunCancelled` at its own key, and ends the step, whatever the skill then
+returns. So a tool-calling agent stopped mid-loop makes no further model turn
 and no further tool call.
 
 It is never mid-effect: interrupting between "announced" and "recorded"
@@ -694,9 +663,41 @@ call. Compensation and group reversal dispatch under a stop; they are what it
 asks for. A stop that cannot be read refuses the dispatch. A suspended run has
 no thread to notice anything, so `request_cancel` resumes it itself.
 
-A consulted agent is a run of its own: a stop on the run that consulted it
-lands once the consultation answers, and the consulted run's own stop is its
-own.
+### Undo the work, or keep it
+
+The person who stops a run says what becomes of the work it finished:
+
+| Asked with | Finished work | Policy action |
+|---|---|---|
+| `Runtime::request_cancel`, `POST /runs/{run}/cancel`, `agentplane cancel` | undone, newest first | `api:run.cancel` |
+| `Runtime::request_keep`, `POST /runs/{run}/keep`, `agentplane cancel --keep` | left standing | `api:run.keep` |
+
+Either way no further call is sent and the run ends `cancelled`, closed to
+resuming. The mode is recorded with the person and the reason, in one write.
+A step with no declared compensation quarantines a run being undone; it is no
+obstacle to keeping it.
+
+`journal::standing_effects`, and `standing` on `GET /runs/{run}`, list the
+changes a run made that landed and were not reversed. They are read from the
+journal, for a kept run as for a failed one.
+
+**Only finished work is kept.** Under a stop that keeps, the run is quarantined
+and nothing is reversed when it holds
+
+- a call whose outcome is unknown;
+- an open effect group, whose members were promised together;
+- a compensation that had already begun.
+
+### A stop reaches the runs it commissioned
+
+A consulted agent is a run of its own. Stopping the run that consulted it stops
+every run it commissioned that has not ended, under the same mode and by the
+same person, with the parent named in the reason. That holds whether or not the
+parent ever awaited the answer. A parent being undone waits for those runs to
+rest before it reverses anything of its own.
+
+Stopping a consulted run stops only that run and the ones it commissioned. Its
+parent receives a consultation without an answer.
 
 A model call its own step stops while it streams is different: it concludes as
 a recorded completion, not mid-effect
@@ -713,12 +714,11 @@ would mean the only party who can stop a running agent is the process running it
 So the request goes to a side table — unfenced, idempotent, first-asker-wins —
 and the *owner* journals `RunCancelled` when it acts on the request. That puts
 "who asked, and why" inside the hash chain without letting an unfenced writer
-append to it. A second asker is told `recorded: false` rather than silently
-replacing the first, because an upsert would reassign the intervention to
-whoever asked last and make "who stopped this run?" answer wrongly six weeks
-later.
+append to it. A second asker is told `recorded: false` with the stop that
+stands — whose it is, why, and whether it undoes or keeps — and changes nothing.
+An upsert would reassign the intervention to whoever asked last.
 
-### A stop unwinds, including the step it interrupted
+### Undoing includes the step it interrupted
 
 Compensation walks *completed* steps, which is right for a failure: the step that
 failed ended on its own terms. A stop arrives from outside while a step is
@@ -726,7 +726,7 @@ typically **suspended** — waiting for a human, holding effects it already
 performed, and never completing. Unwinding only completed steps would leave
 exactly the work the operator was trying to stop.
 
-So for a cancellation the list is extended from journal evidence: any step with a
+So for a stop that undoes, the list is extended from journal evidence: any step with a
 recorded mutating effect that is neither complete nor already compensated. The
 interrupted step goes last, so the reverse walk undoes it first.
 
@@ -737,7 +737,8 @@ sibling that mutated, never completed and did not itself fail — so a failure w
 nothing completed to compensate still unwinds the sibling's landed work. The
 failing step is not asked: a failure whose only landed work is its own stays
 resumable, and `agentplane attention` lists it as `run.failed_with_landed_work`
-until somebody finishes it with `replay` or unwinds it with `cancel`.
+until somebody finishes it with `replay`, unwinds it with `cancel` or accepts it
+with `cancel --keep`.
 
 ### And it refuses to unwind around doubt
 
@@ -820,24 +821,22 @@ name unrelated future content. Derived writes validate that every named source
 version and commitment exists and remain in the same subject, so subject erasure
 cannot strand a summary elsewhere.
 
-Core recall intentionally filters by subject/purpose and orders most trusted
-first, then newest. It does not hide semantic/vector search inside
-`MemoryStore`. Embeddings and indexes drift; `SemanticRetriever` is a separately
-journaled effect recording query text/vector, embedding revision, immutable
-index snapshot, filters, scores, a lifecycle cutoff and exact final
-commitments. A derived index is stale by construction between rebuilds, so
-live dispatch screens every hit against authoritative memory at the run's
-journaled clock before the selection is recorded: a hit naming a superseded,
-expired, or erased version leaves the selection, via `MemoryStore::current` —
-the by-id twin of recall's lifecycle rule. Without the screen, a corrected
-memory keeps being served by the ranked tier until reindex, an expired one is
-served past its stated disposal date, and a lawful retention sweep fails every
-query that ranks a swept item. The runtime then materializes the surviving
-versions from authoritative memory and re-checks scope and digest — an index
-that *contradicts* durable truth, rather than merely trailing it, stays a loud
-refusal. The built-in implementation is deterministic exact cosine for tests
-and small corpora; an external ANN database implements the seam and never
-becomes memory truth.
+Core recall filters by subject and purpose and orders most trusted first, then
+newest. Semantic search is not hidden inside `MemoryStore`: `SemanticRetriever`
+is a separately journaled effect recording query text and vector, embedding
+revision, immutable index snapshot, filters, scores, a lifecycle cutoff and the
+exact final commitments.
+
+A derived index is stale between rebuilds. So live dispatch screens every hit
+against authoritative memory at the run's journaled clock, through
+`MemoryStore::current`, before the selection is recorded: a hit naming a
+superseded, expired or erased version leaves the selection. The runtime then
+reads the surviving versions from authoritative memory and checks scope and
+digest again. An index that *contradicts* durable truth, rather than trailing
+it, is refused.
+
+The built-in implementation is deterministic exact cosine for tests and small
+corpora. An external ANN database implements the same seam.
 
 **A vector says which space it lives in, and a caller never does.** Cosine
 similarity is defined between any two vectors of equal width, so a query

@@ -1,27 +1,11 @@
-//! The embedded journal, on redb.
+//! Embedded redb journal for a single process.
 //!
-//! Two of the runtime's three core guarantees are enforced *here*, by the shape
-//! of the data rather than by application logic — because application logic can
-//! be bypassed by the next caller:
+//! One write transaction checks the lease epoch, reserves the effect key and
+//! appends the records. The `EFFECT_ONCE` table uses `(run_id, effect_key)` as
+//! its key. A previous value indicates that the effect was already announced.
 //!
-//! * **Exactly-once** — [`EFFECT_ONCE`] is keyed by `(run_id, effect_key)`, so a
-//!   second start for one effect is not rejected, it is *inexpressible*. `insert`
-//!   returns the prior value, and a prior value means the effect already began.
-//!   This is stronger than the partial unique index it replaces: an index is a
-//!   declaration a later migration can drop, a key is the table's identity.
-//! * **Fencing** — the lease epoch is read and the records written in **one**
-//!   write transaction. redb gives multi-table atomicity, so there is no window
-//!   between the check and the append for a stale writer to slip into.
-//!
-//! redb is pure Rust and two crates deep. That is not tidiness: the previous
-//! backend linked a cloud sync engine and a vector-search index that nothing
-//! here uses, and every downstream consumer paid for them.
-//!
-//! It is also **synchronous**, so writes go through [`spawn_blocking`]. A commit
-//! fsyncs, and an fsync on the async executor stalls every other task in the
-//! process.
-//!
-//! [`spawn_blocking`]: tokio::task::spawn_blocking
+//! Commits can block on disk I/O, so writes use [`tokio::task::spawn_blocking`]
+//! to keep the async executor available for other runs.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -189,12 +173,13 @@ const RUN_WAITING_AT: TableDefinition<(&str, &str), i64> = TableDefinition::new(
 /// that cost an afternoon.
 const SEAL_LOG: TableDefinition<(&str, u64), &str> = TableDefinition::new("seal_log");
 
-/// `run_id -> (actor, reason, requested_at)`. An operator's stop request.
+/// `run_id -> (actor, basis, reason, mode, requested_at)`. An operator's stop
+/// request.
 ///
 /// Keyed by run, so the request is idempotent and a retry cannot overwrite who
 /// intervened. Deliberately not fenced: whoever wants a run stopped is not its
 /// owner, holds no epoch, and is usually asking because the owner is busy.
-const RUN_CANCEL: TableDefinition<&str, (&str, &str, &str, u64)> =
+const RUN_CANCEL: TableDefinition<&str, (&str, &str, &str, &str, u64)> =
     TableDefinition::new("run_cancel");
 
 /// `(tenant, position) -> (run key, seq)`: every record in the order it was
@@ -500,18 +485,22 @@ impl RedbStore {
         self
     }
 
-    /// Sign every entry with the key registered for the admitted manifest digest.
+    /// Sign each agent's run with the key registered for its manifest digest,
+    /// and the plane's own acts with `plane`.
     ///
-    /// The binding survives restarts through the first journal entry. Keep
-    /// standalone assessments and ungoverned runs in a separate store.
+    /// A run's first record fixes its key, so the binding survives a restart.
+    /// A run admitted under no registered manifest is refused. A sweep, a
+    /// lifted halt, a released hold or an assessment is nobody's run and is
+    /// signed by the plane.
     ///
     /// # Errors
     /// An empty registry, blank key ID or shared key ID is refused.
     pub fn signing_by_agent(
         mut self,
-        keys: std::collections::BTreeMap<crate::core::Digest, Arc<dyn crate::core::Signer>>,
+        plane: Arc<dyn crate::core::Signer>,
+        agents: std::collections::BTreeMap<crate::core::Digest, Arc<dyn crate::core::Signer>>,
     ) -> Result<Self, StoreError> {
-        self.signer = super::signing::Signing::agents(keys)?;
+        self.signer = super::signing::Signing::agents(plane, agents)?;
         Ok(self)
     }
 
@@ -2359,14 +2348,14 @@ impl JournalStore for RedbStore {
     async fn request_cancel(
         &self,
         run: RunId,
-        actor: &crate::core::Operator,
-        reason: &str,
+        stop: &crate::journal::Cancellation,
     ) -> Result<bool, StoreError> {
         let key = self.run_key(run);
-        let (who, basis, reason) = (
-            actor.actor().to_owned(),
-            actor.basis().as_str(),
-            reason.to_owned(),
+        let (who, basis, reason, mode) = (
+            stop.actor.actor().to_owned(),
+            stop.actor.basis().as_str(),
+            stop.reason.clone(),
+            stop.mode.as_str(),
         );
         self.with_db(move |db| {
             let w = begin_write(db)?;
@@ -2379,7 +2368,7 @@ impl JournalStore for RedbStore {
                 } else {
                     t.insert(
                         key.as_str(),
-                        (who.as_str(), basis, reason.as_str(), now_secs()),
+                        (who.as_str(), basis, reason.as_str(), mode, now_secs()),
                     )
                     .map_err(|e| be(&e))?;
                     true
@@ -2399,10 +2388,11 @@ impl JournalStore for RedbStore {
             t.get(key.as_str())
                 .map_err(|e| be(&e))?
                 .map(|v| {
-                    let (who, basis, reason, _) = v.value();
+                    let (who, basis, reason, mode, _) = v.value();
                     Ok(Cancellation {
                         actor: super::decode_operator(who, basis, "run_cancel")?,
                         reason: reason.to_owned(),
+                        mode: super::decode_stop_mode(mode)?,
                     })
                 })
                 .transpose()

@@ -855,37 +855,22 @@ impl Bedrock {
                 usage,
                 detail: error.to_string(),
             })?;
-        let token_usage = aws_sdk_bedrockruntime::types::TokenUsage::builder()
-            .input_tokens(i32::try_from(usage.input_tokens).unwrap_or(i32::MAX))
-            .output_tokens(i32::try_from(usage.output_tokens).unwrap_or(i32::MAX))
-            .total_tokens(
-                i32::try_from(usage.input_tokens.saturating_add(usage.output_tokens))
-                    .unwrap_or(i32::MAX),
-            )
-            .cache_write_input_tokens(i32::try_from(usage.cache_write_tokens).unwrap_or(i32::MAX))
-            .cache_read_input_tokens(i32::try_from(usage.cache_read_tokens).unwrap_or(i32::MAX))
-            .build()
-            .map_err(|error| ModelError::Unusable {
-                model: model.clone(),
-                usage,
-                detail: error.to_string(),
-            })?;
         let assembled = aws_sdk_bedrockruntime::operation::converse::ConverseOutput::builder()
             .output(aws_sdk_bedrockruntime::types::ConverseOutput::Message(
                 message,
             ))
             .stop_reason(stop_reason)
-            .usage(token_usage)
             .build()
             .map_err(|error| ModelError::Unusable {
                 model: model.clone(),
                 usage,
                 detail: error.to_string(),
             })?;
-        Self::interpret(model, schema, self.schema_mode, &assembled)
+        // The accumulator's usage is already folded. Rebuilding a wire
+        // `TokenUsage` from it would fold the cache counters in twice.
+        Self::interpret_metered(model, schema, self.schema_mode, &assembled, usage)
     }
 
-    #[allow(clippy::too_many_lines)]
     fn interpret(
         model: &ModelId,
         schema: Option<&Value>,
@@ -897,6 +882,17 @@ impl Bedrock {
         // `Usage::input_tokens` mean everything the provider processed here
         // as on every other driver.
         let usage = output.usage().map_or_else(Usage::default, usage_from);
+        Self::interpret_metered(model, schema, mode, output, usage)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn interpret_metered(
+        model: &ModelId,
+        schema: Option<&Value>,
+        mode: SchemaMode,
+        output: &aws_sdk_bedrockruntime::operation::converse::ConverseOutput,
+        usage: Usage,
+    ) -> Result<Completion, ModelError> {
         // An allowlist. `end_turn`, `tool_use` and `stop_sequence` are an
         // answer; `max_tokens` and a full context window are a typed
         // truncation; everything else ended without one. A guardrail
@@ -2155,7 +2151,7 @@ mod tests {
     /// the real SDK's error parsing, signing with `credentials`.
     fn answering(
         status: u16,
-        body: &'static str,
+        body: impl Into<Vec<u8>>,
         credentials: aws_sdk_bedrockruntime::config::SharedCredentialsProvider,
         buffered: bool,
     ) -> Bedrock {
@@ -2393,6 +2389,102 @@ mod tests {
         let refused = refusal_of(&driver.buffered()).await;
         let account = matches!(refused, ModelError::Refused { account: true, .. });
         assert_eq!(account, verdict == "account", "{refused:?}");
+    }
+
+    /// One `application/vnd.amazon.eventstream` message carrying `payload`.
+    fn frame(event: &str, payload: &Value) -> Vec<u8> {
+        fn crc32(bytes: &[u8]) -> u32 {
+            !bytes.iter().fold(!0u32, |crc, byte| {
+                (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+                    (crc >> 1) ^ (0xEDB8_8320 * (crc & 1))
+                })
+            })
+        }
+        let mut headers = Vec::new();
+        for (name, value) in [
+            (":message-type", "event"),
+            (":event-type", event),
+            (":content-type", "application/json"),
+        ] {
+            headers.push(u8::try_from(name.len()).expect("short"));
+            headers.extend(name.as_bytes());
+            headers.push(7); // a string header
+            headers.extend(u16::try_from(value.len()).expect("short").to_be_bytes());
+            headers.extend(value.as_bytes());
+        }
+        let payload = payload.to_string();
+        let size = |n: usize| u32::try_from(n).expect("small").to_be_bytes();
+        let mut out = Vec::new();
+        out.extend(size(16 + headers.len() + payload.len()));
+        out.extend(size(headers.len()));
+        out.extend(crc32(&out).to_be_bytes());
+        out.extend(headers);
+        out.extend(payload.as_bytes());
+        out.extend(crc32(&out).to_be_bytes());
+        out
+    }
+
+    /// **A streamed call costs what the buffered one does.** The cache counters
+    /// are folded into the input count once, and the one-hour write tier
+    /// survives the reassembly.
+    #[tokio::test]
+    async fn a_streamed_call_is_metered_as_the_buffered_one() {
+        let usage = json!({
+            "inputTokens": 10, "outputTokens": 5, "totalTokens": 715,
+            "cacheReadInputTokens": 400, "cacheWriteInputTokens": 300,
+            "cacheDetails": [{ "ttl": "1h", "inputTokens": 200 }],
+        });
+        let buffered = json!({
+            "output": { "message": { "role": "assistant", "content": [{ "text": "hi" }] } },
+            "stopReason": "end_turn",
+            "usage": usage,
+            "metrics": { "latencyMs": 1 },
+        })
+        .to_string();
+        let streamed = [
+            frame("messageStart", &json!({ "role": "assistant" })),
+            frame(
+                "contentBlockDelta",
+                &json!({ "contentBlockIndex": 0, "delta": { "text": "hi" } }),
+            ),
+            frame("contentBlockStop", &json!({ "contentBlockIndex": 0 })),
+            frame("messageStop", &json!({ "stopReason": "end_turn" })),
+            frame(
+                "metadata",
+                &json!({ "usage": usage, "metrics": { "latencyMs": 1 } }),
+            ),
+        ]
+        .concat();
+
+        let model = ModelId::new("bedrock", "anthropic.claude-x");
+        let prompt = json!("hello");
+        let ask = || Request {
+            stop: None,
+            model: &model,
+            prompt: &prompt,
+            max_output_tokens: 64,
+            reasoning_effort: None,
+            reasoning_summary: false,
+            schema: None,
+            tools: &[],
+            exchanges: &[],
+            told: &[],
+            continuation: None,
+            compaction: None,
+            stream: None,
+        };
+        let whole = answering(200, buffered, signing(), true)
+            .complete(ask())
+            .await
+            .expect("a buffered answer");
+        let live = answering(200, streamed, signing(), false)
+            .complete(ask())
+            .await
+            .expect("a streamed answer");
+        assert_eq!(live.text, whole.text);
+        assert_eq!(live.usage, whole.usage);
+        assert_eq!(whole.usage.input_tokens, 710);
+        assert_eq!(whole.usage.cache_write_1h_tokens, 200);
     }
 
     fn stub_driver() -> Bedrock {

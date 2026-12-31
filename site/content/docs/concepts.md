@@ -1,25 +1,18 @@
 +++
-title = "Concepts"
-description = "Runs and cases, effects and dispositions, labels and typed release — the vocabulary everything else is built from."
-weight = 3
+title = "Core concepts"
+description = "Learn how runs, cases, effects and data labels fit together in a support workflow."
+weight = 4
 
 [extra]
+search_title = "AI agent runs, cases, effects and data labels"
 group = "Start here"
 +++
 
-The vocabulary, then the two surfaces you program against — everything else
-in the crate is a consequence of one of them.
+Consider a support request. An agent reads a ticket, asks for approval and updates its status. The runtime records the work in a **run**. A later follow-up can start a new run in the same **case**. Both use labels to track where the ticket data came from and where it may go.
 
----
+## 1. Effect {#effect}
 
-## 1. ⚡ Effect {#effect}
-
-Anything the deterministic zone cannot reproduce by thinking: a model call, a
-tool call, the clock, randomness, a case-state read, resolving a deadline.
-
-An effect is **announced before it acts and recorded after**. That order is the
-whole protocol — announcing first is what makes a crash mid-call detectable at
-all, because the journal then holds an intention with no outcome.
+An **effect** is an operation whose result the skill cannot reproduce on its own. Reading a clock, calling a model and writing to the ticket system are all effects. The runtime records intent before dispatch and the outcome afterward. If the process crashes between the two records, the journal alone cannot tell whether the ticket changed.
 
 ```rust
 let prompt = Tainted::trusted(prompt);
@@ -28,53 +21,23 @@ let answer = cx
     .await?;
 ```
 
-Model prompts are outbound data, so they go through the sink gate: `sink_with`
-hands the labelled value to the effect and the gate in one motion — the closure
-receives the inner value, so the bytes the gates check and the bytes the
-provider is sent cannot drift apart. Live, that performs the call and journals the result. On replay, it performs
-nothing and returns the recorded answer. The skill code is identical either way,
-which is the point: replay is not a special mode a skill has to know about.
+`sink_with` passes the labelled prompt to the outbound checks and supplies its value to `ModelCall`. During strict replay the skill receives the recorded answer. A direct socket call inside a Rust skill would bypass both checks and replay.
 
-**Why it matters:** an effect is the *only* way through the boundary. Anything
-that reaches the outside world by another route — a socket opened by a native
-skill, a clock read that slipped past the lint — is outside every guarantee
-below.
+## 2. The determinism boundary {#the-determinism-boundary}
 
-## 2. 🚧 The determinism boundary {#the-determinism-boundary}
+Keep plan traversal, guards and budget arithmetic reproducible. Route calls to external systems through the runtime. Three checks support this separation.
 
-Two zones. Above it: plan traversal, guards, retry decisions, budget arithmetic,
-policy evaluation, label joins. All of it must produce **the identical sequence
-of effect keys** when replayed. Below it: everything unreproducible, performed at
-most once.
+1. Clippy rules restrict direct clock, random number and ID generation in this crate. [Apply similar checks to your skills](@/docs/architecture.md#the-determinism-boundary).
+2. Replay compares the effect keys with history. A changed sequence can quarantine a run.
+3. Storage constraints prevent duplicate announcements for the same effect key. An [incomplete call](@/docs/effects.md#the-effect-protocol) may still require reconciliation or a safe retry.
 
-Three mechanisms enforce it, because convention is not enforcement:
+## 3. The journal {#the-journal}
 
-1. **Lint gating** — `SystemTime::now`, `rand::random`, `Ulid::generate` and friends
-   are denied crate-wide.
-2. **Effect-key verification** — on replay, a recomputed key that differs from
-   history quarantines the run instead of diverging silently.
-3. **Storage constraints** — "an effect starts at most once per run" is a unique
-   index, not a code path. Application logic can be bypassed by the next caller;
-   a constraint cannot.
+The **journal** is an append-only sequence of records. Each record links to the hash of its predecessor. Recovery, cost accounting and regression tests all read the same history. To detect a removed suffix, [compare with a trusted checkpoint](@/docs/journal.md).
 
-## 3. 🧾 The journal {#the-journal}
+## 4. Run vs case {#run-vs-case}
 
-Append-only, hash-chained, one row per record. `hash = H(prev_hash ‖ record)`.
-
-It is not a log *of* the run. It **is** the run — the thing recovery reads, the
-thing an auditor checks, the thing cost is summed from, the thing a regression
-test replays.
-
-That fusion is the design's central bet: **an audit trail that is also the
-recovery mechanism cannot quietly rot**, because the system stops working with
-it. Compliance-only logging always rots, and nobody notices for a year.
-
-## 4. 🗂️ Run vs case {#run-vs-case}
-
-A **run** is one goal, one plan, one lifetime — minutes. A **case** is a business
-process — a clearing dispute, a supplier switch — spanning weeks and many runs,
-correlated by business key. Short runs on a long case make deploys free: no
-in-flight workflow pins a code version for weeks.
+A **run** executes one plan and can suspend while waiting for input. A **case** groups related runs by a business key, such as a ticket number. It retains shared state and deadlines between runs. In the example below, each task takes minutes and the case spans weeks.
 
 <figure class="diagram">
 <svg viewBox="0 0 640 210" role="img" aria-labelledby="rc-t rc-d" xmlns="http://www.w3.org/2000/svg">
@@ -162,7 +125,7 @@ A duplicate whose original is parked on a human decision is told *this is alread
 waiting for you*: a suspension is a resting point, not a gap to fill with a second
 identical approval.
 
-## 5. 🎲 Disposition {#disposition}
+## 5. Disposition {#disposition}
 
 When an outward call fails, one question decides everything: **did it reach the
 other side?**
@@ -182,7 +145,7 @@ useless.
 `InDoubt` is undecidable from the journal alone, and no amount of retrying makes
 it decidable. That is what `Recovery` is for.
 
-## 6. 🔁 Recovery {#recovery}
+## 6. Recovery {#recovery}
 
 What the *effect* says should happen when its outcome is unknown:
 
@@ -201,7 +164,7 @@ one.
 forgets to describe itself gets the conservative treatment, not the convenient
 one.
 
-## 7. 🧬 Effect group {#effect-group}
+## 7. Effect group {#effect-group}
 
 The unit between an effect and a step: several calls that take together, or not
 at all.
@@ -239,7 +202,7 @@ reverses what an abandoned handle left standing, because a group that commits by
 being forgotten would make the most consequential outcome the one you get by
 writing nothing.
 
-## 8. 🏷️ Labels {#labels}
+## 8. Labels {#labels}
 
 Every payload is opaque to the engine and never *unlabeled*:
 
@@ -281,7 +244,7 @@ policy authorizes `data:release`; the journal records the decision. The
 returned value remains labeled, keeps its provenance, and arrives at every
 other sink exactly as untrusted as before.
 
-## 9. 📐 The plan is an authorization graph {#the-plan-is-an-authorization-graph}
+## 9. The plan is an authorization graph {#the-plan-is-an-authorization-graph}
 
 A plan is compiled from **trusted input only**, frozen, content-addressed, and
 journaled. Because it is built before any untrusted data is ingested, injected
@@ -335,7 +298,7 @@ the graph before the first step runs.
 
 ---
 
-## 10. ⏳ Human oversight and obligations {#oversight}
+## 10. Human oversight and obligations {#oversight}
 
 An **obligation** is a named deadline attached to a case. It is the primitive for
 work that is due rather than work that is slow, and the distinction is the whole
@@ -399,7 +362,7 @@ See the [manifest reference](@/docs/manifest.md#spec-oversight) for the
 declaration, and `api::{Worklist, TaskView, DecisionRequest}` for the HTTP
 surface.
 
-## 11. 🧵 `StepCtx` — the surface you program against {#step-context}
+## 11. `StepCtx` — the surface you program against {#step-context}
 
 Everything above reaches your code through one type. A skill receives a
 `StepCtx`, and **every method on it that touches the world is a journaled
@@ -436,7 +399,7 @@ everything else concurrent belongs to the plan: independent nodes are a
 [ready set](#the-unit-of-concurrency-is-the-plan-node), each branch with its own
 journal slice.
 
-## 12. 📄 Coded and declarative agents {#agent-tiers}
+## 12. Coded and declarative agents {#agent-tiers}
 
 A skill you write is one way to have an agent. The other is to write no code:
 `spec.execution.kind` names a behaviour the runtime supplies, so the digest
@@ -454,7 +417,7 @@ is one nobody can review. Everything else in this page applies unchanged —
 every turn, tool call and parse is an ordinary journaled effect, so a strict
 replay reassembles the whole thing without calling anyone.
 
-## The pattern underneath all of them 🔍 {#the-pattern-underneath-all-of-them}
+## The pattern underneath all of them {#the-pattern-underneath-all-of-them}
 
 Nearly every decision here has the same shape: **make the dangerous thing
 unrepresentable, rather than detectable.**
@@ -482,7 +445,7 @@ than a value. If you write a validated type in your own code, do the same.
 When you meet an API here that seems to make something inconvenient, that is
 usually why.
 
-## Where next 🧭 {#where-next}
+## Where next {#where-next}
 
 | | |
 |---|---|

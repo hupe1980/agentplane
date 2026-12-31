@@ -158,7 +158,8 @@ impl std::fmt::Display for RateCeiling {
 /// One dispatch asking for room under the rate ceilings on its tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RateReservation {
-    /// The tool reference the count is kept for, `tool://server/name`.
+    /// What the count is kept for: a tool, `tool://server/name`, or an agent
+    /// one sender's events start, `event:agent/sender`.
     pub grant: String,
     /// The dispatching run. Part of the key because an effect key does not
     /// contain it: two runs making the same call would otherwise share a row.
@@ -705,7 +706,7 @@ pub enum QuotaError {
     /// slides, and the refused dispatch fits once enough of the counted ones
     /// age out of it.
     #[error(
-        "'{grant}' is limited to {ceiling} for tenant '{tenant}', and {reached} dispatch(es) \
+        "'{grant}' is limited to {ceiling} for tenant '{tenant}', and {reached} \
          already fall in the window ending now — wait for the window to pass"
     )]
     RateLimited {
@@ -1059,3 +1060,28 @@ pub fn check_spend(
     }
     Ok(())
 }
+
+/// The one sentence a full quota answers with.
+///
+/// A single constant rather than `why.to_string()` at each site, because the
+/// quota error's own rendering names the counter and its ceiling — numbers an
+/// external caller has no business learning from a decline. Deliberately
+/// digit-free; the test on this path asserts exactly that.
+#[cfg(any(feature = "http", feature = "mcp-server"))]
+pub(crate) const QUOTA_EXHAUSTED_MESSAGE: &str =
+    "this agent cannot take the request on right now; retry later";
+
+/// The one sentence a halt answers with. No reason,
+/// no scope: an incident's description is for the operator's own worklist.
+#[cfg(any(feature = "http", feature = "mcp-server"))]
+pub(crate) const HALTED_MESSAGE: &str =
+    "this agent is halted by its operator; do not retry until it is lifted";
+
+/// The one sentence a draining instance answers with.
+///
+/// No hostname, no instance id and no grace period: which process is going away
+/// is this deployment's topology, and a caller's correct behaviour does not
+/// depend on knowing it.
+#[cfg(any(feature = "http", feature = "mcp-server"))]
+pub(crate) const DRAINING_MESSAGE: &str =
+    "this instance is shutting down and did not take the request on; retry";

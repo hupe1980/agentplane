@@ -1,45 +1,26 @@
 +++
-title = "Models, agents and peers"
-description = "Connect AI models, MCP tools and A2A peers. Configure outbound access, pass media and handle tool failures and denied requests."
-weight = 12
+title = "Models, tools and peers"
+description = "Connect model providers, MCP tools and A2A peers. Check protocol versions and handle failed requests."
+weight = 10
 
 [extra]
-group = "How it works"
+search_title = "Connect models, MCP servers and A2A agents"
+group = "Build"
 +++
 
 agentplane checks outbound requests against the declared destination and labels responses as untrusted. Strict replay reads recorded responses offline.
 
 ## Calling a model
 
-A completion is an effect like any other — journaled once, replayed from the
-record, untrusted on the way back. The prompt is part of the effect key, so an
-edited template shows up on replay as divergence rather than as a run that
-quietly did something else.
-
-What is different is the meter.
+A model call includes its prompt in the effect key. Editing an instruction changes the key, so replay can detect the change. The runtime treats model output as untrusted and accounts for reported usage even if the answer is unusable.
 
 ### A failed call is not a free call
 
-Every other outward call this crate makes either happens or does not. A model
-call has a third state: it ran, generated four hundred tokens, and the stream
-died. The provider bills those tokens. The answer is unusable.
+A stream can end after the provider has generated billable tokens. `EffectError::Metered` carries the reported usage. The runtime charges it to the ledger and saves it in `EffectFailed` so replay reaches the same budget decision.
 
-Charging `Spend::default()` on a failure counts the call against `max_effects`
-and counts **zero** against the token and cost ceilings — the ones that exist to
-bound runaway spend. A retry loop against a flaky provider would then burn real
-money against a limit reading nothing, so a failure is billed for what it burned.
+### Interrupted generation counts as `Landed` {#a-died-mid-stream-call-is-landed}
 
-So `EffectError::Metered` carries what was consumed, the ledger charges it on the
-failure path, and `EffectFailed` records it — because without the record a
-replayed run reaches a different budget verdict than the one that actually
-happened.
-
-### A died-mid-stream call is `Landed`
-
-The usual reasoning about reaching the peer is inverted here. We know it reached
-the provider: we watched it generate. What is missing is the *answer*, and
-repeating the call buys a second bill for the same question. `InDoubt` would
-invite `Recovery` to resolve an outcome that is not uncertain at all.
+Once generation begins, the provider has acted. A second request can incur a second charge even if the first response never finished.
 
 A refusal *before* generation — bad request, unknown model, rate limit — is
 `DidNotHappen` and costs nothing. Rate limiting is the one case in this crate
@@ -182,32 +163,15 @@ it testable at arbitrary instants and adds no escape to the determinism gate.
 
 ### Authority narrows at the boundary
 
-A peer acts on our behalf, so the hop is governed by the caller's chain plus one
-link naming the peer. `Delegation::delegate` already refuses to widen and caps
-depth, so a hop cannot lend a peer more than the caller holds, and a request
-cannot wander arbitrarily far from the human who authorised it.
+A peer call adds one link to the caller’s delegation chain. `Delegation::delegate` limits the chain depth and rejects broader grants. For example, an agent that holds only `audit.*` cannot delegate `billing.*`. Configure the grant in the operator’s registry. The peer’s Agent Card describes capabilities and cannot authorize their use.
 
-A grant wider than the caller's own authority is **refused, not clipped**.
-Clipping would silently absorb a misconfiguration; an operator who granted a peer
-`billing.*` from an agent holding only `audit.*` has made a mistake worth seeing.
+### Peer failures and untrusted responses {#and-the-rest-is-the-usual-discipline}
 
-The grant comes from the operator's registry, never from the peer's agent card —
-for exactly the reason MCP annotations are not taken from a server. A party
-describing its own privileges is not a source of truth about them.
-
-### And the rest is the usual discipline
-
-Fail closed on an unregistered peer. Responses untrusted — a peer feels like ours
-because it is our agent, but it runs elsewhere, under someone else's control, and
-may itself have read the internet. And a disposition on every failure that says
-whether the request reached the far side.
+The runtime rejects unregistered peers. Treat every response as untrusted, even from a peer you operate. It may include content from an external source. Before retrying a failed request, check its disposition to determine whether it could have reached the peer.
 
 ## Calling peers and models over the wire
 
-The drivers are off by default and thin. What each carries is a
-**failure mapping**, and that is the entire design content — the JSON is
-commodity, the mapping decides whether a request may be sent again and whether
-the budget is telling the truth.
+Enable the driver for the protocol you use. Its failure mapping affects both retry decisions and budget accounting.
 
 ### Which revisions this plane speaks {#protocol-revisions}
 
@@ -253,6 +217,8 @@ Wire a remote server with `--mcp NAME=https://host/path`. Set
 egress destination. The client follows no redirects. If a legacy session
 expires during a mutation, check the outcome before reconnecting. The SDK
 limits each JSON response and each SSE event to 16 MiB.
+[`agentplane mcp check`](@/docs/cookbook.md#discover-is-a-diff-not-a-source)
+compares a server's listing with the grants before anything runs.
 
 `McpClient` is a host, not only a tool transport. It uses one explicit
 `host_info()` capability profile: Tasks are negotiated; elicitation, sampling,
@@ -327,21 +293,20 @@ Loopback is permitted only through a `testkit`-gated opt-in, and only for a host
 that *is* a loopback literal or `localhost`, never one that merely resolved
 there.
 
-The server provides `GetTask`, `ListTasks`, streaming/subscription,
-cancellation, durable push, and extended cards. A returned Task becomes a typed
-`PeerTask`; `PeerTaskCall` polls it as an untrusted journaled effect under the
-same peer grant and the same run's credential, and `PeerTaskCancel` asks the
-peer to stop it, so a run that commissioned remote work and is itself cancelled
-propagates the stop rather than leaving the peer spending on an answer nobody
-will read. The cancel is cooperative and safely retryable: a repeat of one that
-landed meets the protocol's `TaskNotCancelable` refusal, never a second act.
-Under a manifest, reading or cancelling a task at a peer (`cx.peer_task`,
-`cx.cancel_peer_task`) requires the manifest to grant some capability at that
-peer.
-Strict replay reads the recorded snapshot and never polls again. Subscription
-remains a server-side journal view rather than a second client event channel;
-outbound callers use explicit polling or an application webhook mapped into the
-existing inbound-event boundary.
+The server provides `GetTask`, `ListTasks`, streaming and subscription,
+cancellation, durable push, and extended cards. Strict replay reads recorded
+snapshots and never polls again.
+
+- **Read.** A returned Task becomes a typed `PeerTask`. `PeerTaskCall` polls it
+  as an untrusted journaled effect under the same peer grant and credential.
+- **Cancel.** `PeerTaskCancel` asks the peer to stop it, so a cancelled run does
+  not leave the peer spending. It is cooperative and safe to repeat: a repeat of
+  one that landed meets the protocol's `TaskNotCancelable`.
+- **Grant.** Under a manifest, reading or cancelling a task at a peer
+  (`cx.peer_task`, `cx.cancel_peer_task`) requires a grant of some capability at
+  that peer.
+- **Wait.** Subscription is server-side only. An outbound caller polls, or maps
+  a webhook into the inbound-event door.
 
 A2A tasks are long-running and stateful, so "did the peer act?" is not a detail.
 
@@ -459,7 +424,7 @@ route authenticates, and an Agent Card is public by definition.
 |---|---|
 | `SendMessage` | blocking returns a completed `Task` with the answer artifact; `returnImmediately` returns a working `Task` |
 | `GetTask` | state, bounded input history, and replay-reconstructed terminal artifacts |
-| `CancelTask` | a durable stop request; the task stays `WORKING`. It reaches failed, exhausted and withheld runs too; a closed or quarantined run answers `-32002` |
+| `CancelTask` | a durable stop request; the task stays `WORKING` until the run has unwound. A withheld task can be cancelled; a finished one answers `-32002` |
 | `GetExtendedAgentCard` | the authenticated card |
 | `SendStreamingMessage`, `SubscribeToTask` | SSE status and artifact updates, read from the journal; terminal subscription is refused; at most `streams_per_caller` (default 8) open per peer |
 | `ListTasks` | newest-first, cursor-paginated and per-task-authorized, with context/status/time filters, bounded history and optional artifacts — both bounded, see below |
@@ -471,7 +436,19 @@ call answers 401 whatever it names. A continuation does not take
 `taskPushNotificationConfig`; register with `CreateTaskPushNotificationConfig`.
 A withheld run reads `TASK_STATE_AUTH_REQUIRED`, an interrupted state: a
 continuation is refused because the run resumes when the deployment restores its
-authority, not on a message.
+authority, not on a message, and the status message says so.
+
+**A finished task stays finished.** A task is its run up to the run's first
+ending. A failed, exhausted or quarantined run can still be
+[recovered by its operator](@/docs/operations.md), and what happens then is on
+the operator's side: every read, list, subscription, delivery and cancel of the
+task goes on answering `FAILED`. A failed task's status message names the kind of
+ending in a fixed sentence and never the recorded reason.
+
+**A run outlives the connection that asked for it.** A client that disconnects
+from a blocking `SendMessage` ends its own wait. Sending the same `messageId`
+again finds the run: while it works, a blocking call waits for its end and
+counts against `streams_per_caller`; afterwards it reads the finished task.
 
 **A task belongs to the peer that admitted it.** Every method that names a task
 — `GetTask`, `CancelTask`, `SubscribeToTask`, a continuation, every push-config
@@ -484,21 +461,18 @@ can say so in its own words. A fault on the plane's side answers `-32603` with
 one fixed sentence; the detail goes to the operator's log.
 
 **`ListTasks` bounds both of its expensive answers, and says when a bound
-bit.** Every listing is bounded by `filter_scan_budget` (default 1024 of the
-caller's own tasks) because the spec's `totalSize` is the exact
-pre-pagination count — the listing's total on every page — and an unbounded listing would buy a scan of every task
-the caller ever opened. The candidates are read from an index of the runs each
-peer admitted, maintained by the journal in the write that records each
-admission, so another peer's runs and the embedder's cost a listing nothing —
-neither a read nor a charge against the budget — and the plane's other traffic
-does not refuse your listing. `statusTimestampAfter` ends the scan at the first
-older task, because the index is newest first. Over budget is a refusal naming
-`statusTimestampAfter` as the lever that narrows from the index, never a
-quietly truncated total. Artifacts
-are bounded too — reassembling them replays each task's run — so a page past the
-budget returns the remaining tasks without artifacts and marks each with
-`io.agentplane.a2a/artifactsOmitted` in `Task.metadata`. `GetTask` on a marked
-id recovers them. A bounded result must not be shaped like a complete one.
+bit.**
+
+- **The scan.** Every listing is bounded by `filter_scan_budget` (default 1024
+  of the caller's own tasks), because the spec's `totalSize` is the exact count
+  before pagination. Candidates come from an index of the runs each peer
+  admitted, newest first, so other peers' runs cost nothing and
+  `statusTimestampAfter` ends the scan at the first older task. Over budget is a
+  refusal naming that filter, never a truncated total.
+- **The artifacts.** Reassembling them replays each task's run. A page past the
+  budget returns the remaining tasks without artifacts and marks each with
+  `io.agentplane.a2a/artifactsOmitted` in `Task.metadata`. `GetTask` on a marked
+  id recovers them.
 
 **One task has one state, whichever surface reports it.** `GetTask`, the row a
 task occupies in `ListTasks`, and the snapshot a subscription opens with answer
@@ -539,17 +513,19 @@ or a server-role message is refused rather than accepted as ordinary input.
 **Context continues with a new task; task input continues the same run.** A
 message carrying only `contextId` opens another immutable run in the same case.
 A message carrying `taskId` must name an `INPUT_REQUIRED` run and completes the
-exact journaled wait effect on which it stopped. The event store inserts and
-claims that message for the named run in one backend transaction; ordinary
-correlation matching would be wrong because two tasks may wait on the same
-business key. The authenticated peer and stable `messageId` form the dedup
-identity, a supplied `contextId` must match, and retrying the message after it
-completed the task returns the current Task rather than applying it twice.
+wait on which it stopped, claimed for that run in one store transaction. Matching
+by correlation would be wrong here, because two tasks may wait on one business
+key. An agent that declares [a conversation](@/docs/chat.md) stays
+`INPUT_REQUIRED` after each answer and is continued the same way.
+
+The authenticated peer and the stable `messageId` form the dedup identity, and a
+supplied `contextId` must match. A retry after the task completed returns the
+current Task.
+
 Policy is asked twice: `a2a:task.continue` on the task, and `a2a:event.deliver`
-on the kind the task awaits — the question `POST /events` asks as
-`api:event.deliver` — so a rule narrowing which kinds a peer may supply holds
-on both doors. The shipped bundle grants it on no kind; its commented rule is
-the shape for naming the kinds a peer may answer.
+on the kind the task awaits, as `POST /events` asks `api:event.deliver`. The
+shipped bundle grants the second on no kind; its commented rule shows how to
+name the kinds a peer may answer.
 
 **The 1.0 method names only.** 1.0 renamed every method; `message/send` was 0.3.
 A server that answers both accepts clients which have silently lost half the
@@ -700,8 +676,8 @@ redb and PostgreSQL persist cursor, retry instant, attempt count and diagnostic.
 Several active-active workers may duplicate delivery, which receivers are
 required to process idempotently; monotonic advancement prevents regression.
 Failures back off exponentially, terminal acknowledgement removes the config,
-and registering after completion starts at the terminal record so it is not an
-inert promise.
+and registering after completion starts at the record that ended the task so it
+is not an inert promise.
 
 **A sweep is bounded, not serialised.** Registrations share no cursor, no
 receiver and no task, so nothing about the cursor discipline requires them to be
@@ -775,10 +751,9 @@ continues, any instance can serve it, and the events cannot disagree with histor
 because they *are* history. The cost is a poll rather than a push — one indexed
 read per subscriber per interval — and it is stated rather than hidden.
 
-The stream stays open across `INPUT_REQUIRED`: a person's decision continues
-the same task. It ends when the run concludes — including a withheld conclusion,
-reported as `AUTH_REQUIRED`, which a client re-subscribes to follow — or when
-this instance stops. A client that would rather not hold a connection for a waiting run can
+The stream stays open across `INPUT_REQUIRED` and `AUTH_REQUIRED`: a person's
+decision or a restored authority continues the same task. It ends when the task
+does, or when this instance stops. A client that would rather not hold a connection for a waiting run can
 drop it and re-subscribe at any time; reconnecting costs nothing, since the
 stream is rebuilt from history rather than resumed from memory.
 
@@ -806,9 +781,17 @@ engine.
 handle still means something after a restart or from another instance.
 `tasks/cancel` is the runtime's own cancellation, recorded and honoured before
 the run's next effect. Both act only on runs the asker admitted — any other run id
-answers as no such task — and a completed task hands back the call's own result,
-a cancelled one reads `cancelled`, a suspended or withheld one reads `working`,
-and any other concluded run reads `failed`.
+answers as no such task. A cancelled run reads `cancelled` and a suspended or
+withheld one `working`. Every other run that has ended reads `completed` and
+hands back the result `tools/call` would have given, with `isError` where the
+goal was not reached: the extension keeps `failed` for a call that ended in a
+JSON-RPC error. As over A2A, a finished task never changes, whatever an operator
+does with its run.
+
+**A call the plane will not take is an answer.** A policy refusal, a halt, a full
+quota, a shutdown and arguments an agent cannot read its data subject from each
+come back as an `isError` result with a fixed sentence, so the model is told
+whether trying again can help. `-32603` is a fault on the plane's side.
 
 **A host that cannot hold a task is offered only what never needs one.** A run
 may suspend when its agent declares oversight, a grant asks for approval, a
@@ -991,23 +974,22 @@ A generated refusal consumes the reported usage. A transport failure before gene
   completion. A retained response id remains an operational correlation handle,
   never replay truth.
 
-* **Bedrock streams conservatively.** Converse text, governed inline
-  images/documents, tools/results, signed or redacted reasoning continuation,
-  usage, truncation, native JSON Schema and forced-tool fallback are supported.
-  Document names are constant and neutral because Bedrock treats them as model
-  input. A tool result goes as JSON only when it is an object, the one kind
-  Converse accepts there; any other output goes as text. `ConverseStream` is
-  the default; `.buffered()` opts out. Region, stream mode and schema mode enter the
-  provider profile. Access, validation and not-found errors are refusals;
-  throttling and model-not-ready are retryable. Stream failures follow the three-rung ladder
-  above, reaching `Interrupted` because `ConverseStream` reports usage in its
-  metadata event. A *universal* reasoning-effort mapping
-  remains refused rather than guessed across model families; a **declared** one
-  is rendered. `.reasoning(ReasoningDialect::Nova)` names the family a driver
-  instance serves and sends Amazon Nova 2 extended thinking as
-  `additionalModelRequestFields.reasoningConfig` — declared rather than read off
-  the model id, in the request profile so switching it is divergence, and
-  refusing the levels Nova has no counterpart for rather than collapsing them.
+* **Bedrock streams conservatively.** Supported: Converse text, governed inline
+  images and documents, tools and results, signed or redacted reasoning
+  continuation, usage, truncation, native JSON Schema and forced-tool fallback.
+  * `ConverseStream` is the default and `.buffered()` opts out. Region, stream
+    mode and schema mode enter the provider profile.
+  * Document names are constant and neutral, because Bedrock treats them as
+    model input. A tool result goes as JSON only when it is an object, the one
+    kind Converse accepts there; other output goes as text.
+  * Access, validation and not-found errors are refusals. Throttling and
+    model-not-ready are retryable. Stream failures follow the ladder above,
+    reaching `Interrupted` because `ConverseStream` reports usage.
+  * Reasoning depth is rendered only when declared.
+    `.reasoning(ReasoningDialect::Nova)` names the family an instance serves and
+    sends Amazon Nova 2 extended thinking as
+    `additionalModelRequestFields.reasoningConfig`. It is part of the request
+    profile, and levels Nova has no counterpart for are refused.
 
 * **The model's account of its reasoning is asked for, never parsed out.**
   `ModelCall::with_reasoning_summary` — or `reasoning_summary: true` on a

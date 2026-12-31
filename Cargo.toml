@@ -1,6 +1,6 @@
 [package]
 name         = "agentplane"
-version      = "0.66.0"
+version      = "0.67.0"
 edition      = "2024"
 rust-version = "1.94.1"
 license      = "MIT OR Apache-2.0"
@@ -50,6 +50,9 @@ manifest = ["dep:serde-saphyr", "dep:serde_path_to_error", "dep:jsonschema", "de
 # Audit commands verify signatures and witness checkpoints. serve drains on SIGTERM.
 # Ship the deterministic provider separately from testkit fault injection.
 cli = ["manifest", "redb", "providers", "bedrock", "fake-model", "signing", "witness-http", "tokio/signal", "dep:tracing-subscriber", "dep:clap"]
+# The CLI with every transport, surface and store: the released binary and the
+# `:full` image. `testkit` and `dev` stay out of it.
+cli-full = ["cli", "mcp", "mcp-stdio", "mcp-http", "mcp-server-http", "a2a", "a2a-server", "ag-ui", "http", "cedar", "keyring", "media", "opendal", "signing", "witness-http", "postgres", "push"]
 # Content-addressed storage for payloads outside the journal.
 opendal = ["dep:opendal"]
 # Sealing payloads makes them unreadable after the last recoverable key is destroyed.
@@ -84,6 +87,8 @@ a2a = ["dep:reqwest"]
 acp = []
 # A2A 1.0 server, including push notification configs.
 a2a-server = ["http", "manifest", "push", "dep:async-stream"]
+# AG-UI 1.0 server: a declared conversation in a web page.
+ag-ui = ["http", "manifest", "dep:async-stream"]
 # Webhook delivery for A2A push notifications: a durable config store plus
 # SSRF-guarded outbound POSTs.
 push = ["dep:reqwest", "dep:hmac"]
@@ -102,7 +107,8 @@ async-trait = "0.1"
 base64 = "0.23"
 serde       = { version = "1", features = ["derive"] }
 # Feature unification can enable preserve_order. core::canon sorts keys explicitly.
-serde_json  = "1.0.157"
+# float_roundtrip: a number read back must be the number that was hashed.
+serde_json  = { version = "1.0.157", features = ["float_roundtrip"] }
 # Derive the tool argument schema from its Rust type.
 schemars    = "1"
 jsonschema  = { version = "0.56.0", default-features = false, optional = true }
@@ -191,7 +197,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 # `Subscriber::current_span`'s type, which `tracing` does not re-export.
 tracing-core = "0.1"
 
-# Install the command-line tools with `cargo install agentplane --features cli`.
+# Install the command-line tools with `cargo install agentplane --features cli-full`.
 [[bin]]
 name              = "agentplane"
 path              = "src/bin/agentplane.rs"
@@ -222,6 +228,11 @@ required-features = ["bedrock"]
 [[example]]
 name              = "gate_bench"
 required-features = ["redb", "cedar"]
+
+# One Rust tool behind one manifest grant, with no network and no key.
+[[example]]
+name              = "first_tool"
+required-features = ["redb", "manifest"]
 
 [[example]]
 name              = "hello_skill"

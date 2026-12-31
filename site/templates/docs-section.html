@@ -1,34 +1,39 @@
 {% extends "base.html" %}
 {% block content %}
-<div class="docs-layout">
-  <aside class="sidebar" aria-label="Documentation">
-    {% include "docs-nav.html" %}
-  </aside>
-
-  <article class="doc">
-    <header>
-      <h1>{{ section.title }}</h1>
-      <p class="lede">{{ section.extra.lede | default(value=section.description) | safe }}</p>
-    </header>
-
+<div class="docs-layout hub wrap">
+  {% include "docs-nav.html" %}
+  <div class="catalog">
+    <h1>{{ section.title }}</h1>
+    <p class="lede">Run your first agent, connect tools and learn how agentplane recovers work after an interruption.</p>
+    <div class="shortcuts">
+      <a href="{{ get_url(path='@/docs/first-agent.md') }}">
+        <svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg>
+        <strong>Start with YAML</strong>Run the CLI without a model key.
+      </a>
+      <a href="{{ get_url(path='@/docs/python.md') }}">
+        <svg class="icon" aria-hidden="true"><use href="#i-code"/></svg>
+        <strong>Use Python</strong>Save and replay a run in Python.
+      </a>
+      <a href="{{ get_url(path='@/docs/getting-started.md') }}#add-the-crate">
+        <svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg>
+        <strong>Embed in Rust</strong>Write and register a skill.
+      </a>
+    </div>
     {% for group in config.extra.doc_groups %}
-    <section class="group">
+    <section class="group" id="{{ group | slugify }}">
       <h2>{{ group }}</h2>
-      {%- if config.extra.doc_group_lede[group] %}
-      <p class="fine">{{ config.extra.doc_group_lede[group] }}</p>
-      {%- endif %}
-      <div class="cards">
-      {%- for p in section.pages %}
-      {%- if p.extra.group == group %}
-        <a class="card" href="{{ p.permalink }}">
-          <h3>{{ p.title }}</h3>
-          <p>{{ p.description }}</p>
+      <div class="guide-list">
+        {% for p in section.pages %}
+        {% if p.extra.group == group %}
+        <a href="{{ p.permalink }}">
+          <h3>{{ p.title }} <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></h3>
+          {{ p.description }}
         </a>
-      {%- endif %}
-      {%- endfor %}
+        {% endif %}
+        {% endfor %}
       </div>
     </section>
     {% endfor %}
-  </article>
+  </div>
 </div>
 {% endblock content %}

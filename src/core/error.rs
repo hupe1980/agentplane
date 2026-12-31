@@ -214,6 +214,20 @@ pub enum RuntimeError {
     )]
     ReservedEventKind { kind: String },
 
+    /// A message reached a conversation while its agent was still answering.
+    ///
+    /// Refused rather than queued: the answer under way may already have made
+    /// it pointless, and the sender can send it again.
+    #[error("run {run} is still working on the last message; send this one again once it answers")]
+    ConversationBusy { run: crate::core::RunId },
+
+    /// A message reached a conversation that takes no more.
+    #[error("this conversation is over, because {why}; the message was not taken")]
+    ConversationOver {
+        run: crate::core::RunId,
+        why: crate::journal::Ending,
+    },
+
     /// An open run would continue under policy semantics other than the bundle
     /// recorded at admission.
     ///
@@ -389,6 +403,13 @@ pub enum RuntimeError {
     #[error(transparent)]
     QuotaExceeded(#[from] crate::quota::QuotaError),
 
+    /// An event was to start an agent, and its data lacks the declared input.
+    #[error(
+        "the event's data has nothing at '{pointer}', which agent '{agent}' takes its input \
+         from — see `spec.triggers`"
+    )]
+    EventInputMissing { agent: String, pointer: String },
+
     /// This instance is shutting down, so nothing was admitted.
     ///
     /// Back-pressure, not a verdict: the work is fine and another instance will
@@ -479,9 +500,9 @@ pub enum RuntimeError {
     /// move is named in it and a caller matching on the class should be able to
     /// route them there.
     #[error(
-        "run {run} is quarantined, and cancelling unwinds — which is exactly what a run holding \
-         an unknown outcome must not do. Answer the doubt and reopen it, or abandon it, which \
-         closes it without unwinding"
+        "run {run} is quarantined, so its work can be neither undone nor kept by a stop: an \
+         outcome it holds is unknown. Answer the doubt and reopen it, or abandon it, which closes \
+         it where it stands"
     )]
     CannotUnwind { run: String },
 
@@ -1074,12 +1095,13 @@ pub enum StepError {
     ///
     /// Not a fault: somebody stopped the run, and the hop that found the
     /// request recorded it and dispatched nothing. Never handed to a model as
-    /// a tool error — the run ends, its work is unwound, and it concludes
-    /// `cancelled` under the asker's name.
+    /// a tool error — the run ends, its work is unwound or kept as `mode`
+    /// says, and it concludes `cancelled` under the asker's name.
     #[error("stopped by {actor}: {reason}")]
     Cancelled {
         actor: crate::core::Operator,
         reason: String,
+        mode: crate::core::StopMode,
     },
 
     /// **Not a failure.** The run is waiting for something that has not
@@ -1229,6 +1251,16 @@ pub enum PolicyError {
     /// the information-flow decision to the outbound call.
     #[error("sink '{sink}' does not bind the arguments it sends to the value checked by policy")]
     UnboundSinkArguments { sink: String },
+
+    /// The value a sink would send holds an object shaped like a label.
+    ///
+    /// Policy is shown labels without their data-subject references, so such
+    /// an object would send a field no rule was shown.
+    #[error(
+        "sink '{sink}' would send an object with the members of a label \
+         (provenance, trust, sensitivity, data_subjects), and policy is not shown all of it"
+    )]
+    LabelShapedArguments { sink: String },
 
     /// A caller tried to dispatch an outbound-value effect through the generic
     /// effect API, bypassing information-flow enforcement.
@@ -1509,7 +1541,7 @@ pub enum StoreError {
     /// a hold on it would preserve nothing.
     #[error(
         "case {case} was erased at {at} ({reason}); an erased case cannot be reopened, \
-         written or held, because the key its data was sealed under is gone"
+         written, held or added to, because the key its data was sealed under is gone"
     )]
     CaseErased {
         case: String,
@@ -1571,6 +1603,39 @@ pub enum StoreError {
         current: u64,
     },
 
+    /// The correlation keys of one message name two different open cases.
+    ///
+    /// Nothing was written. Every key has to identify the matter on its own,
+    /// so two open cases behind one set of keys means either that the keys
+    /// carry something broader than a matter — an agent, a customer — or that
+    /// one matter was opened twice. Joining either case would file the message
+    /// under a matter somebody else's key names.
+    #[error(
+        "correlation key {key} names open case {other}, and another key of the same message \
+         names open case {case}; nothing was written. Every key must identify the matter on \
+         its own — compose a scoped identity into one key"
+    )]
+    CorrelationConflict {
+        key: String,
+        case: String,
+        other: String,
+    },
+
+    /// The correlation keys name an open case of another kind.
+    ///
+    /// Nothing was written. The kind decides what a matter is governed as, so
+    /// a message for one kind never joins a case of another.
+    #[error(
+        "the correlation keys name open case {case} of kind '{found}', and the run asked for \
+         kind '{requested}'; nothing was written. Use a key namespace per kind, or name the \
+         kind the case has"
+    )]
+    CaseKindMismatch {
+        case: String,
+        found: String,
+        requested: String,
+    },
+
     /// Closure was refused because the case still owes obligations.
     ///
     /// A business refusal, not a store fault, and the type is what keeps the
@@ -1585,7 +1650,7 @@ pub enum StoreError {
     )]
     ObligationsOutstanding { case: String, outstanding: usize },
 
-    /// A write was refused because the matter is closed.
+    /// A new obligation or a new run was refused because the matter is closed.
     ///
     /// *A closed case owes nothing* is a property of the store, not of the order
     /// two callers ran in: closure refuses an outstanding obligation, and this
@@ -1598,8 +1663,8 @@ pub enum StoreError {
     /// reopened the case for them would decide on somebody's behalf that an
     /// audited closure did not stand.
     #[error(
-        "case {case} is closed; reopen it before registering an obligation, because \
-         closure is when people stop looking"
+        "case {case} is closed; reopen it before registering an obligation or attaching a \
+         run, because closure is when people stop looking"
     )]
     CaseClosed { case: String },
 
@@ -1978,7 +2043,7 @@ debug_is_display!(RuntimeError, SkillError, StepError);
 /// deployment a counterparty or a calling model has no use for and a prober
 /// has every use for. One helper for every surface that serves strangers, so
 /// no surface words its own and one of them leaks.
-#[cfg(any(feature = "a2a-server", feature = "mcp-server"))]
+#[cfg(any(feature = "a2a-server", feature = "ag-ui", feature = "mcp-server"))]
 pub(crate) fn withheld_fault(
     surface: &'static str,
     doing: &str,

@@ -1,16 +1,11 @@
 +++
 title = "Documentation"
-description = "Guides, architecture, security model, operations and the EU AI Act mapping for agentplane — a durable, replayable, policy-governed agent runtime in Rust."
+description = "Build AI agents with agentplane. Find CLI, YAML, Rust and Python tutorials, MCP tool policies, crash recovery guides and deployment instructions."
 sort_by = "weight"
+insert_anchor_links = "heading"
 template = "docs-section.html"
 page_template = "docs-page.html"
 
 [extra]
-lede = """
-Grouped in the order most people need them. If you are evaluating rather \
-than building, start with <strong>Trust</strong> — what is provable, and what \
-each proof deliberately does not cover — then <strong>Operate</strong>, which \
-says plainly what is pre-alpha, what is deliberately absent, and how to check \
-either answer yourself.
-"""
+search_title = "AI runtime documentation for Rust and Python"
 +++

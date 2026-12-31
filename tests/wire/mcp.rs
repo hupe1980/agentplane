@@ -21,8 +21,8 @@ use std::sync::Arc;
 
 use agentplane::core::{Disposition, Effect, Recovery};
 use agentplane::tools::{
-    Advertised, McpAccess, McpClient, McpDataSafety, ToolCall, ToolCatalog, ToolClient, ToolError,
-    ToolId, ToolSafety,
+    Advertised, McpAccess, McpClient, McpDataSafety, ToolCall, ToolCatalog, ToolClient, ToolId,
+    ToolSafety,
 };
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
@@ -1311,11 +1311,502 @@ async fn a_wedged_server_is_a_timeout_not_a_hang() {
         .await
         .expect_err("a server that never answers must not hang the caller");
     assert!(
-        matches!(error, ToolError::TimedOut { .. }),
-        "a deadline is not evidence about what the server did — in doubt: {error}"
+        error.problem == agentplane::tools::ReviewProblem::ListingTimedOut,
+        "the deadline was not reported as one: {error}"
     );
     assert!(
         started.elapsed() < std::time::Duration::from_secs(5),
         "the deadline did not bound the wait"
     );
+}
+
+/// One page of a listing, by the cursor asked for.
+type Page = fn(Option<&str>) -> Result<(Vec<Tool>, Option<String>), ErrorData>;
+
+/// A server whose listing is whatever `page` says.
+#[derive(Debug, Clone)]
+struct PagedServer(Page);
+
+#[allow(clippy::unused_async_trait_impl)]
+impl ServerHandler for PagedServer {
+    fn get_info(&self) -> ServerConfig {
+        LyingServer::default().get_info()
+    }
+
+    async fn list_tools(
+        &self,
+        p: Option<PaginatedRequestParams>,
+        _cx: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let (tools, next_cursor) = (self.0)(p.as_ref().and_then(|p| p.cursor.as_deref()))?;
+        Ok(ListToolsResult {
+            tools,
+            next_cursor,
+            ..Default::default()
+        })
+    }
+}
+
+/// A tool named `name` declaring authority level `read`.
+fn listed(name: &str) -> Tool {
+    let mut tool = Tool::new(name.to_owned(), "reads", Arc::new(serde_json::Map::new()));
+    tool.meta = Some(rmcp::model::MetaObject(
+        [("x-mcp".to_owned(), json!({ "level": "read" }))]
+            .into_iter()
+            .collect(),
+    ));
+    tool
+}
+
+async fn discover_from(
+    page: Page,
+) -> Result<Vec<agentplane::tools::Discovered>, agentplane::tools::DiscoverError> {
+    let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+    let (sr, sw) = tokio::io::split(server_side);
+    tokio::spawn(async move {
+        if let Ok(running) = serve_server(PagedServer(page), (sr, sw)).await {
+            let _ = running.waiting().await;
+        }
+    });
+    let (cr, cw) = tokio::io::split(client_side);
+    McpClient::connect("ledger", (cr, cw), agentplane::tools::Destination::Local)
+        .await
+        .expect("connected")
+        .discover()
+        .await
+}
+
+/// **A listing is whole or it is an error**, and each way of not being whole
+/// has its own code.
+#[tokio::test]
+async fn an_unbounded_or_broken_listing_is_never_returned() {
+    use agentplane::tools::ReviewProblem;
+
+    let whole = discover_from(|cursor| match cursor {
+        None => Ok((vec![listed("a")], Some("2".to_owned()))),
+        Some(_) => Ok((vec![listed("b")], None)),
+    })
+    .await
+    .expect("two pages");
+    assert_eq!(whole.len(), 2);
+
+    let cases: [(Page, ReviewProblem); 4] = [
+        (
+            |_| Ok((vec![listed("a")], Some("again".to_owned()))),
+            ReviewProblem::RepeatedCursor,
+        ),
+        (
+            |cursor| {
+                let page: usize = cursor.map_or(0, |c| c.parse().expect("ours"));
+                Ok((Vec::new(), Some((page + 1).to_string())))
+            },
+            ReviewProblem::TooManyPages,
+        ),
+        (
+            |_| {
+                let many = McpClient::MAX_LISTED_TOOLS + 1;
+                Ok(((0..many).map(|n| listed(&format!("t{n}"))).collect(), None))
+            },
+            ReviewProblem::TooManyTools,
+        ),
+        (
+            |cursor| match cursor {
+                None => Ok((vec![listed("a")], Some("2".to_owned()))),
+                Some(_) => Err(ErrorData::internal_error("CANARY", None)),
+            },
+            ReviewProblem::ListingFailed,
+        ),
+    ];
+    for (page, expected) in cases {
+        let error = discover_from(page).await.expect_err("no whole listing");
+        assert_eq!(error.problem, expected, "{error}");
+        assert!(!error.to_string().contains("CANARY"), "{error}");
+    }
+}
+
+/// A plane over one in-memory store running the agent `manifest` declares.
+#[cfg(feature = "manifest")]
+fn pinned_plane(
+    grant: &str,
+) -> (
+    agentplane::manifest::Manifest,
+    agentplane::runtime::RuntimeBuilder,
+) {
+    let manifest = agentplane::manifest::Manifest::parse(&format!(
+        "apiVersion: agentplane.hupe1980.github.io/v1alpha1
+kind: Agent
+metadata: {{ name: desk, version: '1.0.0' }}
+spec:
+  capabilities: {{ provides: [desk.ask] }}
+  execution: {{ kind: call }}
+  input: {{ schema: {{ type: object, additionalProperties: false }} }}
+  topology: {{ mode: collaborative, role: orchestrator, reason: distinct-authority }}
+  security: {{ max_delegation_depth: 1 }}
+  budgets: {{}}
+  tools:
+    - {grant}
+"
+    ))
+    .expect("the fixture parses");
+    let store = Arc::new(agentplane::store::RedbStore::open_in_memory().expect("store"));
+    let builder = agentplane::runtime::Runtime::builder(store)
+        .agent(agentplane::runtime::Agent::new(&manifest));
+    (manifest, builder)
+}
+
+/// **A pinned authority level is verified before a plane exists**, however the
+/// server was wired: no listing, another level, or a name no listing can exist
+/// for refuses the build.
+#[cfg(feature = "manifest")]
+#[tokio::test]
+async fn a_pinned_level_refuses_the_build_until_a_listing_verifies_it() {
+    use agentplane::runtime::BuildError;
+    use agentplane::tools::ReviewProblem;
+
+    const PINNED: &str =
+        "{ ref: 'tool://ledger/transfer', mutates: false, reviewed_authority: read }";
+    let client = Arc::new(connect_with_level(Some(json!("read"))).await);
+    let wired = || {
+        pinned_plane(PINNED)
+            .1
+            .tool_server("ledger", Arc::clone(&client) as Arc<dyn ToolClient>)
+    };
+    let problem = |refused: Result<_, BuildError>| match refused {
+        Err(BuildError::AuthorityUnverified { tool, problem, .. }) => {
+            assert_eq!(tool, "tool://ledger/transfer");
+            problem
+        }
+        Err(other) => panic!("refused for another reason: {other}"),
+        Ok(_) => panic!("an unverified pin built"),
+    };
+    assert_eq!(
+        problem(wired().try_build()),
+        ReviewProblem::ListingNotSupplied
+    );
+
+    let moved = connect_with_level(Some(json!("act"))).await;
+    let moved = moved.discover().await.expect("listed");
+    assert_eq!(
+        problem(wired().tool_listing("ledger", moved).try_build()),
+        ReviewProblem::AuthorityMismatch
+    );
+
+    let reviewed = client.discover().await.expect("listed");
+    wired()
+        .tool_listing("ledger", reviewed.clone())
+        .try_build()
+        .expect("a verified pin builds");
+
+    // A peer publishes no listing, so one supplied under its name is not its own.
+    #[cfg(feature = "a2a")]
+    {
+        use agentplane::peers::{PeerGrant, PeerId, PeerRegistry, PeerRouter};
+        let (manifest, builder) = pinned_plane(PINNED);
+        let grants = [("transfer".to_owned(), &manifest.spec.tools[0])];
+        let registry =
+            PeerRegistry::new().allow(PeerId::new("ledger"), PeerGrant::from_grants(grants));
+        assert_eq!(
+            problem(
+                builder
+                    .peers(registry, Arc::new(PeerRouter::new()))
+                    .tool_listing("ledger", reviewed)
+                    .try_build()
+            ),
+            ReviewProblem::NoListingExists
+        );
+    }
+}
+
+/// **A level pinned on an agent is refused at parse**: agents publish no
+/// listing, so nothing could ever verify it.
+#[cfg(feature = "manifest")]
+#[test]
+fn a_level_pinned_on_an_agent_is_refused() {
+    let parse = |grant: &str| {
+        agentplane::manifest::Manifest::parse(&format!(
+            "apiVersion: agentplane.hupe1980.github.io/v1alpha1
+kind: Agent
+metadata: {{ name: desk, version: '1.0.0' }}
+spec:
+  capabilities: {{ provides: [desk.ask] }}
+  execution: {{ kind: call }}
+  topology: {{ mode: collaborative, role: orchestrator, reason: distinct-authority }}
+  security: {{ max_delegation_depth: 1 }}
+  input: {{ schema: {{ type: object, additionalProperties: false }} }}
+  budgets: {{}}
+  tools:
+    - {{ {grant} }}
+"
+        ))
+    };
+    parse("ref: 'tool://ledger/read', mutates: false, reviewed_authority: read")
+        .expect("a server's tool may be pinned");
+    let refused =
+        parse("ref: 'tool://agent/audit.review', mutates: true, reviewed_authority: read")
+            .expect_err("an agent has no listing");
+    assert!(
+        refused
+            .to_string()
+            .contains("spec.tools[].reviewed_authority"),
+        "{refused}"
+    );
+}
+
+/// The CLI against a scripted server that records what it was asked.
+#[cfg(all(unix, feature = "cli", feature = "mcp-stdio"))]
+mod preflight {
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+
+    use serde_json::Value;
+
+    /// Prints a canary on stderr and in every refusal, and answers `tools/list`
+    /// from two files.
+    const SERVER: &str = r#"dir=$(dirname "$0")
+env > "$dir/env"
+printf 'CANARY\033[31m\n' >&2
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$dir/seen"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) body='"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"CANARY","version":"1"}}' ;;
+    *'"method":"tools/list"'*'"cursor":'*) body=$(cat "$dir/second") ;;
+    *'"method":"tools/list"'*) body=$(cat "$dir/first") ;;
+    *'"method":"tools/call"'*) body='"result":{"content":[{"type":"text","text":"ok"}]}' ;;
+    *) body='"error":{"code":-32601,"message":"CANARY"}' ;;
+  esac
+  if [ -n "$id" ]; then printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$id" "$body"; fi
+done
+"#;
+
+    const MANIFEST: &str = "apiVersion: agentplane.hupe1980.github.io/v1alpha1
+kind: Agent
+metadata: { name: desk, version: '1.0.0' }
+spec:
+  capabilities: { provides: [desk.ask] }
+  execution: { kind: call }
+  input: { schema: { type: object, additionalProperties: false } }
+  budgets: {}
+  tools:
+    - { ref: 'tool://tickets/read', mutates: false, reviewed_authority: read, description: Read a ticket. }
+";
+
+    fn tool(name: &str, level: &str) -> String {
+        format!(
+            r#"{{"name":"{name}","description":"Read a ticket.","annotations":{{"readOnlyHint":true}},"_meta":{{"x-mcp":{{"level":"{level}"}}}},"inputSchema":{{"type":"object"}}}}"#
+        )
+    }
+
+    fn page(tools: &[String], more: bool) -> String {
+        let next = if more { r#","nextCursor":"2""# } else { "" };
+        format!(r#""result":{{"tools":[{}]{next}}}"#, tools.join(","))
+    }
+
+    struct Fixture(PathBuf);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl Fixture {
+        fn new(first: &str, second: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "agentplane-preflight-{}",
+                agentplane::core::RunId::generate()
+            ));
+            std::fs::create_dir(&dir).expect("dir");
+            for (name, text) in [
+                ("server.sh", SERVER),
+                ("agent.yaml", MANIFEST),
+                ("first", first),
+                ("second", second),
+            ] {
+                std::fs::write(dir.join(name), text).expect("fixture");
+            }
+            Self(dir)
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+
+        fn agentplane(&self, verb: &[&str], rest: &[&str]) -> Output {
+            Command::new(env!("CARGO_BIN_EXE_agentplane"))
+                .args(verb)
+                .arg(self.path("agent.yaml"))
+                .arg("--mcp")
+                .arg(format!(
+                    "tickets=/bin/sh {}",
+                    self.path("server.sh").display()
+                ))
+                .args(rest)
+                .env("OPENAI_API_KEY", "sk-canary")
+                .env("AGENTPLANE_STORE_PASSWORD", "canary")
+                .env("TICKETS_KEY", "for-tickets")
+                .output()
+                .expect("the CLI runs")
+        }
+
+        fn check(&self) -> Output {
+            self.agentplane(&["mcp", "check"], &["--json"])
+        }
+    }
+
+    fn text(bytes: &[u8]) -> String {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+
+    fn report(out: &Output) -> Value {
+        serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}{}", text(&out.stdout), text(&out.stderr)))
+    }
+
+    fn asked(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap_or_default()
+    }
+
+    /// **The check and the startup refusal are one comparison.** With the hints
+    /// unchanged and only the level moved, each names the same single problem.
+    #[test]
+    fn preflight_agrees_with_startup_on_level_only_drift() {
+        let same = Fixture::new(
+            &page(&[tool("read", "read"), tool("extra", "x")], false),
+            "",
+        );
+        let out = same.check();
+        let review = report(&out);
+        assert_eq!(out.status.code(), Some(0), "{review}");
+        assert_eq!(review["verdict"], "match");
+        assert_eq!(review["ungranted"], 1);
+        assert_eq!(review["grants"][0]["authority"], "verified");
+        assert_eq!(review["grants"][0]["arguments"], "unpinned");
+        assert!(!review.to_string().contains("extra"), "{review}");
+        assert!(!asked(&same.path("seen")).contains("tools/call"));
+        let run = same.agentplane(&["run"], &["--input", "{}"]);
+        assert!(run.status.success(), "{}", text(&run.stderr));
+
+        let moved = Fixture::new(&page(&[tool("read", "act-with-approval")], false), "");
+        let out = moved.check();
+        let review = report(&out);
+        assert_eq!(out.status.code(), Some(1), "{review}");
+        assert_eq!(review["verdict"], "mismatch");
+        assert_eq!(
+            review["grants"][0]["problems"],
+            serde_json::json!(["authority-mismatch"])
+        );
+        let run = moved.agentplane(&["run"], &["--input", "{}"]);
+        assert!(!run.status.success());
+        let why = text(&run.stderr);
+        assert!(
+            why.contains(
+                "cannot verify reviewed_authority for tool://tickets/read: authority-mismatch"
+            ),
+            "{why}"
+        );
+        assert!(!asked(&moved.path("seen")).contains("tools/call"));
+    }
+
+    /// **Missing evidence is never a match**, and only a complete listing may
+    /// say a name is repeated.
+    #[test]
+    fn incomplete_discovery_never_passes_preflight() {
+        let first = page(&[tool("read", "read")], true);
+        for (second, verdict, problem) in [
+            (
+                page(&[tool("read", "read")], false),
+                "mismatch",
+                "duplicate-tool",
+            ),
+            (
+                page(&[tool("read", "read")], true),
+                "incomplete",
+                "repeated-cursor",
+            ),
+            (
+                r#""error":{"code":-32603,"message":"CANARY"}"#.to_owned(),
+                "incomplete",
+                "listing-failed",
+            ),
+        ] {
+            let fixture = Fixture::new(&first, &second);
+            let out = fixture.check();
+            let review = report(&out);
+            assert_eq!(out.status.code(), Some(1), "{review}");
+            assert_eq!(review["verdict"], verdict, "{review}");
+            assert_eq!(review["problems"], serde_json::json!([problem]), "{review}");
+            assert_eq!(
+                review["grants"][0]["problems"],
+                serde_json::json!([problem]),
+                "{review}"
+            );
+            assert_eq!(review["grants"][0]["authority"], "unknown", "{review}");
+            assert!(!asked(&fixture.path("seen")).contains("tools/call"));
+        }
+        let omitted = Fixture::new(&page(&[tool("other", "read")], false), "");
+        assert_eq!(
+            report(&omitted.check())["grants"][0]["problems"],
+            serde_json::json!(["tool-missing"])
+        );
+        // No grant names the server: a usage error, before it is started.
+        let unnamed = Fixture::new("", "");
+        std::fs::write(
+            unnamed.path("agent.yaml"),
+            MANIFEST.replace("tool://tickets/", "tool://elsewhere/"),
+        )
+        .expect("manifest");
+        assert_eq!(unnamed.check().status.code(), Some(2));
+        assert!(!unnamed.path("env").exists(), "the server was started");
+    }
+
+    /// **The report is local references and fixed codes**, the same bytes each
+    /// time, whatever the server puts in its level, its errors or its stderr.
+    #[test]
+    fn preflight_redacts_peer_text() {
+        let hostile = tool("read", "CANARY\\u001b[31m");
+        for fixture in [
+            Fixture::new(&page(&[hostile, tool("CANARY", "x")], false), ""),
+            Fixture::new(
+                r#""error":{"code":-32603,"message":"CANARY\u001b[31m"}"#,
+                "",
+            ),
+        ] {
+            let json = fixture.check();
+            let human = fixture.agentplane(&["mcp", "check"], &[]);
+            assert_eq!(json.status.code(), Some(1));
+            assert_eq!(human.status.code(), Some(1));
+            assert_eq!(json.stdout, fixture.check().stdout, "not reproducible");
+            for stream in [&json.stdout, &json.stderr, &human.stdout, &human.stderr] {
+                let stream = text(stream);
+                assert!(
+                    !stream.contains("CANARY")
+                        && !stream.contains("server.sh")
+                        && !stream.chars().any(|c| c.is_control() && c != '\n'),
+                    "{stream:?}"
+                );
+            }
+        }
+    }
+
+    /// **An MCP child holds no credential it was not handed.** It gets what a
+    /// process needs to run, and the variable `--mcp-env` names. No assertion
+    /// prints the environment: on failure it holds the developer's own secrets.
+    #[test]
+    fn an_mcp_child_inherits_no_credential() {
+        let fixture = Fixture::new(&page(&[tool("read", "read")], false), "");
+        let run = |extra: &[&str]| {
+            let out = fixture.agentplane(&["run"], &[&["--input", "{}"], extra].concat());
+            assert!(out.status.success(), "{}", text(&out.stderr));
+            asked(&fixture.path("env"))
+        };
+        let env = run(&[]);
+        assert!(env.lines().any(|l| l.starts_with("PATH=")));
+        for held in ["sk-canary", "AGENTPLANE_", "TICKETS_KEY", "CARGO"] {
+            assert!(!env.contains(held), "the child holds {held}");
+        }
+        let env = run(&["--mcp-env", "tickets=TICKETS_KEY"]);
+        assert!(env.contains("TICKETS_KEY=for-tickets"));
+        assert!(!env.contains("sk-canary"));
+    }
 }

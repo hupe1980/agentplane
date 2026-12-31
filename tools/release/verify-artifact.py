@@ -15,6 +15,29 @@ TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin",
            "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu")
 
 
+def gh(*args):
+    return subprocess.run(["gh", *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          stdin=subprocess.DEVNULL, timeout=60, check=False)
+
+
+def refusal(attestation, digest):
+    """Why `gh` did not verify: evidence that contradicts the archive, or none to be had.
+
+    `gh` exits 1 for both, so this asks two more questions and rejects only on
+    an answer. Anything unanswered stays unavailable.
+    """
+    listed = gh("api", f"repos/{REPO}/attestations/sha256:{digest}?per_page=1")
+    if listed.returncode:
+        return "unavailable", "no-verified-provenance"
+    if not json.loads(listed.stdout)["attestations"]:
+        # The repository answered and never attested these bytes.
+        return "rejected", "digest-not-attested"
+    if gh(*attestation).returncode:
+        return "unavailable", "no-verified-provenance"
+    # Validly signed for this repository, but not by the expected build.
+    return "rejected", "origin-mismatch"
+
+
 def verify(path, revision, target):
     match = re.fullmatch(r"agentplane-([0-9]+\.[0-9]+\.[0-9]+)-" + re.escape(target) + r"\.tar\.gz", path.name)
     if not match or target not in TARGETS or not re.fullmatch("[0-9a-f]{40}", revision):
@@ -24,14 +47,12 @@ def verify(path, revision, target):
         return "rejected", "invalid-file"
     with path.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    cmd = ["gh", "attestation", "verify", str(path.absolute()),
-           "--repo", REPO, "--signer-workflow", WORKFLOW, "--source-digest", revision,
-           "--source-ref", ref, "--deny-self-hosted-runners", "--predicate-type", PREDICATE,
-           "--format", "json"]
-    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            stdin=subprocess.DEVNULL, timeout=60, check=False)
+    attestation = ["attestation", "verify", str(path.absolute()), "--repo", REPO]
+    result = gh(*attestation, "--signer-workflow", WORKFLOW, "--source-digest", revision,
+                "--source-ref", ref, "--deny-self-hosted-runners", "--predicate-type", PREDICATE,
+                "--format", "json")
     if result.returncode:
-        return "unavailable", "no-verified-provenance"
+        return refusal(attestation, digest)
     claims = json.loads(result.stdout)
     if not isinstance(claims, list):
         return "unavailable", "unsupported-response"

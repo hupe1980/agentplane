@@ -1,8 +1,10 @@
 # pyagentplane
 
-Run durable AI agents in Python. Strict replay checks recorded calls, run status and returned JSON without contacting the model.
+`pyagentplane` runs a YAML agent in your Python process using the Rust runtime. A persistent journal lets you verify recorded calls, the final status and returned JSON offline.
 
-Install on CPython 3.10+ in a virtual environment.
+## Run and replay offline
+
+Install in a virtual environment with CPython 3.10 or later.
 
 ```sh
 python -m pip install pyagentplane
@@ -34,11 +36,11 @@ check = agent.replay(run.run_id, store="tickets.redb")
 assert check.verdict == "verified", check.diagnostics
 ```
 
-The example runs offline. Omit `store` for an in-memory run, or use `await agent.arun(...)` in an async application. [Python guide](https://hupe1980.github.io/agentplane/docs/python/)
+The example prints a run ID and `{'summary': 'fake'}`. Keep the manifest, run ID and `tickets.redb` together. Omitting `store` creates a disposable in-memory run. Serialize access to a shared redb file. Async applications can use `await agent.arun(...)` and `await agent.areplay(...)`. [Python guide](https://hupe1980.github.io/agentplane/docs/python/)
 
 ## Local models
 
-With Ollama running and `qwen3:8b` installed, run the repository example from Python.
+Start Ollama, run `ollama pull qwen3:8b` and execute the example from the repository root. Even local models require `allow_live_providers=True`.
 
 ```python
 import os
@@ -53,6 +55,6 @@ print(run.output["text"])
 
 [Images and gateway credentials](https://hupe1980.github.io/agentplane/docs/cookbook/#run-a-hugging-face-model-locally)
 
-## Tool failures
+## Remote tools
 
-The Rust runtime marks unsuccessful tool calls explicitly. A failed operation may have reached the backend. Check the recorded disposition before retrying. The [tool gateway guide](https://hupe1980.github.io/agentplane/docs/security/#governing-a-tool-call) describes backend checks and the Rust operator inbox.
+For shared access to remote tools, [serve the agent](https://hupe1980.github.io/agentplane/docs/interop/) and connect a framework client. A failed operation may have reached the backend. Check the [recorded disposition](https://hupe1980.github.io/agentplane/docs/effects/) before retrying.

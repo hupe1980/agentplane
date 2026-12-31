@@ -46,6 +46,14 @@ fn effect(n: u8) -> EffectKey {
 /// Check a [`CaseStore`].
 pub async fn check_cases(store: &Arc<dyn CaseStore>, r: &mut Report) {
     correlating_twice_yields_one_case(store, r).await;
+    a_case_learns_the_keys_it_is_joined_by(store, r).await;
+    keys_naming_two_open_cases_are_refused(store, r).await;
+    a_case_of_another_kind_is_not_joined(store, r).await;
+    keys_in_any_order_open_one_case(store, r).await;
+    a_settled_matter_takes_no_new_child(store, r).await;
+    a_warned_obligation_does_not_hide_a_pending_one(store, r).await;
+    an_imported_breach_still_owes_its_account(store, r).await;
+    a_hold_listing_resumes_past_a_released_cursor(store, r).await;
     a_closed_case_does_not_match(store, r).await;
     closing_via_set_status_also_releases_the_keys(store, r).await;
     an_unmet_obligation_blocks_closure(store, r).await;
@@ -461,7 +469,7 @@ async fn a_hold_is_placed_once_listed_and_lifted(store: &Arc<dyn CaseStore>, r: 
     // Listable by somebody who does not know the case id.
     match store.holds(None, 50).await {
         Ok(listed) => {
-            if !listed.iter().any(|(c, h)| *c == case && *h == hold) {
+            if !listed.iter().any(|(c, h)| c.case == case && *h == hold) {
                 r.record(
                     "hold",
                     "a held matter is not in the hold listing, so it can only be \
@@ -484,7 +492,7 @@ async fn a_hold_is_placed_once_listed_and_lifted(store: &Arc<dyn CaseStore>, r: 
         Err(e) => r.record("hold", format!("reading a hold failed: {e}")),
     }
     match store.holds(None, 50).await {
-        Ok(listed) if listed.iter().any(|(c, _)| *c == case) => r.record(
+        Ok(listed) if listed.iter().any(|(c, _)| c.case == case) => r.record(
             "hold",
             "a released hold is still listed — the listing has no verb that \
              empties it, so it is a level that only rises",
@@ -563,7 +571,7 @@ async fn a_conditional_release_spares_a_hold_placed_since(
         Err(e) => r.record("hold-if", format!("reading a hold failed: {e}")),
     }
     match store.holds(None, 50).await {
-        Ok(listed) if listed.iter().any(|(c, _)| *c == case) => {
+        Ok(listed) if listed.iter().any(|(c, _)| c.case == case) => {
             r.record("hold-if", "a conditionally released hold is still listed");
         }
         Ok(_) => {}
@@ -1398,6 +1406,444 @@ async fn a_write_to_a_missing_matter_is_not_found(store: &Arc<dyn CaseStore>, r:
     }
 }
 
+/// **A case joined by one key learns the others.**
+///
+/// The message that joins carries the identifiers the next one may carry alone.
+/// A key left unclaimed opens a second case for the same matter.
+async fn a_case_learns_the_keys_it_is_joined_by(store: &Arc<dyn CaseStore>, r: &mut Report) {
+    r.checked += 1;
+    let (order, invoice) = (
+        CorrelationKey::new("order", "LEARN-1"),
+        CorrelationKey::new("invoice", "LEARN-1"),
+    );
+    let Ok(opened) = store
+        .correlate_or_open("matter", &[order.clone(), order.clone()], ts(1_000))
+        .await
+    else {
+        r.record("correlation", "a repeated key refused a new case");
+        return;
+    };
+    let both = [invoice.clone(), order.clone(), invoice.clone()];
+    let joined = store.correlate_or_open("matter", &both, ts(1_001)).await;
+    if !matches!(joined, Ok(crate::case::Correlation::Attached(id)) if id == opened.case_id()) {
+        r.record(
+            "correlation",
+            format!("a message naming the case by one of two keys did not join it: {joined:?}"),
+        );
+        return;
+    }
+    let later = store
+        .correlate_or_open("matter", std::slice::from_ref(&invoice), ts(1_002))
+        .await;
+    if !matches!(later, Ok(crate::case::Correlation::Attached(id)) if id == opened.case_id()) {
+        r.record(
+            "correlation",
+            format!(
+                "a message carrying only the key the case was joined with answered {later:?} \
+                 — the case did not learn it, and the matter is now two cases"
+            ),
+        );
+    }
+    let stored = store.case(opened.case_id()).await;
+    let learned = matches!(&stored, Ok(Some(case)) if {
+        let mut keys = case.correlation.clone();
+        keys.sort();
+        keys == [invoice.clone(), order.clone()]
+    });
+    if !learned {
+        r.record(
+            "correlation",
+            format!("the case does not list the keys it answers to: {stored:?}"),
+        );
+    }
+    // Learned keys obey closure as opened ones do.
+    if store.close(opened.case_id()).await.is_err()
+        || !matches!(store.correlate(&[invoice]).await, Ok(None))
+    {
+        r.record(
+            "correlation",
+            "a closed case still answers to a learned key",
+        );
+    }
+}
+
+/// **Keys that name two open cases join neither, and change neither.**
+async fn keys_naming_two_open_cases_are_refused(store: &Arc<dyn CaseStore>, r: &mut Report) {
+    r.checked += 1;
+    let (one, two, fresh) = (keys("SPLIT-1"), keys("SPLIT-2"), keys("SPLIT-3"));
+    let (Ok(a), Ok(b)) = (
+        store.correlate_or_open("matter", &one, ts(1_000)).await,
+        store.correlate_or_open("matter", &two, ts(1_000)).await,
+    ) else {
+        r.record("correlation", "setup failed");
+        return;
+    };
+    let all = [fresh[0].clone(), two[0].clone(), one[0].clone()];
+    for (door, got) in [
+        ("correlate", store.correlate(&all).await.map(|_| ())),
+        (
+            "correlate_or_open",
+            store
+                .correlate_or_open("matter", &all, ts(1_001))
+                .await
+                .map(|_| ()),
+        ),
+    ] {
+        match got {
+            Err(StoreError::CorrelationConflict { key, case, other })
+                if key == two[0].to_string()
+                    && case == a.case_id().to_string()
+                    && other == b.case_id().to_string() => {}
+            got => r.record(
+                "correlation",
+                format!(
+                    "{door} was given the keys of two open cases and answered {got:?} — one \
+                     matter's message is filed under another"
+                ),
+            ),
+        }
+    }
+    if !matches!(store.correlate(&fresh).await, Ok(None)) {
+        r.record("correlation", "a refused correlation claimed a key");
+    }
+}
+
+/// **A message of one kind does not join a case of another**, and the refusal
+/// leaves its keys unclaimed.
+async fn a_case_of_another_kind_is_not_joined(store: &Arc<dyn CaseStore>, r: &mut Report) {
+    r.checked += 1;
+    let (known, fresh) = (keys("KIND-1"), keys("KIND-2"));
+    let Ok(_) = store.correlate_or_open("claim", &known, ts(1_000)).await else {
+        r.record("correlation", "setup failed");
+        return;
+    };
+    let both = [known[0].clone(), fresh[0].clone()];
+    match store.correlate_or_open("dispute", &both, ts(1_001)).await {
+        Err(StoreError::CaseKindMismatch {
+            found, requested, ..
+        }) if found == "claim" && requested == "dispute" => {}
+        got => r.record(
+            "correlation",
+            format!("a message of kind 'dispute' met a case of kind 'claim': {got:?}"),
+        ),
+    }
+    if !matches!(store.correlate(&fresh).await, Ok(None)) {
+        r.record("correlation", "a refused correlation claimed a key");
+    }
+}
+
+/// **Racing messages listing the same keys in opposite orders open one case.**
+///
+/// Claimed in the order given, two of them each hold the key the other needs
+/// next, and a database settles that by failing one.
+async fn keys_in_any_order_open_one_case(store: &Arc<dyn CaseStore>, r: &mut Report) {
+    const RACERS: usize = 8;
+    for round in 0..8 {
+        r.checked += 1;
+        let forward: Vec<CorrelationKey> = (0..6)
+            .map(|n| CorrelationKey::new("order", format!("ORDER-{round}-{n}")))
+            .collect();
+        let mut tasks = Vec::with_capacity(RACERS);
+        for racer in 0..RACERS {
+            let store = Arc::clone(store);
+            let mut k = forward.clone();
+            if racer % 2 == 1 {
+                k.reverse();
+            }
+            tasks.push(tokio::spawn(async move {
+                store.correlate_or_open("matter", &k, ts(3_000)).await
+            }));
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for t in tasks {
+            match t.await {
+                Ok(Ok(c)) => {
+                    ids.insert(c.case_id());
+                }
+                got => {
+                    r.record(
+                        "correlation",
+                        format!("a racing correlation failed outright: {got:?}"),
+                    );
+                    return;
+                }
+            }
+        }
+        if ids.len() != 1 {
+            r.record(
+                "correlation",
+                format!("one set of keys in two orders opened {} cases", ids.len()),
+            );
+        }
+    }
+}
+
+/// **A closed matter takes no new run, an erased one no new run or blob, and a
+/// missing one nothing at all.** A run already attached stays attached.
+async fn a_settled_matter_takes_no_new_child(store: &Arc<dyn CaseStore>, r: &mut Report) {
+    r.checked += 1;
+    let (joined, late) = (RunId::generate(), RunId::generate());
+    let Ok(opened) = store
+        .correlate_or_open("matter", &keys("SETTLED-1"), ts(1_000))
+        .await
+    else {
+        r.record("settled matter", "setup failed");
+        return;
+    };
+    let case = opened.case_id();
+    if store.attach_run(case, joined).await.is_err() || store.close(case).await.is_err() {
+        r.record("settled matter", "setup failed");
+        return;
+    }
+    if let Err(e) = store.attach_run(case, joined).await {
+        r.record(
+            "settled matter",
+            format!("attaching a run the closed case already lists answered {e}"),
+        );
+    }
+    let closed = store.attach_run(case, late).await;
+    if !matches!(closed, Err(StoreError::CaseClosed { .. })) {
+        r.record(
+            "settled matter",
+            format!("a run joined a closed case: {closed:?}"),
+        );
+    }
+    // Work that was running when the case closed may still file its artifact.
+    if let Err(e) = store.link_blob(case, Digest::of(b"late"), ts(1_002)).await {
+        r.record(
+            "settled matter",
+            format!("a blob of a closed case was refused: {e}"),
+        );
+    }
+    if !matches!(
+        store.begin_erasure(case, ts(1_003), "art-17").await,
+        Ok(crate::case::ErasureStart::Marked(_))
+    ) {
+        r.record("settled matter", "the closed case could not be erased");
+        return;
+    }
+    let erased = store.attach_run(case, late).await;
+    if !matches!(erased, Err(StoreError::CaseErased { .. })) {
+        r.record(
+            "settled matter",
+            format!("a run joined an erased case: {erased:?}"),
+        );
+    }
+    let linked = store.link_blob(case, Digest::of(b"later"), ts(1_004)).await;
+    if !matches!(linked, Err(StoreError::CaseErased { .. })) {
+        r.record(
+            "settled matter",
+            format!(
+                "a blob was linked to an erased case: {linked:?} — the erasure had already \
+                 read what to destroy"
+            ),
+        );
+    }
+
+    let ghost = CaseId::generate();
+    let obligation = crate::core::Deadline {
+        case: ghost,
+        name: "respond-by".into(),
+        resolved_at: ts(9_000),
+        calendar_digest: Digest::of(b"cal"),
+        warn_at: None,
+        state: crate::core::DeadlineState::Pending,
+        acknowledged: None,
+    };
+    for (what, got) in [
+        ("a run", store.attach_run(ghost, late).await),
+        (
+            "a blob",
+            store.link_blob(ghost, Digest::of(b"ghost"), ts(1)).await,
+        ),
+        ("an obligation", store.register_deadline(&obligation).await),
+    ] {
+        if !matches!(got, Err(StoreError::NotFound(_))) {
+            r.record(
+                "missing rows",
+                format!("{what} was filed under a case that does not exist: {got:?}"),
+            );
+        }
+    }
+}
+
+/// **An obligation that has warned waits for its due instant.**
+///
+/// Listed until it comes due, a page of warned obligations hides a pending one
+/// behind them, and that one is never warned about.
+async fn a_warned_obligation_does_not_hide_a_pending_one(
+    store: &Arc<dyn CaseStore>,
+    r: &mut Report,
+) {
+    use crate::core::{Deadline, DeadlineState};
+    r.checked += 1;
+    let Ok(opened) = store
+        .correlate_or_open("matter", &keys("WARNED-1"), ts(1))
+        .await
+    else {
+        r.record("due", "setup failed");
+        return;
+    };
+    let case = opened.case_id();
+    // Far earlier than every other obligation of the battery.
+    let obligation = |name: &str, warn: i64, due: i64| Deadline {
+        case,
+        name: name.into(),
+        resolved_at: ts(due),
+        calendar_digest: Digest::of(b"cal"),
+        warn_at: Some(ts(warn)),
+        state: DeadlineState::Pending,
+        acknowledged: None,
+    };
+    let (warned, pending) = (obligation("warned", 1, 500), obligation("pending", 5, 600));
+    if store.register_deadline(&warned).await.is_err()
+        || store.register_deadline(&pending).await.is_err()
+        || store
+            .set_deadline_state(case, "warned", DeadlineState::Warned)
+            .await
+            .is_err()
+    {
+        r.record("due", "setup failed");
+        return;
+    }
+    for limit in [1, 50] {
+        match store.due(ts(12), limit).await {
+            Ok(due) if due.len() == 1 && due[0].name == "pending" => {}
+            got => r.record(
+                "due",
+                format!(
+                    "with one obligation warned and one to warn about, a page of {limit} \
+                     answered {got:?}"
+                ),
+            ),
+        }
+    }
+    for name in ["warned", "pending"] {
+        let _ = store
+            .set_deadline_state(case, name, DeadlineState::Met)
+            .await;
+    }
+}
+
+/// **A breach restored before its account was written still owes it.**
+async fn an_imported_breach_still_owes_its_account(store: &Arc<dyn CaseStore>, r: &mut Report) {
+    use crate::core::{Case, CaseStatus, Deadline, DeadlineState};
+    r.checked += 1;
+    let id = CaseId::generate();
+    let case = Case {
+        id,
+        kind: "imported".into(),
+        status: CaseStatus::Escalated,
+        correlation: keys("IMPORT-OWED"),
+        state: serde_json::Value::Null,
+        version: CaseVersion::INITIAL,
+        opened_at: ts(3_000),
+        runs: Vec::new(),
+    };
+    let breach = |name: &str| Deadline {
+        case: id,
+        name: name.into(),
+        resolved_at: ts(2_000),
+        calendar_digest: Digest::of(b"cal"),
+        warn_at: None,
+        state: DeadlineState::Breached,
+        acknowledged: None,
+    };
+    if store
+        .import_case(
+            &case,
+            &[breach("owed"), breach("noted")],
+            &[],
+            &["owed".to_owned()],
+        )
+        .await
+        .is_err()
+    {
+        r.record("import", "import_case refused a breached obligation");
+        return;
+    }
+    let owed: Vec<String> = match store.breaches_to_note(500).await {
+        Ok(owed) => owed
+            .into_iter()
+            .filter(|d| d.case == id)
+            .map(|d| d.name)
+            .collect(),
+        Err(e) => {
+            r.record("import", format!("breaches_to_note failed: {e}"));
+            return;
+        }
+    };
+    if owed != ["owed"] {
+        r.record(
+            "import",
+            format!(
+                "of two imported breaches, one still to be noted, the sweep was owed {owed:?} \
+                 — a breach nobody journaled is lost, or one already journaled is told twice"
+            ),
+        );
+    }
+    let _ = store.mark_breach_noted(id, "owed").await;
+}
+
+/// **A walk of the holds survives the release of the hold it stopped at.**
+async fn a_hold_listing_resumes_past_a_released_cursor(store: &Arc<dyn CaseStore>, r: &mut Report) {
+    r.checked += 1;
+    let Ok(by) = crate::core::Operator::authenticated("counsel@example") else {
+        r.record("hold", "setup failed");
+        return;
+    };
+    let mut held = Vec::new();
+    // Two share an instant, so the id half of the position is exercised.
+    for (label, at) in [("HOLD-W1", 3), ("HOLD-W2", 4), ("HOLD-W3", 4)] {
+        let placed = crate::core::LegalHold {
+            placed_at: ts(at),
+            reason: "walk".into(),
+            by: by.clone(),
+        };
+        let Ok(opened) = store.correlate_or_open("matter", &keys(label), ts(1)).await else {
+            r.record("hold", "setup failed");
+            return;
+        };
+        if !matches!(store.place_hold(opened.case_id(), &placed).await, Ok(true)) {
+            r.record("hold", "setup failed");
+            return;
+        }
+        held.push(opened.case_id());
+    }
+    let mut seen = Vec::new();
+    let mut after = None;
+    loop {
+        let page = match store.holds(after, 1).await {
+            Ok(page) => page,
+            Err(e) => {
+                r.record("hold", format!("listing holds failed: {e}"));
+                return;
+            }
+        };
+        let Some((cursor, _)) = page.first() else {
+            break;
+        };
+        after = Some(*cursor);
+        if held.contains(&cursor.case) {
+            seen.push(cursor.case);
+            let _ = store.release_hold(cursor.case).await;
+        }
+    }
+    held.sort();
+    seen.sort();
+    if seen != held {
+        r.record(
+            "hold",
+            format!(
+                "releasing each hold as it was listed showed {} of {} — the rest of the \
+                 listing ended with the cursor's hold",
+                seen.len(),
+                held.len()
+            ),
+        );
+    }
+}
+
 /// **Concurrent attaches all land, and each run lands once.**
 ///
 /// `attach_run` allocates the next position in the case's run order, and two
@@ -1562,7 +2008,7 @@ async fn an_imported_case_is_reachable_by_every_read_path(
     };
     let blob = Digest::of(b"artifact");
     if store
-        .import_case(&case, &[deadline], &[blob])
+        .import_case(&case, &[deadline], &[blob], &[])
         .await
         .is_err()
     {
@@ -1628,7 +2074,7 @@ async fn an_imported_case_is_reachable_by_every_read_path(
              artifact from the case that names it",
         );
     }
-    if store.import_case(&case, &[], &[]).await.is_ok() {
+    if store.import_case(&case, &[], &[], &[]).await.is_ok() {
         r.record(
             "import",
             "importing an existing case succeeded — a second restore can silently \
@@ -2105,6 +2551,161 @@ pub async fn check_events(store: &Arc<dyn EventStore>, r: &mut Report) {
     a_closed_runs_unconsumed_message_goes_to_the_next_waiter(store, r).await;
     a_parked_wait_recovers_only_its_own_claim(store, r).await;
     a_message_addressed_to_a_closed_run_reaches_no_other(store, r).await;
+    an_erasure_unparks_only_the_wait_it_emptied(store, r).await;
+    an_event_starts_a_run_or_resumes_one(store, r).await;
+}
+
+/// **An event claimed to start a run is no wait's, and the other way round.**
+///
+/// The claim stands through a crash and is listed until it is concluded. A
+/// refused start gives the event back whole. A start that happened keeps the
+/// identity, so a redelivery is a duplicate, and sheds the payload.
+async fn an_event_starts_a_run_or_resumes_one(store: &Arc<dyn EventStore>, r: &mut Report) {
+    r.checked += 1;
+    let source = "urn:conformance";
+    let listed = async |id: &str| {
+        store.pending_starts(1_000).await.is_ok_and(|pending| {
+            pending
+                .iter()
+                .any(|p| p.event.id == id && p.event.payload == serde_json::json!({ "n": 1 }))
+        })
+    };
+    let wait = turn(RunId::generate(), 90, "E-START");
+    let _ = store
+        .buffer(&message("start-1", "E-START", 1), ts(1_000))
+        .await;
+    let first = store.claim_start(source, "start-1", ts(1_001)).await;
+    let again = store.claim_start(source, "start-1", ts(1_002)).await;
+    if !matches!((&first, &again), (Ok(true), Ok(true))) {
+        r.record(
+            "start",
+            format!("a start claimed {first:?}, then {again:?} by the next one to finish it"),
+        );
+        return;
+    }
+    if !listed("start-1").await {
+        r.record(
+            "start",
+            "a claimed start that nobody concluded is not listed",
+        );
+    }
+    let _ = store.subscribe(&wait, ts(1_003)).await;
+    if let Ok(Some(taken)) = store.claim_for(&wait, ts(1_003)).await {
+        r.record(
+            "start",
+            format!(
+                "a wait took an event a start had claimed: {:?}",
+                taken.event
+            ),
+        );
+    }
+
+    if let Err(e) = store.conclude_start(source, "start-1", None).await {
+        r.record("start", format!("releasing a start failed: {e}"));
+        return;
+    }
+    if listed("start-1").await {
+        r.record("start", "a released start is still listed");
+    }
+    match store.claim_for(&wait, ts(1_004)).await {
+        Ok(Some(taken)) if taken.event.payload == serde_json::json!({ "n": 1 }) => {}
+        other => r.record(
+            "start",
+            format!("the wait did not get the event a refused start gave back: {other:?}"),
+        ),
+    }
+    if !matches!(
+        store.claim_start(source, "start-1", ts(1_005)).await,
+        Ok(false)
+    ) {
+        r.record("start", "an event a run holds started a second one");
+    }
+
+    let started = RunId::generate();
+    let _ = store
+        .buffer(&message("start-2", "E-START-2", 1), ts(1_006))
+        .await;
+    let _ = store.claim_start(source, "start-2", ts(1_007)).await;
+    // Another delivery of it was refused first. The run still holds the event.
+    let _ = store.conclude_start(source, "start-2", None).await;
+    let _ = store.conclude_start(source, "start-2", Some(started)).await;
+    // A second finisher, late, changes nothing.
+    let _ = store.conclude_start(source, "start-2", None).await;
+    if listed("start-2").await
+        || !matches!(
+            store.claim_start(source, "start-2", ts(1_008)).await,
+            Ok(false)
+        )
+    {
+        r.record("start", "an event that started a run can start another");
+    }
+    let late = turn(RunId::generate(), 91, "E-START-2");
+    let _ = store.subscribe(&late, ts(1_009)).await;
+    if !matches!(store.claim_for(&late, ts(1_009)).await, Ok(None)) {
+        r.record("start", "an event that started a run was given to a wait");
+    }
+    if !matches!(
+        store
+            .buffer(&message("start-2", "E-START-2", 1), ts(1_010))
+            .await,
+        Ok(false)
+    ) {
+        r.record("start", "an event that started a run was accepted as new");
+    }
+}
+
+/// **Erasing one wait's message leaves the run's other waits holding theirs.**
+///
+/// Two waits of one run may share a correlation key, each parked with a message
+/// of its own. Unparking both takes the second off the redelivery listing with
+/// its message still claimed, and offers it a message it has no room for.
+async fn an_erasure_unparks_only_the_wait_it_emptied(store: &Arc<dyn EventStore>, r: &mut Report) {
+    r.checked += 1;
+    let run = RunId::generate();
+    let (one, two) = (turn(run, 71, "ERASE-PAIR"), turn(run, 72, "ERASE-PAIR"));
+    let first = message("evt-pair-1", "ERASE-PAIR", 1);
+    let second = message("evt-pair-2", "ERASE-PAIR", 2);
+    let registered = store.subscribe(&one, ts(1_000)).await.is_ok()
+        && store.subscribe(&two, ts(1_000)).await.is_ok();
+    let (Ok(TargetedDelivery::Matched(emptied)), Ok(TargetedDelivery::Matched(kept))) = (
+        store.deliver_to(run, &first, ts(1_001)).await,
+        store.deliver_to(run, &second, ts(1_002)).await,
+    ) else {
+        r.record("erased claim", "setup failed");
+        return;
+    };
+    if !registered
+        || !matches!(
+            store.erase_payload(&first.source, &first.id).await,
+            Ok(true)
+        )
+    {
+        r.record("erased claim", "setup failed");
+        return;
+    }
+    let parked: Vec<EffectKey> = match store.parked_waits(500).await {
+        Ok(waits) => waits
+            .iter()
+            .filter(|w| w.run == run)
+            .map(|w| w.effect)
+            .collect(),
+        Err(e) => {
+            r.record("erased claim", format!("listing parked waits failed: {e}"));
+            return;
+        }
+    };
+    if parked != [kept.effect] {
+        r.record(
+            "erased claim",
+            format!(
+                "erasing the message of wait {} left {parked:?} parked rather than wait {} \
+                 alone — a wait still holding its own message was reopened, or the emptied \
+                 one was not",
+                emptied.effect, kept.effect
+            ),
+        );
+    }
+    let _ = store.unsubscribe_run(run, &[]).await;
 }
 
 /// **A wait already holding a claim takes no second message.**
@@ -3827,6 +4428,7 @@ async fn a_sealed_run(
             admitted_by: None,
             served_unchained: false,
             plane_chain: false,
+            conversation: None,
         },
     );
     let concluded = crate::journal::Append::new(
@@ -3957,6 +4559,43 @@ pub async fn check_tasks(store: &Arc<dyn TaskStore>, r: &mut Report) {
     a_role_name_is_stored_verbatim(store, r).await;
     a_settled_task_is_not_settled_again(store, r).await;
     a_closed_runs_pending_tasks_are_withdrawn(store, r).await;
+    a_queue_page_is_cut_after_the_role_filter(store, r).await;
+}
+
+/// **A page of a role's queue holds that role's work.**
+///
+/// Cut before the filter, a page full of another role's older tasks reaches a
+/// reviewer empty while their own work waits behind it.
+async fn a_queue_page_is_cut_after_the_role_filter(store: &Arc<dyn TaskStore>, r: &mut Report) {
+    r.checked += 1;
+    let mut opened = Vec::new();
+    for (n, role) in ["queue-others", "queue-others", "queue-mine"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut t = task(90 + u8::try_from(n).unwrap_or(0), None);
+        t.candidate_roles = vec![role.to_owned()];
+        t.priority = Priority::Urgent;
+        t.created_at = ts(1 + i64::try_from(n).unwrap_or(0));
+        if store.open(&t).await.is_err() {
+            r.record("queue", "opening a task failed");
+            return;
+        }
+        opened.push(t.id);
+    }
+    match store.queue(&["queue-mine".to_owned()], 1).await {
+        Ok(page) if page.len() == 1 && Some(&page[0].id) == opened.last() => {}
+        got => r.record(
+            "queue",
+            format!(
+                "a page of one for a role with one task answered {got:?} — the limit was \
+                 applied to other roles' tasks first"
+            ),
+        ),
+    }
+    for id in opened {
+        let _ = store.set_state(id, TaskState::Withdrawn).await;
+    }
 }
 
 /// **A claim racing an expiry cannot resurrect the task.**

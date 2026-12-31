@@ -17,6 +17,7 @@
 
 mod a2a_interop;
 mod a2a_server;
+mod agui;
 mod api;
 mod conversation;
 mod dev;
@@ -32,4 +33,5 @@ mod reasoning;
 mod strict;
 mod token_exchange;
 mod tools;
+mod webhook;
 mod witness_http;

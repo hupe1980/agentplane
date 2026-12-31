@@ -465,6 +465,29 @@
       ],
       "type": "object"
     },
+    "Conversation": {
+      "additionalProperties": false,
+      "description": "A conversation: after each answer the run waits for its caller's next message, and the model reads the earlier turns with it.",
+      "properties": {
+        "idle_seconds": {
+          "description": "How long to wait for the next message. Then the run succeeds with its last answer.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_messages": {
+          "description": "The most messages a person may send, the first one included.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "idle_seconds",
+        "max_messages"
+      ],
+      "type": "object"
+    },
     "DataSubject": {
       "description": "Whose data a run takes in: `$input/<RFC 6901 pointer>` or `$case`. A literal and a correlation key are refused.",
       "pattern": "^\\$(case|input(/.*)?)$",
@@ -1276,6 +1299,17 @@
           ],
           "description": "External context this agent may retrieve."
         },
+        "conversation": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Conversation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whether a run goes on after its first answer."
+        },
         "data_subjects": {
           "description": "Whose data a run of this agent takes in, read from the run.",
           "items": {
@@ -1397,6 +1431,13 @@
             }
           ],
           "description": "What this agent is in a multi-agent arrangement."
+        },
+        "triggers": {
+          "description": "Events that start this agent when no run is waiting for them.",
+          "items": {
+            "$ref": "#/definitions/Trigger"
+          },
+          "type": "array"
         }
       },
       "type": "object"
@@ -1465,7 +1506,7 @@
           "type": "boolean"
         },
         "reviewed_authority": {
-          "description": "Exact MCP authority level required at CLI connection time. A match grants no permissions.",
+          "description": "The exact MCP authority level the tool must declare before anything is wired. A match grants no permissions.",
           "type": [
             "string",
             "null"
@@ -1588,6 +1629,43 @@
         "when",
         "summary",
         "deadline"
+      ],
+      "type": "object"
+    },
+    "Trigger": {
+      "additionalProperties": false,
+      "description": "An event that starts this agent, once, when no run is waiting for it.",
+      "properties": {
+        "event": {
+          "description": "The event's kind, a `CloudEvent`'s `type`.",
+          "type": "string"
+        },
+        "from": {
+          "description": "The one authenticated sender this answers. Absent, any sender the policy lets start the agent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input": {
+          "description": "Where in the event's data the run's input is, as a JSON Pointer. Absent, the whole data.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rate_limit": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/RateLimit"
+            }
+          ],
+          "description": "The most runs one sender may start here in a window. A repeat of an event counts once."
+        }
+      },
+      "required": [
+        "event",
+        "rate_limit"
       ],
       "type": "object"
     }

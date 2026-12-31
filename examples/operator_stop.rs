@@ -193,13 +193,17 @@ async fn stop_one_run() -> Result<(), Box<dyn std::error::Error>> {
             "counterparty withdrew the dispute",
         )
         .await?;
-    assert!(first, "the first request is the intervention of record");
+    assert!(
+        first.recorded,
+        "the first request is the intervention of record"
+    );
 
     // A second asker does not take the first one's place.
     let second = rt
         .request_cancel(run.run_id, &operator("ops-bob"), "me too")
         .await?;
-    assert!(!second);
+    assert!(!second.recorded);
+    assert_eq!(second.standing.actor.actor(), "ops-carol");
 
     println!("\n   ops-carol stopped it — and the stop *undid* the hold:");
     println!("   world     → {:?}", world.lock().expect("world"));
@@ -222,7 +226,7 @@ async fn stop_one_run() -> Result<(), Box<dyn std::error::Error>> {
     let (actor, reason) = records
         .iter()
         .find_map(|r| match r.kind() {
-            RecordKind::RunCancelled { actor, reason } => Some((actor.clone(), reason.clone())),
+            RecordKind::RunCancelled { actor, reason, .. } => Some((actor.clone(), reason.clone())),
             _ => None,
         })
         .expect("the intervention is journaled");

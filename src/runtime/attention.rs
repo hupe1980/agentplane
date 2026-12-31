@@ -292,11 +292,11 @@ impl super::Runtime {
             landed,
             ceiling,
             Remedy {
-                cli: "`replay` the run to finish its work, or `cancel` it to unwind what \
-                      landed",
+                cli: "`replay` the run to finish its work, `cancel` it to unwind what landed, or \
+                      `cancel --keep` it to accept what landed",
                 http: "resume the run with `agentplane replay` (this API does not resume \
-                       runs) to finish its work, or `POST /runs/{run}/cancel` to unwind \
-                       what landed",
+                       runs) to finish its work, `POST /runs/{run}/cancel` to unwind what \
+                       landed, or `POST /runs/{run}/keep` to accept it",
             },
         );
 

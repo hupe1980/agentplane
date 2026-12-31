@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=https://hupe1980.github.io/agentplane/agent.schema.json
+#
+# An agent that remembers what was said — from a terminal:
+#
+#   agentplane run examples/chat.yaml --chat --store chat.redb
+#
+# Each answer waits for the next message in the same run. The conversation
+# closes when nobody writes for `idle_seconds`, or at `max_messages`.
+apiVersion: agentplane.hupe1980.github.io/v1alpha1
+kind: Agent
+metadata: { name: helper, version: "1.0.0" }
+spec:
+  execution: { kind: completion }
+  identity:
+    role: "Help a customer with their order"
+    constraints: "Short answers. Say so when you do not know."
+  model: { provider: fake, model: chat-1 }
+  conversation: { idle_seconds: 1800, max_messages: 20 }
+  security: { max_sensitivity_egress: internal }
+  budgets: { max_tokens: 50000 }

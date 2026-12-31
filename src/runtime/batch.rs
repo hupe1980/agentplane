@@ -324,7 +324,7 @@ fn classify_item(out: RunOutcome) -> (ItemOutcome, Spend) {
         // An item somebody stopped did not settle, and the batch must not
         // report otherwise — but the reason names the person, so a partial
         // batch can be told apart from one that hit a wall.
-        RunStatus::Cancelled { actor, reason } => {
+        RunStatus::Cancelled { actor, reason, .. } => {
             ItemOutcome::Failed(format!("cancelled by '{actor}': {reason}"))
         }
     };

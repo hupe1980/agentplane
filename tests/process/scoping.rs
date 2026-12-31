@@ -145,6 +145,60 @@ async fn a_correlation_binding_files_each_party_under_its_own_subject() {
     );
 }
 
+/// Counts the model calls a plane forwards live.
+#[derive(Debug, Default)]
+struct Calls(std::sync::atomic::AtomicUsize);
+
+impl agentplane::runtime::RunStreamObserver for Calls {
+    fn event(
+        &self,
+        _run: agentplane::core::RunId,
+        event: Tainted<agentplane::model::ModelStreamEvent>,
+    ) {
+        if matches!(event.peek(), agentplane::model::ModelStreamEvent::Started) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// **What a run files in memory is not shown as its answer.** The agent's own
+/// call is forwarded live; the formation call after it is not.
+#[tokio::test]
+async fn a_formation_call_is_not_forwarded_as_the_answer() {
+    let manifest = Manifest::parse(&agent_yaml("customers", "")).expect("manifest");
+    let provider = agentplane::testkit::FakeProvider::new();
+    provider.streaming();
+    provider.will_structure(json!({ "deadline_status": "OK", "days_left": 9 }));
+    provider.will_structure(json!({ "memories": [{ "key": "language", "content": "German" }] }));
+    let calls = Arc::new(Calls::default());
+    let store = Arc::new(RedbStore::open_in_memory().expect("store"));
+    let rt =
+        Runtime::builder_on(Arc::clone(&store))
+            .provider("fake", Arc::clone(&provider) as Arc<dyn ModelProvider>)
+            .agent(Agent::new(&manifest))
+            .observe_model_streams(
+                Arc::clone(&calls) as Arc<dyn agentplane::runtime::RunStreamObserver>
+            )
+            .try_build()
+            .expect("a coherent plane");
+    let out = rt
+        .start("watch.deadline", Tainted::trusted(json!({ "q": "x" })))
+        .run()
+        .await
+        .expect("the run completes");
+    assert_eq!(out.status, RunStatus::Succeeded);
+    let filed = store
+        .recall(&Recall::about("customers"))
+        .await
+        .expect("recall");
+    assert_eq!(filed.len(), 1, "the formation call ran");
+    assert_eq!(
+        calls.0.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the formation call was forwarded as if the agent were answering"
+    );
+}
+
 /// The quarantined role's own ceilings ride the formation call.
 ///
 /// A manifest that designates a quarantined model for untrusted contact

@@ -725,7 +725,7 @@ impl ChatCompletions {
         loop {
             // What the wire had billed when a person stopped the call.
             let Some(next) = super::unless_stopped(body.next(), stop).await else {
-                return Ok(Completion::stopped(Usage::default()));
+                return Ok(Completion::stopped(reported(&acc).unwrap_or_default()));
             };
             let Some(chunk) = next else { break };
             let chunk = match chunk {
@@ -738,11 +738,12 @@ impl ChatCompletions {
             // what this process holds, not what it has already held. The
             // refusal is `Unusable` rather than `severed` — it is this
             // plane's rather than the provider's, and the call generated.
-            // This wire reports no usage until the end, so the figure is
-            // zero here for the same reason `severed` reports `Unaccounted`:
-            // what is unknown is the amount, not whether it happened.
+            // Most servers report no usage until the end, so the figure is
+            // usually zero here: the amount is unknown, not whether it
+            // happened.
             if let Err(e) = meter.charge(chunk.len()) {
-                return Err(super::wire::classify_intake(model, Usage::default(), &e));
+                let usage = reported(&acc).unwrap_or_default();
+                return Err(super::wire::classify_intake(model, usage, &e));
             }
             let events = decoder
                 .push(&chunk)
@@ -758,11 +759,7 @@ impl ChatCompletions {
                 }
             }
             if acc.invalid_json {
-                return Err(ModelError::Unusable {
-                    model: model.clone(),
-                    usage: Usage::default(),
-                    detail: "malformed or ambiguous JSON stream event".into(),
-                });
+                return Err(super::wire::unreadable_event(model, reported(&acc)));
             }
             // An error object inside a 200, handled as soon as it lands: the
             // server may still send `[DONE]` after it, and settling the empty
@@ -784,10 +781,11 @@ impl ChatCompletions {
 
         // The accumulator emits the exact envelope a buffered call returns, so
         // this is the identical parse and the identical interpretation.
+        let usage = reported(&acc).unwrap_or_default();
         let parsed: ApiResponse =
             serde_json::from_value(acc.into_response()).map_err(|e| ModelError::Unusable {
                 model: model.clone(),
-                usage: Usage::default(),
+                usage,
                 detail: format!("the reassembled stream did not parse: {e}"),
             })?;
         let completion = self.interpret(&parsed, model, schema)?;
@@ -801,17 +799,31 @@ impl ChatCompletions {
     }
 }
 
+/// What the stream has reported so far. Usage comes on a chunk of its own
+/// near the end, or on every chunk where a server reports continuously.
+fn reported(acc: &chat_completions_stream::Accumulator) -> Option<Usage> {
+    serde_json::from_value::<ApiUsage>(acc.usage()?.clone())
+        .ok()
+        .map(|usage| usage.normalised())
+}
+
 /// A stream that stopped before `[DONE]`.
 ///
-/// The whole judgement is whether any delta was seen. Before the first one,
-/// nothing is known to have happened and the call is safe to repeat; after
-/// it, the server generated tokens this driver cannot count — the same state
-/// the Responses stream can produce, and the same honest answer.
+/// Reported usage is a bill. Without it, a delta means the server generated
+/// tokens this driver cannot count, and no delta means nothing is known to
+/// have happened and the call is safe to repeat.
 fn severed(
     model: &ModelId,
     acc: &chat_completions_stream::Accumulator,
     detail: &str,
 ) -> ModelError {
+    if let Some(usage) = reported(acc) {
+        return ModelError::Interrupted {
+            model: model.clone(),
+            usage,
+            detail: detail.to_owned(),
+        };
+    }
     if acc.generated() {
         return ModelError::Unaccounted {
             model: model.clone(),

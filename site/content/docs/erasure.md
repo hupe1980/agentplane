@@ -1,15 +1,14 @@
 +++
 title = "Erasure and keys"
-description = "Cryptographic erasure that reaches backups, envelope encryption, key rotation and revocation, and the tenancy boundary."
-weight = 16
+description = "Choose which payloads to encrypt, rotate keys and check what remains readable after erasure."
+weight = 18
 
 [extra]
+search_title = "Encryption, erasure and backups for agent journals"
 group = "Trust"
 +++
 
-An erasure obligation is discharged by making data unreadable **everywhere**,
-not by deleting the copy you can reach. This page is how that is done here, and
-what the boundary actually is.
+Key destruction makes a sealed payload unreadable only if every usable copy of its decryption key is gone. Check exports, backups and external systems separately.
 
 **Choose the deployment before sending sensitive data.** The packaged
 `agentplane serve` writes plaintext journal payloads. Payload sealing requires
@@ -195,27 +194,27 @@ the destinations' webhook bearer tokens — credentials like any caller's — so
 `SealedCases`, `SealedTasks`, `SealedEvents`, `SealedPush`) are public for
 embedders wiring stores by hand.
 
-**Governed memory is the one store this call leaves alone, and the exclusion
-is forced rather than an oversight.** `EncryptedMemoryStore` serialises subject
-erasure against writes and legal-hold changes with a **process-local** mutex,
-so it holds its contract on a single-writer deployment and nowhere else.
-Wrapping it automatically would hand that adapter to an active-active
-`PostgreSQL` plane, where the mutex coordinates nothing and the hold race it
-exists to prevent is the result — a control that is worse than absent, because
-it reads as present. Its erasure unit differs too: each **version** of each
-item is its own, `tenant/memory-item/<id>@<version>`, and none of them is a
-case, so `erase_case` was never the act that reaches it. Erasing an id — by
-`forget`, the expiry sweep, or a cascade that reaches its current version —
-destroys the keys of every version it held; a cascade that reaches only a
-superseded version (a rolling summary whose v1 absorbed the erased source)
-destroys exactly that version's key, so a backup taken before the cascade no
-longer opens it while the current version stays readable. `Cascade.trimmed`
-names each such id with the versions it lost. The sweep and a cascade erase
-rows before keys, so a key the ring refuses is owed and destroyed by the next
-erasure verb, which fails while it cannot; the debt is held in the process. A
-subject is not a key scope —
-erasing one destroys the keys of the items it held and leaves the subject
-writable under new ids. Wrap it where you can see the deployment:
+**Governed memory is the one store this call leaves alone.**
+`EncryptedMemoryStore` serialises subject erasure against writes and legal-hold
+changes with a **process-local** mutex, so it holds its contract on a
+single-writer deployment and nowhere else. Wrapped automatically on an
+active-active `PostgreSQL` plane, that mutex would coordinate nothing.
+
+Its erasure unit differs too. Each **version** of each item is its own,
+`tenant/memory-item/<id>@<version>`, and none of them is a case, so `erase_case`
+does not reach it:
+
+- Erasing an id — by `forget`, the expiry sweep, or a cascade that reaches its
+  current version — destroys the keys of every version it held.
+- A cascade that reaches only a superseded version destroys exactly that
+  version's key. `Cascade.trimmed` names each such id with the versions it lost.
+- Rows are erased before keys. A key the ring refuses is owed and destroyed by
+  the next erasure verb, which fails while it cannot; the debt is held in the
+  process.
+- A subject is not a key scope. Erasing one destroys the keys of the items it
+  held and leaves the subject writable under new ids.
+
+Wrap it where you can see the deployment:
 
 ```rust
 let memories = EncryptedMemoryStore::new(inner, Arc::clone(&keys), tenant.clone());
@@ -223,19 +222,18 @@ Runtime::builder(store).memory(Arc::new(memories)).keyring(keys).build()
 ```
 
 **A semantic index is erased with the memory it was built from.** Key
-destruction cannot reach it — an embedding is computed from plaintext — so every
-erasure verb of `IndexedMemoryStore` tells the `SemanticRetriever` what it
-removed, and an index that could not be told fails the erasure rather than
-letting it report success. What it missed is kept and delivered by the next
-erasure verb, the expiry sweep included, because retrying a cascade or a sweep
-finds the rows already gone; the debt is held in the process, so a restart
-before that loses it. `semantic_memory(..)` wraps the plane's memory in
-it, which covers the expiry sweep; erasures made on your own handle reach the
-index only through the wrapper. `erase_subject` is the sealed store's own verb
-and runs beneath anything the plane wraps around it, so the wrapper goes inside
-the seal, over the same retriever `semantic_memory(..)` is given — and `build`
+destruction cannot reach it, because an embedding is computed from plaintext. So
+every erasure verb of `IndexedMemoryStore` tells the `SemanticRetriever` what it
+removed, and an index that could not be told fails the erasure. What it missed
+is delivered by the next erasure verb, the expiry sweep included; the debt is
+held in the process, so a restart before that loses it.
+
+`semantic_memory(..)` wraps the plane's memory in it, which covers the expiry
+sweep. Erasures made on your own handle reach the index only through the
+wrapper. `erase_subject` is the sealed store's own verb, so the wrapper goes
+inside the seal, over the same retriever `semantic_memory(..)` is given. `build`
 refuses a sealed store whose subject erasure would miss the index
-(`BuildError::SealedMemoryMissesIndex`), and a store already wrapped over a
+(`BuildError::SealedMemoryMissesIndex`) and a store already wrapped over a
 different retriever (`BuildError::MemoryIndexedElsewhere`):
 
 ```rust
@@ -353,15 +351,12 @@ case like every other journal payload.
 
 **An erased message is never delivered.** Erasing a buffered event nobody has
 claimed moves it to the dead-letter list with the reason `erased`, in the same
-write that removes its payload, so no waiter claims the emptied row as the
-counterparty's word. A message a run had **claimed but not yet journaled** —
-a delivery that crashed between its claim and its resume — is treated the same
-way: dead-lettered as `erased`, its claim released, and the wait it was parked
-with unparked. The wait stays open, bounded by its deadline, and the next
-matching message is delivered to it; the run is never handed an empty payload
-as a value, and no failure is recorded on its behalf. Every erased row is
-marked erased and no claim returns one. A sealed buffer checks the same on the
-way out: a claimed message whose key was destroyed is not handed to the run.
+write that removes its payload. A message a run had **claimed but not yet
+journaled** is treated the same way: its claim is released and the wait it was
+parked with is unparked. The wait stays open, bounded by its deadline, and takes
+the next matching message. No claim returns an erased row, and a sealed buffer
+checks again on the way out: a claimed message whose key was destroyed is not
+handed to the run.
 
 **The composed claim is tested, not merely asserted.** *One erasure reaches
 every copy* is a sentence about three mechanisms sharing one scope, and
@@ -397,18 +392,20 @@ bound run's intake, never as *containing* it. It also lists the recall records
 that read an item, trusted or not, when their output can be read.
 
 A run binds its subjects from its agent's
-[`spec.data_subjects`](@/docs/manifest.md#data-subjects) or `RunTerms::subject`,
-and the binding follows its input, its inbound events and its case-state reads
-to every effect they reach — into a commissioned run, too. The subject is
-sealed with the run, so an erased binding names nobody and its
-`DataSubjectBound` keeps no identifier in the clear. That is a claim about the
-binding, not about every place the identifier may also sit: a data subject is
-never read from a correlation key, because the key stays readable in every
-case record by design (above), and a deployment that also correlates on the
-identifier leaves it there whatever the binding says. A reference the runtime
-did not attach is a claim it cannot check: an embedder or a batch that admits a
-run with a `Tainted` input whose label already names references is believed,
-since no record says which run those references came from.
+[`spec.data_subjects`](@/docs/manifest.md#data-subjects) or `RunTerms::subject`.
+The binding follows its input, its inbound events and its case-state reads to
+every effect they reach, and into a commissioned run. The subject is sealed with
+the run, so an erased binding names nobody and its `DataSubjectBound` keeps no
+identifier in the clear.
+
+Two limits:
+
+- **Correlation keys stay readable** in every case record by design (above). A
+  data subject is never read from one, but a deployment that also correlates on
+  the identifier leaves it there.
+- **A reference the runtime did not attach is believed.** No record says which
+  run it came from when an embedder or a batch admits a run with a `Tainted`
+  input that already names one.
 
 The report is a read. It appends no record, writes no memory, and takes no
 operator. It is evidence for whoever asks, not a statement that any access
@@ -831,17 +828,15 @@ purpose; a copy shared across two units would be one that one unit's erasure
 either destroys wrongly or provably fails to reach.
 
 The erasure unit is the **case**, on both sides, because the case is already the
-retention unit — bytes are linked to their case when they are written, and a
-second differently-shaped unit for keys would let the two disagree about what an
-erasure covered. `cx.blobs()` is where a skill gets a store already sealed to its
-case — read-only on a run bound to a case, whose bytes are written with
-`cx.store_blob` so erasing the case reaches them; a store held from the builder writes in the clear, and the two would
-disagree about what erasing the case erased. A **blob** write on a run under a
-key ring that belongs to no case is refused rather than quietly unsealed. The
-run's *journal* payloads are a different matter: a record bound to no case seals
-under `tenant/<run>` — still an erasure unit somebody can name — and
-`blob::erase_run` is the verb that destroys it, the counterpart of `erase_case`
-for the unit that call can never reach.
+retention unit and bytes are linked to it when they are written. `cx.blobs()`
+gives a skill a store already sealed to its case. On a run bound to a case it is
+read-only, and bytes are written with `cx.store_blob` so erasing the case reaches
+them. A store held from the builder writes in the clear.
+
+A **blob** write under a key ring on a run that belongs to no case is refused.
+The run's *journal* payloads are a different matter: they seal under
+`tenant/<run>`, and `blob::erase_run` destroys that unit, as `erase_case` does
+for a case.
 
 Governed media is payload too, and takes the same route — scoped to its case, or to a named external retention policy when another lifecycle controller owns those bytes. A guard holds the raw store to **exactly one reader**, because a second write path reaching it directly is the shape of hole worth naming: everything works, the bytes are written, the run succeeds, and the erasure is quietly partial.
 
@@ -957,19 +952,16 @@ storage address too (`blob::unit_address`), so one matter's erasure cannot
 destroy another matter's copy of the same bytes.
 
 **The plane and its stores must agree, and `try_build` checks.** The tenant
-scopes the plane's data keys; each store handle is scoped separately, so the two
-are set in different places and can differ. When a key ring is wired that
-difference is invisible: `build()` seals case, event, task and outbox state
-under the *plane's* tenant, and an `EncryptedMemoryStore` seals memory under the
-tenant it was constructed with, while each store writes its rows under its own —
-both scopes are real, every run works — and an erasure destroys exactly the key
-it was asked for without reaching the rows, then reports success. That is the
-one failure a deletion guarantee may not have, so it is a startup refusal:
-`JournalStore`, `BlobStore`, `CaseStore`, `EventStore`, `TaskStore`,
-`MemoryStore` and `PushStore` each answer a `tenant()` question, and a
-disagreement fails the build naming the store and both tenants. A store that
-does not override the accessor answers `default` — right for a single-tenant
-deployment, and refused against a named plane, which is the safe direction.
+scopes the plane's data keys, and each store handle is scoped separately. If they
+differ under a key ring, state is sealed under one tenant while the rows are
+written under another: every run works, and an erasure destroys the key it was
+asked for, misses the rows and reports success.
+
+So `JournalStore`, `BlobStore`, `CaseStore`, `EventStore`, `TaskStore`,
+`MemoryStore` and `PushStore` each answer `tenant()`, and a disagreement fails
+the build naming the store and both tenants. A store that does not override the
+accessor answers `default`: right for a single-tenant deployment and refused
+against a named plane.
 
 **Serving** is tenant-aware: `Planes` maps an authenticated caller's tenant to
 that tenant's plane. Three details carry the weight.

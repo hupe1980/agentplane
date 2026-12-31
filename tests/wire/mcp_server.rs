@@ -448,6 +448,58 @@ async fn a_tool_call_runs_the_agent_and_returns_its_answer() {
     client.cancel().await.expect("shutdown");
 }
 
+/// **A plane that will not take a call now says so to the model.** A halt, a
+/// drain and a full quota are answers: reported as `-32603` they read as a
+/// broken server, and a host retries that.
+#[tokio::test]
+async fn a_halted_or_draining_plane_answers_the_call() {
+    use agentplane::core::{Operator, Timestamp};
+    use agentplane::quota::{HaltScope, QuotaStore, TenantQuota};
+
+    let store = Arc::new(RedbStore::open_in_memory().expect("store"));
+    let rt = Runtime::builder(store.clone() as Arc<dyn JournalStore>)
+        .policy(Arc::new(Permit))
+        .quota(store as Arc<dyn QuotaStore>, TenantQuota::default())
+        .skill(Auditor)
+        .build();
+    let manifest = Manifest::parse(AGENT).expect("a valid manifest");
+    let client = connect(McpServer::new(Arc::clone(&rt), &[manifest]).expect("served")).await;
+    let call = || {
+        client.call_tool(
+            CallToolRequestParams::new("audit.anomaly-detection").with_arguments(
+                json!({ "ledger": "GL" })
+                    .as_object()
+                    .cloned()
+                    .expect("object"),
+            ),
+        )
+    };
+
+    let ops = Operator::asserted("ops").expect("an operator");
+    let at = Timestamp::UNIX_EPOCH;
+    rt.set_halt(&HaltScope::Tenant, &ops, at, "INC-9 leaked key")
+        .await
+        .expect("halted");
+    let halted = call().await.expect("an answer, not a protocol fault");
+    assert_eq!(halted.is_error, Some(true));
+    let said = format!("{:?}", halted.content);
+    assert!(said.contains("halted by its operator"), "{said}");
+    assert!(
+        !said.contains("INC-9"),
+        "the incident reached the caller: {said}"
+    );
+
+    rt.lift_halt(&HaltScope::Tenant, &ops, at)
+        .await
+        .expect("lifted");
+    rt.drain(std::time::Duration::ZERO).await;
+    let draining = call().await.expect("an answer, not a protocol fault");
+    assert_eq!(draining.is_error, Some(true));
+    assert!(format!("{:?}", draining.content).contains("shutting down"));
+
+    client.cancel().await.expect("shutdown");
+}
+
 /// **A plane with no policy engine is not served.**
 ///
 /// A catalogue any connecting host may call, admitting runs under no rule at
@@ -875,6 +927,106 @@ async fn a_suspended_run_is_a_task_that_reads_from_the_journal() {
         detailed.task.status()
     );
 
+    client.cancel().await.expect("shutdown");
+}
+
+/// Fails until its operator has repaired what it needs.
+#[derive(Debug, Default)]
+struct FailsUntilRepaired(Arc<std::sync::atomic::AtomicBool>);
+
+#[async_trait::async_trait]
+impl Skill for FailsUntilRepaired {
+    fn descriptor(&self) -> SkillDescriptor {
+        SkillDescriptor::new("audit").provides("audit.anomaly-detection")
+    }
+
+    async fn invoke(
+        &self,
+        _cx: &mut StepCtx<'_>,
+        input: Tainted<Value>,
+    ) -> Result<Outcome, SkillError> {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            Ok(Outcome::done(input))
+        } else {
+            Err(SkillError::Other("the ledger did not answer".to_owned()))
+        }
+    }
+}
+
+/// **A task reported finished stays as it finished** when an operator later
+/// resumes the run behind it: a host has stopped polling by then.
+#[tokio::test]
+async fn a_failed_task_stays_failed_after_its_operator_recovers_the_run() {
+    use rmcp::model::{CancelTaskParams, GetTaskParams};
+
+    let manifest = Manifest::parse(AGENT).expect("a valid manifest");
+    let store = Arc::new(RedbStore::open_in_memory().expect("store"));
+    let repaired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let plane = Runtime::builder(store as Arc<dyn JournalStore>)
+        .owner("mcp")
+        .policy(Arc::new(Permit))
+        .skill(FailsUntilRepaired(Arc::clone(&repaired)))
+        .build();
+    let server = McpServer::new(Arc::clone(&plane), &[manifest]).expect("served");
+    let client = connect(server).await;
+    let answer = client
+        .call_tool(
+            CallToolRequestParams::new("audit.anomaly-detection").with_arguments(
+                json!({ "ledger": "GL-2026" })
+                    .as_object()
+                    .cloned()
+                    .expect("object"),
+            ),
+        )
+        .await
+        .expect("a failed run is an answer");
+    assert_eq!(answer.is_error, Some(true), "{answer:?}");
+    let (run, _) = plane
+        .journal()
+        .recent_runs(None, 10)
+        .await
+        .expect("recent")
+        .first()
+        .copied()
+        .expect("one run");
+
+    let task = || async {
+        let got = client
+            .peer()
+            .get_task(GetTaskParams::new(run.to_string()))
+            .await
+            .expect("tasks/get");
+        serde_json::to_value(got).expect("a task")
+    };
+    let failed = task().await;
+    // `failed` is the extension's word for a JSON-RPC error; a goal not
+    // reached is the call's own result, as the direct answer above was.
+    assert_eq!(failed["status"], "completed", "{failed:#}");
+    assert_eq!(failed["result"]["isError"], true, "{failed:#}");
+
+    repaired.store(true, std::sync::atomic::Ordering::SeqCst);
+    let resumed = plane
+        .replay(run, agentplane::runtime::Mode::Resume)
+        .await
+        .expect("resumed");
+    assert!(
+        matches!(resumed.status, agentplane::runtime::RunStatus::Succeeded),
+        "{:?}",
+        resumed.status
+    );
+    let still = task().await;
+    assert_eq!(
+        still["result"], failed["result"],
+        "a terminal task changed after its host stopped polling: {still:#}"
+    );
+    assert!(
+        client
+            .peer()
+            .cancel_task(CancelTaskParams::new(run.to_string()))
+            .await
+            .is_err(),
+        "a finished task accepted a cancellation"
+    );
     client.cancel().await.expect("shutdown");
 }
 

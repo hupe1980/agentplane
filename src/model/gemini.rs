@@ -997,11 +997,8 @@ impl Gemini {
                 }
             }
             if acc.invalid_json {
-                return Err(ModelError::Unusable {
-                    model: model.clone(),
-                    usage: Usage::default(),
-                    detail: "malformed or ambiguous JSON stream event".into(),
-                });
+                let reported = acc.usage_envelope().map(|e| Self::usage(&e));
+                return Err(super::wire::unreadable_event(model, reported));
             }
         }
         if !acc.done() {

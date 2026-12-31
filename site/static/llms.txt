@@ -1,0 +1,53 @@
+# agentplane
+
+> agentplane is an open-source AI agent runtime for Rust and Python. It controls MCP tool access, records effects in a journal and supports crash recovery and offline replay.
+
+Strict replay reads recorded results without dispatching tools. A live resume can perform new work. When an earlier call has no recorded outcome, its recovery policy determines whether to retry, reconcile or ask an operator.
+
+Pre-alpha. Install the CLI with `brew install hupe1980/tap/agentplane` or `cargo install agentplane --features cli-full`, the Rust library with `cargo add agentplane` and the Python package with `python -m pip install pyagentplane`.
+
+## Start here
+
+- [Getting started](https://hupe1980.github.io/agentplane/docs/getting-started/): Run an agent without an API key, inspect the journal and recover interrupted work. Choose the CLI or embed the runtime in Rust.
+- [Your first YAML agent](https://hupe1980.github.io/agentplane/docs/first-agent/): Build a support agent, validate its YAML, save a run and connect a ticket tool over MCP.
+- [Python bindings](https://hupe1980.github.io/agentplane/docs/python/): Run a YAML agent in Python with pyagentplane. Save results, replay them offline and connect Ollama or a hosted model.
+- [Core concepts](https://hupe1980.github.io/agentplane/docs/concepts/): Learn how runs, cases, effects and data labels fit together in a support workflow.
+- [Conversations](https://hupe1980.github.io/agentplane/docs/chat/): Keep a conversation in one journaled run. Set message limits and idle timeouts and resume via A2A, HTTP or Rust.
+- [Web chat with AG-UI](https://hupe1980.github.io/agentplane/docs/web-chat/): Stream a conversation in a browser and reload the thread from the journal with the AG-UI client.
+- [Webhooks and schedules](https://hupe1980.github.io/agentplane/docs/events/): Start runs from signed webhooks or scheduled jobs. Use event IDs to handle retries and limit starts per sender.
+
+## Build
+
+- [Cookbook](https://hupe1980.github.io/agentplane/docs/cookbook/): Connect a local model, grant MCP tools, add approvals or test crash recovery with focused YAML and Rust examples.
+- [Manifest reference](https://hupe1980.github.io/agentplane/docs/manifest/): Look up YAML fields, defaults and validation rules for models, tools, approvals, conversations and budgets.
+- [Models, tools and peers](https://hupe1980.github.io/agentplane/docs/interop/): Connect model providers, MCP tools and A2A peers. Check protocol versions and handle failed requests.
+- [Publishing and pinning](https://hupe1980.github.io/agentplane/docs/registry/): Sign and publish a manifest, then deploy the exact revision you reviewed by pinning its digest.
+- [Testing agents](https://hupe1980.github.io/agentplane/docs/testing/): Test skills with a fake model, replay golden runs and locate the first changed field in a JSON answer.
+
+## How it works
+
+- [Architecture](https://hupe1980.github.io/agentplane/docs/architecture/): Trace a run from a skill to the journal. Find the Rust modules that handle execution, storage and replay.
+- [Effects and recovery](https://hupe1980.github.io/agentplane/docs/effects/): See how the runtime handles a crash during a tool call, retries safe operations and stops or compensates a run.
+- [The journal](https://hupe1980.github.io/agentplane/docs/journal/): Inspect a run’s history, verify signatures against a manifest and detect missing records with an independent checkpoint.
+- [Plans, cases and time](https://hupe1980.github.io/agentplane/docs/plans-cases/): Coordinate multiple runs in a case, wait for people or events and enforce deadlines and budgets.
+
+## Trust
+
+- [Security model](https://hupe1980.github.io/agentplane/docs/security/): Control tool access with grants and policy, track untrusted data and check backend records before a write.
+- [Erasure and keys](https://hupe1980.github.io/agentplane/docs/erasure/): Choose which payloads to encrypt, rotate keys and check what remains readable after erasure.
+- [Record format](https://hupe1980.github.io/agentplane/docs/format/): Implement an independent verifier for journal records, hash chains, the Merkle log and JSON Lines exports.
+- [Project assurance](https://hupe1980.github.io/agentplane/docs/assurance/): Verify a CLI release and reproduce the project’s crash recovery, mutation and TLA+ checks.
+- [EU AI Act mapping](https://hupe1980.github.io/agentplane/docs/regulation/): Map runtime records and human review controls to EU AI Act requirements and identify what your deployment still needs.
+
+## Operate
+
+- [Operations](https://hupe1980.github.io/agentplane/docs/operations/): Deploy with Docker or Helm, configure PostgreSQL, monitor runs and recover from failures.
+- [Compatibility](https://hupe1980.github.io/agentplane/docs/status/): Pin a pre-alpha deployment and keep the artifacts you need to verify older exports.
+- [Upgrading](https://hupe1980.github.io/agentplane/docs/upgrading/): Plan a build change, verify exported records and prepare a rollback before replacing a store.
+
+## Reference
+
+- [Rust API](https://docs.rs/agentplane): The crate's types and functions.
+- [Manifest JSON Schema](https://hupe1980.github.io/agentplane/agent.schema.json): Checks the structure of an agent declaration. Use the CLI for semantic validation.
+- [Operator OpenAPI](https://hupe1980.github.io/agentplane/openapi.json): The HTTP API of a served plane.
+- [Changelog](https://github.com/hupe1980/agentplane/blob/main/CHANGELOG.md): Changes per version.

@@ -250,6 +250,14 @@ pub struct Spec {
     /// only shape with **no** inter-agent failure surface.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topology: Option<Topology>,
+    /// Whether a run goes on after its first answer.
+    ///
+    /// Absent means the agent answers once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<Conversation>,
+    /// Events that start this agent when no run is waiting for them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<Trigger>,
     /// Which models this agent runs on.
     ///
     /// Absent means *wired in code*. `models: {}` means **no inference at all**,
@@ -295,6 +303,66 @@ pub struct Spec {
     /// run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub data_subjects: Vec<DataSubject>,
+}
+
+/// A conversation: after each answer the run waits for its caller's next
+/// message, and the model reads the earlier turns with it.
+///
+/// Both limits are required, because a run that waits for a person has no end
+/// of its own. Budgets count over the whole conversation. A door that cannot
+/// carry a second message, such as an MCP tool call or another agent, gets one
+/// answer from the same declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Conversation {
+    /// How long to wait for the next message. Then the run succeeds with its
+    /// last answer.
+    pub idle_seconds: u64,
+    /// The most messages a person may send, the first one included.
+    pub max_messages: u32,
+}
+
+impl Conversation {
+    /// [`idle_seconds`](Self::idle_seconds) as a duration.
+    #[must_use]
+    pub const fn idle(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.idle_seconds)
+    }
+}
+
+/// An event that starts this agent, once, when no run is waiting for it.
+///
+/// Matching is equality and nothing else. An event brings data and no
+/// authority: the run acts under no caller's delegation, and its input is
+/// labelled as the sender's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Trigger {
+    /// The event's kind, a `CloudEvent`'s `type`.
+    pub event: String,
+    /// The one authenticated sender this answers. Absent, any sender the
+    /// policy lets start the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Where in the event's data the run's input is, as a JSON Pointer.
+    /// Absent, the whole data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    /// The most runs one sender may start here in a window. A repeat of an
+    /// event counts once.
+    pub rate_limit: RateLimit,
+}
+
+impl Trigger {
+    /// Whether some event would match both.
+    #[must_use]
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.event == other.event
+            && match (&self.from, &other.from) {
+                (Some(mine), Some(theirs)) => mine == theirs,
+                _ => true,
+            }
+    }
 }
 
 /// A declarative agent's two halves of durable memory: what it reads, and what
@@ -1418,7 +1486,11 @@ pub struct ToolGrant {
     /// so this document states only what a reviewer can actually check.
     #[serde(rename = "ref")]
     pub reference: String,
-    /// Exact MCP authority level required at CLI connection time. A match grants no permissions.
+    /// The exact MCP authority level the tool must declare before anything is
+    /// wired. A match grants no permissions.
+    ///
+    /// Refused at parse on a `tool://agent/…` grant and at build on a peer's:
+    /// neither publishes a listing to compare with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewed_authority: Option<String>,
     /// Whether calling it changes the world.
@@ -1973,10 +2045,13 @@ impl Manifest {
         self.validate_tool_approval()?;
         self.validate_tool_previews()?;
         self.validate_tool_grants()?;
+        self.validate_reviewed_authority()?;
         self.validate_rate_limits()?;
         self.validate_mutating_grants_can_fire()?;
         self.validate_call()?;
         self.validate_turn_ceiling()?;
+        self.validate_conversation()?;
+        self.validate_triggers()?;
         self.validate_agent_grants()?;
         self.validate_context_grants()?;
         self.validate_topology()?;
@@ -2423,6 +2498,118 @@ impl Manifest {
             }),
             _ => Ok(()),
         }
+    }
+
+    /// A conversation has an end, and a model that can hold one.
+    fn validate_conversation(&self) -> Result<(), ManifestError> {
+        const FIELD: &str = "spec.conversation";
+        let Some(talk) = &self.spec.conversation else {
+            return Ok(());
+        };
+        let refuse = |detail| {
+            Err(ManifestError::Unenforceable {
+                field: FIELD,
+                detail,
+            })
+        };
+        match self.spec.execution.as_ref().map(|e| e.kind) {
+            Some(ExecutionKind::Completion | ExecutionKind::ToolCalling) => {}
+            Some(_) => {
+                return refuse(
+                    "`planned` and `call` fix what they do before they start, so a second \
+                     message changes nothing — use `completion` or `tool-calling`",
+                );
+            }
+            None => {
+                return refuse(
+                    "a skill written in code decides itself what it waits for — declare \
+                     `spec.execution`, or await the message in the skill",
+                );
+            }
+        }
+        if self.spec.output.is_some() {
+            return refuse(
+                "a model held to `spec.output.schema` leaves no history a person's next \
+                 message can follow — drop one of the two",
+            );
+        }
+        // Checked here because the first message may be public: the run would
+        // answer once and fail on the second.
+        if self
+            .spec
+            .security
+            .max_sensitivity_egress
+            .unwrap_or(Sensitivity::Public)
+            < Sensitivity::Internal
+        {
+            return refuse(
+                "what a person sends later is at least `internal`, and this file lets the \
+                 model see only `public` data — add \
+                 `security: { max_sensitivity_egress: internal }`",
+            );
+        }
+        if talk.max_messages < 2 {
+            return refuse(
+                "`max_messages` counts the first message, so fewer than 2 is an agent \
+                 that answers once — leave the block out",
+            );
+        }
+        if !(1..=crate::core::MAX_WINDOW_SECONDS).contains(&talk.idle_seconds) {
+            return refuse(
+                "`idle_seconds` must be at least 1 and end before the last instant this \
+                 runtime can name",
+            );
+        }
+        Ok(())
+    }
+
+    /// Every trigger can match, start one capability and be counted.
+    fn validate_triggers(&self) -> Result<(), ManifestError> {
+        const FIELD: &str = "spec.triggers";
+        let refuse = |detail| {
+            Err(ManifestError::Unenforceable {
+                field: FIELD,
+                detail,
+            })
+        };
+        let triggers = &self.spec.triggers;
+        if !triggers.is_empty() && self.spec.capabilities.provides.len() != 1 {
+            return refuse(
+                "an event names no capability, so the agent it starts must provide exactly one",
+            );
+        }
+        for (at, trigger) in triggers.iter().enumerate() {
+            if trigger.event.trim().is_empty() {
+                return Err(ManifestError::Empty("spec.triggers[].event"));
+            }
+            if crate::core::is_reserved_kind(&trigger.event) {
+                return refuse(
+                    "kinds that begin with `agentplane.` are this plane's own and are accepted \
+                     from no sender",
+                );
+            }
+            if trigger.from.as_ref().is_some_and(|f| f.trim().is_empty()) {
+                return Err(ManifestError::Empty("spec.triggers[].from"));
+            }
+            if trigger.input.as_ref().is_some_and(|p| !p.starts_with('/')) {
+                return refuse(
+                    "`input` is a JSON Pointer such as `/order` — leave it out to take the \
+                     whole data",
+                );
+            }
+            let rate = trigger.rate_limit;
+            if rate.count == 0
+                || !(1..=crate::quota::MAX_RATE_WINDOW_SECONDS).contains(&rate.window_seconds)
+            {
+                return refuse(
+                    "`rate_limit` admits at least one run, in a window of one second to 31 days",
+                );
+            }
+            if triggers[..at].iter().any(|other| other.overlaps(trigger)) {
+                return refuse("two entries match the same event, and it starts one run");
+            }
+        }
+        Ok(())
     }
 
     /// A `call` agent is one grant and the input that fills it; a field a
@@ -2874,6 +3061,24 @@ impl Manifest {
                 detail: "per-call approval is applied by the `tool-calling` loop, the \
                          `planned` executor and a `call`; a hand-written skill chooses its \
                          own moment to ask, and a `completion` agent calls no tools at all",
+            });
+        }
+        Ok(())
+    }
+
+    /// A pin has to be comparable with something the server publishes.
+    fn validate_reviewed_authority(&self) -> Result<(), ManifestError> {
+        let on_an_agent = self.spec.tools.iter().any(|grant| {
+            grant.reviewed_authority.is_some()
+                && crate::tools::ToolId::parse(&grant.reference)
+                    .is_some_and(|id| id.server == crate::tools::AGENT_SERVER)
+        });
+        if on_an_agent {
+            return Err(ManifestError::Unenforceable {
+                field: "spec.tools[].reviewed_authority",
+                detail: "an agent on this plane publishes no MCP listing, so nothing could \
+                         compare the level. Drop the pin: the agent's own manifest is what \
+                         was reviewed",
             });
         }
         Ok(())

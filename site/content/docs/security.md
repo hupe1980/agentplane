@@ -1,9 +1,10 @@
 +++
 title = "Security model"
-description = "Control AI agent tool calls with grants, policy checks and backend authorization. Protect tenant data, handle stale approvals and route failures to operators."
-weight = 15
+description = "Control tool access with grants and policy, track untrusted data and check backend records before a write."
+weight = 17
 
 [extra]
+search_title = "AI agent security, tool permissions and data flow"
 group = "Trust"
 +++
 
@@ -13,8 +14,7 @@ agentplane checks who may act before each effect and what data may leave at each
 
 ## Information-flow labels
 
-Payloads are opaque to the engine — it never parses business data — but they are
-never *unlabeled*. Policy over unlabeled blobs is policy over nothing.
+A label answers three questions about a value. **Provenance** identifies its sources, **trust** determines whether it may supply an authority-bearing field, and **sensitivity** limits where it can be sent.
 
 ```rust
 pub struct Label {
@@ -142,19 +142,17 @@ governs *where it may leave to*, and they close different holes: a value can sit
 perfectly within its ceiling and still be posted to a host nobody granted.
 
 **"A run" is the precise word.** The lattice is about effects the runtime
-dispatches, so the operator API is deliberately *not* filtered by it: `GET
-/runs/{id}/history` returns the journal records to whoever holds
-`api:run.history`, payloads included — `GET /runs/{id}/output` the run's
-answer to whoever holds `api:run.output`, and `GET /runs/{id}/assessments`
-people's own words about it to whoever holds `api:run.assessments` (their
-counts, without the words, to whoever holds `api:capability.track`). That is
-right for the party whose journal
-it is — an auditor who cannot see what was written cannot audit — and the
-control there is the verb, which is why the read verbs are granted explicitly
-rather than folded into a broader one. It stops being right the moment the
-consumer is not that party: anything that would put those records in front of a
-*model* is an egress like any other and belongs behind the sink gate, not
-behind a read verb.
+dispatches, so the operator API is deliberately *not* filtered by it. Payloads
+included, the holder of the verb reads:
+
+- `api:run.history` — the journal records, at `GET /runs/{id}/history`
+- `api:run.output` — the run's answer, at `GET /runs/{id}/output`
+- `api:run.assessments` — people's own words about it, at
+  `GET /runs/{id}/assessments`; `api:capability.track` sees only their counts
+
+That is right for the party whose journal it is, because an auditor who cannot
+see what was written cannot audit. Anything that would put those records in front
+of a *model* is an egress like any other and belongs behind the sink gate.
 
 `core::Egress` is a set of granted hosts. A model driver or peer client
 configured with one refuses any other destination **before the request is
@@ -338,18 +336,15 @@ operational one: a run stuck in a denial loop has stopped making progress.
 #### What `max_denials` counts {#what-max-denials-counts}
 
 **The two paths do not behave alike.** A **sink** refusal — an untrusted value in
-a protected field, a sensitivity over a ceiling — comes back to a tool-calling model as
-`REFUSED`, the loop continues, and the model may try again. Those accumulate,
-and this is the ceiling that stops them: it is the channel a model can actually
-probe. An **engine** denial is not model-facing at all. In that same loop it
-ends the run outright, which is a stricter bound than any ceiling, and it
-accumulates only where a run's own code catches `StepError::Denied` and carries
-on. Both are counted, because counting only the second would leave the ceiling
-naming a channel it never reached. A tool's [rate ceiling](@/docs/manifest.md#rate-limit)
-refusing a call is not counted: it is back-pressure across runs, not a probe of
-this one's authority. A recorded refusal read back on replay or resume
-counts as it did live, so the ceiling is reached at the same refusal and a
-resume does not start the count again.
+a protected field, a sensitivity over a ceiling — comes back to a tool-calling
+model as `REFUSED`, and the model may try again. That is the channel a model can
+probe, and this ceiling stops it. An **engine** denial ends the run outright in
+that loop, and accumulates only where a run's own code catches
+`StepError::Denied` and carries on. Both are counted.
+
+A tool's [rate ceiling](@/docs/manifest.md#rate-limit) refusing a call is not:
+it is back-pressure across runs. A recorded refusal read back on replay or
+resume counts as it did live, so a resume does not start the count again.
 
 The check sits **before** the policy is consulted, and that is a statement about
 its position rather than its purpose: a refusal is journaled as it happens, so a
@@ -493,19 +488,16 @@ field release is refused if the value no longer has field precision — policy
 cannot authorize evidence the runtime cannot substantiate.
 
 Release is deliberately **not declarative**. A release names its basis and
-evidence per instance and is judged by policy per instance; a standing rule in
-a manifest would be a self-authorized declassification whose predicate an
-attacker-chosen value can satisfy — the active attacker then decides what is
-disclosed, which is the failure robust declassification names. What the
-manifest carries instead is the one fragment that is sound as a standing
-declaration: a protected field's `one_of` value menu, where every admissible
-value was itself reviewed, so an untrusted influence chooses among approved
-options and discloses only the choice. The residual is stated, not hidden:
-the attacker picks *which* menu entry — write a menu only when every entry is
-acceptable whichever one is chosen. For a value no menu can enumerate, the
-two-layer form applies: bind the sink field's `allowed_sources` to a coded
-validator agent, and let that specialist canonicalise, validate and `release`
-with evidence.
+evidence per instance and is judged by policy per instance. A standing rule in a
+manifest would be a declassification whose predicate an attacker-chosen value
+can satisfy, so the attacker would decide what is disclosed.
+
+What the manifest carries instead is a protected field's `one_of` value menu.
+Every admissible value was itself reviewed, so an untrusted influence chooses
+among approved options and discloses only the choice. The attacker still picks
+*which* entry, so write a menu only when every entry is acceptable. For a value
+no menu can enumerate, bind the sink field's `allowed_sources` to a coded
+validator agent, and let it canonicalise, validate and `release` with evidence.
 
 ## Delegation
 
@@ -586,20 +578,23 @@ For `agentplane serve`, a token-file entry with `scope` (and optionally
 tenant as its audience. An embedder with its own front door does the same
 through `Runtime::start` with `RunTerms::acting_as`.
 
-The chain the run was admitted under is the one every step acts under: it is
-what `effect:perform` and `release` requests carry as `owner`/`subject`, and a
-replay reads it back from `IdentityBound` rather than from the plane's current
-configuration. It also travels across every hand-off: `cx.commission` admits its
-sub-run under the orderer's chain plus one link naming the commissioned agent
-(`agent/<capability>`, the orderer's effective scope, its expiry and audience
-inherited), and a sub-run of a run that acts as the plane acts as the plane too
-(`RunAdmitted.plane_chain`) — or, for an orderer with no chain, exactly as the orderer acts: a
-chainless served caller's sub-run under none, the plane's own run's sub-run as
-the plane, which on a plane with no chain of its own is what holds the
-tenant's standing authorities — and `cx.call_peer` sends the peer the same
-chain plus one link naming the peer, narrowed to the registry's grant — so a room's every journal,
-on this plane or another, answers "on whose behalf" with the same owner, and a
-chain with no room for another hop refuses at the hand-off.
+The chain the run was admitted under is the one every step acts under.
+`effect:perform` and `release` requests carry it as `owner`/`subject`, and a
+replay reads it back from `IdentityBound`, not from the plane's current
+configuration. It travels across every hand-off:
+
+- `cx.commission` admits its sub-run under the orderer's chain plus one link
+  naming the commissioned agent (`agent/<capability>`), with the orderer's
+  effective scope, expiry and audience.
+- A sub-run of a run that acts as the plane acts as the plane too
+  (`RunAdmitted.plane_chain`), which is what holds the tenant's standing
+  authorities on a plane with no chain of its own. A chainless served caller's
+  sub-run acts under none.
+- `cx.call_peer` sends the peer the same chain plus one link naming the peer,
+  narrowed to the registry's grant.
+
+So every journal, on this plane or another, answers "on whose behalf" with the
+same owner, and a chain with no room for another hop refuses at the hand-off.
 
 ### Verified once, journaled, re-checked on the way back
 
@@ -1117,17 +1112,14 @@ narrow it — because Cedar allows on **any** matching permit. A baseline is
 something to remove deliberately, not something to inherit.
 
 **The failure mode to know about.** Cedar is *total*: a `when` clause reading an
-attribute that is not in the context does not raise out of the evaluator —
-Cedar records an evaluation error in the diagnostics beside the decision and
-skips that rule. Left there, a `forbid` keyed on a misspelled attribute would
-contribute nothing, and whatever `permit` accompanies it would decide. The
-adapter refuses to let that happen: **any evaluation error refuses the
-request** as `Malformed`, whatever Cedar decided, because the one rule that
-would have said no may be exactly the one that broke. The failure this closes is
-quiet: a rule reading a context key the runtime never sends fails open while
-every test around it passes. Check a
-policy against the shape above, or against a real run; never against a context
-assembled to suit the rule.
+attribute that is not in the context does not fail the evaluation. Cedar records
+an error in the diagnostics and skips that rule. A `forbid` keyed on a misspelled
+attribute would then contribute nothing, and the `permit` beside it would decide.
+So the adapter refuses the request as `Malformed` on **any evaluation error**,
+whatever Cedar decided.
+
+Check a policy against the shape above or against a real run, never against a
+context assembled to suit the rule.
 
 The adapter reports an evaluation *error* distinctly from an ordinary denial,
 in the reason string and as its own `tracing` event, because both reach an
@@ -1877,17 +1869,17 @@ untrusted; both choices are the client's.
 
 **The plane serves no reviewer page to a deployment.** Rendering is the
 client's, and a representation attack lands wherever rendering happens.
-`agentplane dev` serves a page, but only to an agent's author on their own
-machine: loopback only, behind a token minted per process and carried in the
-URL fragment, over memory or a scratch store it created, under a content
-security policy that requires Trusted Types and names no policy for them. Every
-string reaches that page as text, tasks are shown from the rendering above,
-a run's records with the same escaping `agentplane history` prints,
-and a headless browser loads it over hostile records in the release gate. It
-refuses a `postgres://` store, a store it did not mark, a symbolic link in
-place of the scratch directory or its store, a tenant other than
-`dev`, and `--mcp` or `--peer` without `--allow-live`. It is built only with
-the `dev` feature, which no published image enables
+`agentplane dev` serves a page only to an agent's author on their own machine:
+
+- loopback only, behind a token minted per process and carried in the URL
+  fragment, over memory or a scratch store it created
+- under a content security policy that requires Trusted Types and names no policy
+  for them; every string reaches the page as text
+- refusing a `postgres://` store, a store it did not mark, a symbolic link in
+  place of the scratch directory or its store, a tenant other than `dev`, and
+  `--mcp` or `--peer` without `--allow-live`
+
+It is built only with the `dev` feature, which no published image enables
 → [trying it on a page](@/docs/getting-started.md#trying-it-on-a-page).
 
 ## What is not covered
@@ -1960,23 +1952,22 @@ replay never re-reads the plane. A coded skill gets the same through
 `cx.reach` and `cx.commission_pinned`. A peer's reach is not shown: this plane
 holds its grant, not its authority.
 
-**A decision's amendment is the call, not advice.** A reviewer who approves
-with an `amendment` has answered with the arguments that may run, and the
-runtime dispatches exactly those. The substitute is a different value with a
-different author, and its label says so: trusted — the decision channel is
-authenticated, actor-attributed and bound to this one call, the same
-authority basis run input rests on, while the reviewer's free-text *reason*
-stays out of the model's context — with provenance `task:agent.approve_call`
-alone and the original arguments' sensitivity, so an edit can never
-declassify what it replaces. Every gate still runs on it: the amendment must
-fit the tool's declared schema, and menus, ceilings and field rules judge it
-at dispatch — a source-constrained field admits a reviewer's value only where
-`allowed_sources` lists `task:agent.approve_call`. An approval *without* an
-amendment changes nothing: the model's arguments keep the model's label, and
-a field demanding a trusted author refuses them, waved through or not. What
-remains is the residue every human-in-the-loop control carries: a reviewer
-can be talked into typing the attacker's value, and the journal's actor
-attribution is the accountability for that, not a prevention.
+**A decision's amendment is the call, not advice.** A reviewer who approves with
+an `amendment` has answered with the arguments that may run, and the runtime
+dispatches exactly those. Their label is the reviewer's: trusted, because the
+decision channel is authenticated and bound to this one call, with provenance
+`task:agent.approve_call` alone and the original arguments' sensitivity, so an
+edit never declassifies what it replaces. The free-text *reason* stays out of the
+model's context.
+
+Every gate still runs. The amendment must fit the tool's declared schema, and
+menus, ceilings and field rules judge it at dispatch. A source-constrained field
+admits a reviewer's value only where `allowed_sources` lists
+`task:agent.approve_call`. An approval *without* an amendment changes nothing: the
+model's arguments keep the model's label.
+
+A reviewer can still be talked into typing the attacker's value. The journal's
+actor attribution is the accountability for that, not a prevention.
 
 **Remote media URLs.** The model effect and the built-in drivers refuse
 provider-native image/document URL blocks before dispatch. Otherwise the model

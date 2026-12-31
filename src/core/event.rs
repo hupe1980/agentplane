@@ -128,6 +128,17 @@ impl InboundEvent {
     }
 }
 
+/// The effect kind of an awaited inbound event.
+pub(crate) const AWAIT_KIND: &str = "event.await";
+
+/// The [`InboundEvent::source`] of an authenticated caller.
+///
+/// One spelling on every transport: this becomes the delivered value's
+/// provenance, so two would give one counterparty two names.
+pub(crate) fn peer_source(actor: &str) -> String {
+    format!("peer:{actor}")
+}
+
 /// Whether `kind` is one this plane mints for itself.
 ///
 /// A worklist decision reaches the run waiting on it as an event of a kind in
@@ -395,6 +406,9 @@ impl std::fmt::Display for SuspendReason {
 pub enum Delivery {
     /// A waiting run consumed it and ran to its next stopping point.
     Resumed { run: RunId },
+    /// Nobody waited for it, and it started the agent that declares it — now,
+    /// or when an earlier delivery of the same event arrived.
+    Started { run: RunId },
     /// Stored durably, and not yet driven onward by this call.
     ///
     /// Not an error and not a dead letter. Either nobody is waiting for it

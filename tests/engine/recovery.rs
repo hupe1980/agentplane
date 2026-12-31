@@ -1,12 +1,4 @@
-//! Crash recovery.
-//!
-//! The scenario the whole design exists for: a long run dies partway through,
-//! and resuming it must **not** redo what it already did. A retry loop re-issues
-//! the invoice. A durable runtime does not.
-
-// These exercise the runtime end to end, which needs a store. Gated so
-// `--no-default-features` still builds and tests cleanly: an embedder who
-// brings their own backend must not be forced to compile SQLite.
+//! Verify that recovery reuses completed results after a simulated crash.
 #![cfg(feature = "redb")]
 
 use std::sync::Arc;
@@ -570,6 +562,7 @@ async fn an_orphaned_mutating_effect_is_quarantined_not_retried() {
                         admitted_by: None,
                         served_unchained: false,
                         plane_chain: false,
+                        conversation: None,
                     },
                 ),
                 // Replay reads the plan back from history rather than
@@ -1680,6 +1673,7 @@ async fn a_recovery_that_cannot_succeed_is_quarantined_not_retried() {
                         admitted_by: None,
                         served_unchained: false,
                         plane_chain: false,
+                        conversation: None,
                     },
                 ),
                 Append::new(
@@ -1754,6 +1748,7 @@ fn every_conclusion_but_success_carries_a_reason() {
         RunStatus::Cancelled {
             actor: operator("ops:hupe"),
             reason: "stopped for the maintenance window".into(),
+            mode: agentplane::core::StopMode::Undo,
         },
         RunStatus::Suspended(SuspendReason::AwaitingTime {
             until: agentplane::core::Timestamp::from_unix_timestamp(1_800_000_000).unwrap(),

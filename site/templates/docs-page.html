@@ -1,48 +1,39 @@
 {% extends "base.html" %}
 {% block content %}
-<div class="docs-layout">
-
-  <aside class="sidebar" aria-label="Documentation">
-    {% set current = page.permalink %}
-    {% include "docs-nav.html" %}
+<div class="docs-layout wrap">
+  {% include "docs-nav.html" %}
+  {% if page.toc %}
+  <aside class="outline" aria-label="Page outline">
+    <details open>
+      <summary>On this page</summary>
+      <nav aria-label="Sections">
+        {% for h in page.toc %}
+        <a href="#{{ h.id }}">{{ h.title | striptags }}</a>
+        {% for c in h.children %}
+        <a class="sub" href="#{{ c.id }}">{{ c.title | striptags }}</a>
+        {% for sub in c.children %}<a class="sub" href="#{{ sub.id }}">{{ sub.title | striptags }}</a>{% endfor %}
+        {% endfor %}
+        {% endfor %}
+      </nav>
+    </details>
   </aside>
-
+  {% endif %}
   <article class="doc">
     <nav class="crumbs" aria-label="Breadcrumb">
-      <a href="{{ config.base_url }}/">agentplane</a> <span aria-hidden="true">/</span>
-      <a href="{{ get_url(path='@/docs/_index.md') }}">Docs</a> <span aria-hidden="true">/</span>
+      <a href="{{ root }}">agentplane</a> <span>/</span>
+      <a href="{{ docs_url }}">Docs</a> <span>/</span>
       <span aria-current="page">{{ page.title }}</span>
     </nav>
-
-    <header>
-      <h1>{{ page.title }}</h1>
-      <p class="lede">{{ page.description }}</p>
-    </header>
-
-    {% if page.toc | length > 1 %}
-    <details class="toc" open>
-      <summary>On this page</summary>
-      <ol>
-        {% for h in page.toc %}
-        <li><a href="{{ h.permalink | safe }}">{{ h.title }}</a>
-          {% if h.children %}
-          <ol>{% for c in h.children %}<li><a href="{{ c.permalink | safe }}">{{ c.title }}</a></li>{% endfor %}</ol>
-          {% endif %}
-        </li>
-        {% endfor %}
-      </ol>
-    </details>
-    {% endif %}
-
-    {{ page.content | safe }}
-
-    <nav class="pager" aria-label="Documentation">
-      {%- if page.lower %}<a class="prev" href="{{ page.lower.permalink }}"><span>Previous</span>{{ page.lower.title }}</a>{% endif %}
-      {%- if page.higher %}<a class="next" href="{{ page.higher.permalink }}"><span>Next</span>{{ page.higher.title }}</a>{% endif %}
+    <h1>{{ page.title }}</h1>
+    <p class="lede">{{ page.description }}</p>
+    <div class="prose">{{ page.content | safe }}</div>
+    <nav class="pager" aria-label="Adjacent guides">
+      {% if page.lower %}<a rel="prev" href="{{ page.lower.permalink }}"><span>← Previous</span>{{ page.lower.title }}</a>{% endif %}
+      {% if page.higher %}<a rel="next" href="{{ page.higher.permalink }}"><span>Next →</span>{{ page.higher.title }}</a>{% endif %}
     </nav>
-
     <footer class="doc-foot">
-      <p><a href="{{ config.extra.repo }}/edit/main/site/content/{{ page.relative_path }}">Improve this page on GitHub</a></p>
+      <a href="{{ config.extra.repo }}/edit/main/site/content/{{ page.relative_path }}">Edit this page on GitHub ↗</a>
+      <a href="#main">Back to top ↑</a>
     </footer>
   </article>
 </div>

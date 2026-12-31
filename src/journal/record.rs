@@ -187,6 +187,14 @@ pub enum RecordKind {
         /// hold another.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         plane_chain: bool,
+        /// The sender's id of the message that opened a conversation: the run
+        /// waits for its caller's next message after each answer.
+        ///
+        /// Present when its declaration asks for one and the door that
+        /// admitted it can carry a second message. Kept so that the opening
+        /// message, sent again, is as recognizable as every later one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation: Option<String>,
     },
 
     /// A live execution pass began under this record body's fencing epoch.
@@ -787,6 +795,8 @@ pub enum RecordKind {
     RunCancelled {
         actor: crate::core::Operator,
         reason: String,
+        /// Whether the run then took its finished work back or kept it.
+        mode: crate::core::StopMode,
     },
 
     /// A person's verdict on what another run answered — the sole record of a
@@ -1532,6 +1542,16 @@ impl Record {
         }
     }
 
+    /// Who asked for the run, when admission named them. `None` for every
+    /// other record.
+    #[must_use]
+    pub fn admitted_by(&self) -> Option<&str> {
+        match self.kind() {
+            RecordKind::RunAdmitted { admitted_by, .. } => admitted_by.as_deref(),
+            _ => None,
+        }
+    }
+
     /// The input a run was admitted with, label and field labels and all —
     /// what the run's steps read, live and in replay. `None` for every other
     /// record.
@@ -1600,6 +1620,9 @@ impl Record {
 
     /// Verify a run from admission against a trusted registry digest and key ID.
     ///
+    /// Judges the stored bytes, which are what was signed. A record whose
+    /// payload a key ring opened differs from them and verifies the same.
+    ///
     /// # Errors
     /// Rejects missing admissions, changed identities, mixed runs, unsigned
     /// entries, wrong keys and broken chains.
@@ -1618,8 +1641,7 @@ impl Record {
         let reader = super::current_upcaster();
         for r in records {
             let body = RecordBody::read_through(reader.as_ref(), r.raw())?;
-            if body != r.body
-                || body.run != first.body.run
+            if body.run != first.body.run
                 || r.signature.as_ref().is_none_or(|sig| sig.key_id != key_id)
             {
                 return Err(invalid(r.seq()));
@@ -1917,6 +1939,7 @@ mod tests {
                     admitted_by: None,
                     served_unchained: false,
                     plane_chain: false,
+                    conversation: None,
                 },
             ),
             Digest::ZERO,
@@ -1956,6 +1979,7 @@ mod tests {
                     admitted_by: None,
                     served_unchained: false,
                     plane_chain: false,
+                    conversation: None,
                 },
             ),
             Digest::ZERO,
@@ -1990,6 +2014,7 @@ mod tests {
                 admitted_by: None,
                 served_unchained: false,
                 plane_chain: false,
+                conversation: None,
             },
         )
     }

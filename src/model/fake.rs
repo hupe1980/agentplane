@@ -1,65 +1,18 @@
-//! A model provider with no model behind it.
+//! Deterministic provider for local runs, examples and tests.
 //!
-//! For tests, examples, and local runs where the point is the *plane* rather
-//! than the answer.
+//! Enable `fake-model` and select `provider: fake` explicitly. The CLI includes
+//! this provider so a manifest can run without a model key. Fault injection
+//! and test signing helpers require the separate `testkit` feature.
 //!
-//! # Why this ships and `testkit` does not
+//! Scripted responses are consumed in order. Without a script, a tool loop
+//! requests the first offered tool with sample arguments on its first turn.
+//! Other requests echo the prompt or produce a value matching the output schema.
+//! The provider reports usage so tests exercise the budget checks.
 //!
-//! The distinction is what the stand-in replaces.
-//! [`StubSigner`](crate::testkit::StubSigner) replaces a *control*: a build that
-//! can mint its own signatures proves nothing by producing one, so it must be
-//! impossible to link into a deployment. A model provider is not a control, it
-//! is the thing under governance — and the getting-started guide and every
-//! `examples/*.yaml` name `provider: fake`, which is what running a manifest
-//! with no API key means.
-//!
-//! Selecting it is never implicit: a manifest has to say `provider: fake`, and
-//! `agentplane run` refuses any provider name this build cannot construct.
-//!
-//! # Three traps, all of which make a fake worse than useless
-//!
-//! **A fake that is not deterministic destroys the property under test.** This
-//! crate exists so a run replays to the same answer; a fake returning arbitrary
-//! text would make every example non-replayable and every replay test a
-//! coin-toss that mostly passes. So the default answer is a pure function of the
-//! prompt, and scripted answers are consumed in a fixed order.
-//!
-//! **A fake that reports zero usage makes every budget test vacuous.** Token
-//! ceilings, cost ceilings, the metered-failure path — all of them read
-//! [`Usage`], and a provider that always answers "free" lets them pass over a
-//! runtime that has stopped counting. So usage is derived from the prompt,
-//! scripted failures can carry usage of their own, and the echo stops at
-//! `max_output_tokens` the way a real generator does.
-//!
-//! **A fake that refuses nothing stands in for the most forgiving provider,
-//! and proves the least.** Every real driver checks a request before it sends
-//! one, so this one makes the refusals they all make: a provider-side media
-//! URL, an instruction hidden in the turn list, a continuation with no calls
-//! behind it, and a schema outside the subset constrained decoding accepts.
-//! The last is the one a stand-in most easily misses: a fake that enforces
-//! any schema it is handed passes a plan format every real driver refuses.
-//!
-//! It models **the strictest provider you might deploy against**, not any
-//! particular one. A per-driver profile would be a second copy of what the
-//! driver does, drifting the moment the driver changed — a stand-in that
-//! claims to model a driver and no longer does is worse than one that makes no
-//! claim. Where the shipped drivers genuinely disagree, the rule moves into
-//! this crate's shared layer so both read it from one place. Where one
-//! genuinely accepts more, there is one knob — see
-//! [`FakeProvider::without_constrained_decoding`](crate::model::fake::FakeProvider::without_constrained_decoding).
-//!
-//! A **tool's** schema is deliberately not refused, because no driver refuses
-//! one: they drop to unconstrained generation instead, which is a guarantee
-//! quietly lost rather than a call that fails. The stand-in loses it the same
-//! way. [`strict_schema_problem`] over
-//! [`Ask::tools`](crate::model::fake::Ask::tools) is how a test asks whether
-//! its tools actually bind.
-//!
-//! # What it does not fake
-//!
-//! Intelligence. The default answer is an echo, not a plausible completion. A
-//! fake that produced convincing prose would invite tests that assert on
-//! *content*, which is the one thing a real provider will never reproduce.
+//! The fake applies shared request validation and the constrained output schema
+//! checks. See [`FakeProvider::without_constrained_decoding`] for providers that
+//! accept a broader schema. To check a tool's schema separately, use
+//! [`strict_schema_problem`](crate::model::strict_schema_problem).
 
 use std::sync::{Arc, Mutex};
 

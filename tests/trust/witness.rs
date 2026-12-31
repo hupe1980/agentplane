@@ -493,6 +493,7 @@ async fn seal_more(store: &agentplane::store::RedbStore, n: usize) {
                         admitted_by: None,
                         served_unchained: false,
                         plane_chain: false,
+                        conversation: None,
                     },
                 )],
             )
@@ -656,6 +657,7 @@ async fn a_stale_witness_is_healed_with_a_proof_from_its_cursor() {
                         admitted_by: None,
                         served_unchained: false,
                         plane_chain: false,
+                        conversation: None,
                     },
                 )],
             )

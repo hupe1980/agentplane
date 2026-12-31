@@ -1075,11 +1075,10 @@ impl OpenAi {
                 }
             }
             if acc.invalid_json {
-                return Err(ModelError::Unusable {
-                    model: model.clone(),
-                    usage: Usage::default(),
-                    detail: "malformed or ambiguous JSON stream event".into(),
-                });
+                // Usage arrives only in the terminal event, which ends the
+                // loop: before it there is nothing to report.
+                let reported = acc.terminal().and_then(terminal_usage);
+                return Err(super::wire::unreadable_event(model, reported));
             }
             if let Some(error) = acc.error() {
                 return Err(stream_error(model, &acc, error));
@@ -1102,7 +1101,7 @@ impl OpenAi {
         let parsed: ApiResponse =
             serde_json::from_value(terminal.clone()).map_err(|e| ModelError::Unusable {
                 model: model.clone(),
-                usage: Usage::default(),
+                usage: terminal_usage(terminal).unwrap_or_default(),
                 detail: format!("the terminal stream event did not parse: {e}"),
             })?;
         let completion = self.interpret(&parsed, model, schema)?;
@@ -1114,6 +1113,15 @@ impl OpenAi {
         }
         Ok(completion)
     }
+}
+
+/// What a terminal event says the response cost, read apart from the answer so
+/// that an answer this driver cannot parse is still metered.
+fn terminal_usage(terminal: &Value) -> Option<Usage> {
+    let usage = terminal.get("usage").filter(|u| !u.is_null())?;
+    serde_json::from_value::<ApiResponse>(json!({ "usage": usage }))
+        .ok()
+        .map(|response| response.usage())
 }
 
 /// The one answer a schema turn gave, however many final messages carried it.

@@ -1,29 +1,28 @@
-{#- The documentation sidebar: grouped, because every page in one list is
-    a wall a reader scans rather than navigates. `current` is the permalink of
-    the page being rendered, or unset on the hub.
-
-    Filtered with an `if` inside the loop rather than a `filter` call: this
-    Tera has no such filter, and a template that only builds on one Zola
-    version is a site that stops building on an upgrade. -#}
-{%- set docs = get_section(path="docs/_index.md") %}
-{%- set here = current | default(value="") %}
-{%- for group in config.extra.doc_groups %}
-  <p class="side-title">{{ group }}</p>
-  <nav aria-label="{{ group }}">
-    <ol>
-    {%- for p in docs.pages %}
-      {%- if p.extra.group == group %}
-      <li><a href="{{ p.permalink }}"{% if p.permalink == here %} aria-current="page"{% endif %}>{{ p.title }}</a></li>
-      {%- endif %}
-    {%- endfor %}
-    </ol>
-  </nav>
-{%- endfor %}
-<p class="side-title">Elsewhere</p>
-<nav aria-label="Elsewhere">
-  <ol>
-    <li><a href="{{ config.extra.docsrs }}">API reference</a></li>
-    <li><a href="{{ config.extra.repo }}">Source</a></li>
-    <li><a href="{{ config.extra.repo }}/blob/main/CHANGELOG.md">Changelog</a></li>
-  </ol>
-</nav>
+{% set docs = get_section(path="docs/_index.md") %}
+<aside class="sidebar" aria-label="Documentation navigation">
+  <details open>
+    <summary>Browse documentation</summary>
+    <nav aria-label="Guides">
+      {% if page %}<a class="overview" href="{{ docs_url }}"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg> Documentation</a>{% else %}<p class="side-title">Guides</p>{% endif %}
+      {% for group in config.extra.doc_groups %}
+        {% if page %}
+          <p class="side-title">{{ group }}</p>
+          {% for p in docs.pages %}
+            {% if p.extra.group == group %}
+            <a href="{{ p.permalink }}"{% if page.permalink == p.permalink %} aria-current="page"{% endif %}>{{ p.title }}</a>
+            {% endif %}
+          {% endfor %}
+        {% else %}
+          <a href="#{{ group | slugify }}">{{ group }}</a>
+        {% endif %}
+      {% endfor %}
+    </nav>
+    <nav aria-label="Reference">
+      <p class="side-title">Reference</p>
+      <a href="{{ config.extra.docsrs }}">Rust API ↗</a>
+      <a href="{{ get_url(path='agent.schema.json') }}">Manifest schema</a>
+      <a href="{{ get_url(path='openapi.json') }}">Operator OpenAPI</a>
+      <a href="{{ get_url(path='llms.txt') }}">llms.txt</a>
+    </nav>
+  </details>
+</aside>

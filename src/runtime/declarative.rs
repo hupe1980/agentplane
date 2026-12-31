@@ -53,6 +53,28 @@ pub(super) struct Declarative {
     max_turns: u32,
 }
 
+/// What every turn of a model-driven agent is asked with.
+struct Asking {
+    role: ModelRole,
+    egress: Option<crate::core::Sensitivity>,
+    granted: Vec<crate::manifest::ToolGrant>,
+    output_schema: Option<Value>,
+}
+
+/// What asking the model came to.
+enum Turn {
+    Answered {
+        answer: Tainted<Value>,
+        /// What memory formation reads.
+        formed_source: Tainted<Value>,
+    },
+    /// The run ends here, without an answer.
+    Stopped(Outcome),
+}
+
+/// The answer as approved, or the ending a reviewer's refusal gives the run.
+type Settled = Result<Tainted<Value>, Outcome>;
+
 impl Declarative {
     pub(super) fn new(
         kind: ExecutionKind,
@@ -96,6 +118,138 @@ impl Declarative {
         })
     }
 
+    /// Answer, and go on answering while the run is a conversation.
+    ///
+    /// Each answer passes [`settle`](Self::settle) on its own, so a held one is
+    /// approved before the person sees it and the next message is only awaited
+    /// after. The conversation ends with its last answer: when it is full, when
+    /// nobody writes, or when the person says so.
+    #[allow(clippy::too_many_arguments)]
+    async fn converse(
+        &self,
+        cx: &mut StepCtx<'_>,
+        input: Tainted<Value>,
+        remembered: Option<Tainted<Value>>,
+        system: &str,
+        asking: &Asking,
+        oversight: Option<&Proposal>,
+        formation: Option<&crate::manifest::MemoryFormation>,
+        talk: Option<&crate::manifest::Conversation>,
+    ) -> Result<Outcome, SkillError> {
+        let talk = match talk {
+            Some(talk) if cx.is_conversation().await? => Some(talk),
+            _ => None,
+        };
+        // A memory subject's `$input/…` resolves against the run's own input,
+        // which the prompt folds one level down.
+        let bindable_input = input.clone();
+        let prompt = prompt_object(system, input, remembered);
+        // The conversation the model reads back each turn, with its label: the
+        // sink judges it beside the prompt and labels each answer with it.
+        let mut transcript = crate::model::Transcript::new(&prompt);
+        let mut turn = 1;
+        loop {
+            let oversight = oversight.map(|spec| spec.for_turn(turn));
+            let answered = match self.kind {
+                ExecutionKind::ToolCalling => {
+                    self.tool_loop(cx, &prompt, &mut transcript, asking, oversight.as_ref())
+                        .await?
+                }
+                _ => self.complete(cx, &prompt, &mut transcript, asking).await?,
+            };
+            let (answer, formed_source) = match answered {
+                Turn::Answered {
+                    answer,
+                    formed_source,
+                } => (answer, formed_source),
+                Turn::Stopped(outcome) => return Ok(outcome),
+            };
+            let answer = match self
+                .settle(
+                    cx,
+                    answer,
+                    formed_source,
+                    &bindable_input,
+                    oversight.as_ref(),
+                    formation,
+                    &asking.role,
+                )
+                .await?
+            {
+                Ok(answer) => answer,
+                Err(refused) => return Ok(refused),
+            };
+            let Some(talk) = talk else {
+                return Ok(Outcome::done(answer));
+            };
+            cx.record_turn(turn, &answer).await?;
+            // Full. Ending now hands over the last answer at once, where
+            // waiting for a message that would be refused hands over nothing.
+            if turn >= talk.max_messages || !cx.may_go_on() {
+                return Ok(Outcome::done(answer));
+            }
+            match cx.next_message(talk.idle()).await? {
+                Some(message) => transcript.told(&message),
+                None => return Ok(Outcome::done(answer)),
+            }
+            turn += 1;
+        }
+    }
+
+    /// One model call, and its answer.
+    async fn complete(
+        &self,
+        cx: &mut StepCtx<'_>,
+        prompt: &Tainted<Value>,
+        transcript: &mut crate::model::Transcript,
+        asking: &Asking,
+    ) -> Result<Turn, SkillError> {
+        let stream = cx.model_stream();
+        let provider = self.model_provider()?;
+        let completion = cx
+            .sink_with(prompt, |value| {
+                let mut call =
+                    ModelCall::new(Arc::clone(&provider), asking.role.model.clone(), value)
+                        .observed_by(stream.clone())
+                        .continuing(transcript);
+                call = asking.role.applied_to(call);
+                if let Some(schema) = asking.output_schema.clone() {
+                    call = call.expecting(schema);
+                }
+                // Undeclared, the call keeps its default of `Public`: a file
+                // that never said what may leave does not get to send internal
+                // data because it was convenient.
+                if let Some(ceiling) = asking.egress {
+                    call = call.with_max_sensitivity(ceiling);
+                }
+                call
+            })
+            .await?;
+        // A partial result must never be shaped like a whole one, and with a
+        // result contract the part that survived may still validate.
+        if completion.peek().truncated {
+            return Ok(Turn::Stopped(Outcome::fail(
+                "the model ran out of output budget mid-answer, so this is a partial \
+                 answer and not the agent's answer — raise \
+                 `spec.models.<role>.max_tokens`, or narrow what the agent is asked \
+                 to produce",
+            )));
+        }
+        transcript.asked(&completion);
+        let label = completion.label().join(prompt.label());
+        let completion = completion.into_unlabelled();
+        let answer = Tainted::with_label(
+            completion
+                .structured
+                .unwrap_or_else(|| json!({ "text": completion.text })),
+            label,
+        );
+        Ok(Turn::Answered {
+            formed_source: answer.clone(),
+            answer,
+        })
+    }
+
     /// Call tools until the model stops asking, then answer.
     ///
     /// Its own function because the loop is the interesting part and reads
@@ -105,16 +259,18 @@ impl Declarative {
     async fn tool_loop(
         &self,
         cx: &mut StepCtx<'_>,
-        input: Tainted<Value>,
-        remembered: Option<Tainted<Value>>,
-        system: String,
-        role: ModelRole,
-        egress: Option<crate::core::Sensitivity>,
-        granted: Vec<crate::manifest::ToolGrant>,
-        oversight: Option<Proposal>,
-        formation: Option<crate::manifest::MemoryFormation>,
-        output_schema: Option<Value>,
-    ) -> Result<Outcome, SkillError> {
+        prompt: &Tainted<Value>,
+        transcript: &mut crate::model::Transcript,
+        asking: &Asking,
+        oversight: Option<&Proposal>,
+    ) -> Result<Turn, SkillError> {
+        let Asking {
+            role,
+            egress,
+            granted,
+            output_schema,
+        } = asking;
+        let egress = *egress;
         let stream = cx.model_stream();
         let provider = self.model_provider()?;
         let (catalog, client) = self.tools.clone().ok_or_else(|| {
@@ -126,26 +282,7 @@ impl Declarative {
             )
         })?;
 
-        let (offered, declared) = offered_tools(&catalog, &granted);
-
-        // Kept beside the prompt rather than only inside it. `$input/…` in a
-        // memory subject resolves against the run's input *with its labels*, and
-        // the prompt has already folded it under a `/input` key beside a trusted
-        // instruction — resolving against that would make every pointer in a
-        // reviewed file wrong by one level.
-        let bindable_input = input.clone();
-
-        // `Tainted::object`, not `input.map(...)`. The instruction comes from the
-        // manifest — reviewed, and inside the digest — so it is trusted; the
-        // input is whoever called us and stays whatever it arrived as. `map`
-        // cannot prove how a closure reshaped a value, so it taints the whole
-        // result and the *declared* instruction becomes indistinguishable from
-        // the caller's data. `/system` is a protected field precisely so that
-        // conflation is refused rather than obeyed.
-        let prompt = prompt_object(&system, input, remembered);
-        // The conversation the model reads back each turn, with its label: the
-        // sink judges it beside the prompt and labels each answer with it.
-        let mut transcript = crate::model::Transcript::new(&prompt);
+        let (offered, declared) = offered_tools(&catalog, granted);
 
         for _turn in 0..self.max_turns {
             // No `with_output_sensitivity`: the completion's floor derives
@@ -154,11 +291,11 @@ impl Declarative {
             // a conversation above the ceiling — and the derived spelling
             // cannot be forgotten at the next call site.
             let completion = cx
-                .sink_with(&prompt, |value| {
+                .sink_with(prompt, |value| {
                     let mut call = ModelCall::new(Arc::clone(&provider), role.model.clone(), value)
                         .observed_by(stream.clone())
                         .with_tools(declared.clone())
-                        .continuing(&transcript);
+                        .continuing(transcript);
                     // The declared output shape rides on **every** turn, not
                     // only the last. Which turn answers is the model's choice,
                     // so there is no moment before dispatch at which "this is
@@ -209,12 +346,13 @@ impl Declarative {
                 } else {
                     "the model ran out of output budget while it was still asking for tools, so the last call's arguments are whatever survived the cut — running them would act on a request the model never finished writing. Raise `spec.models.<role>.max_tokens`"
                 };
-                return Ok(Outcome::fail(reason));
+                return Ok(Turn::Stopped(Outcome::fail(reason)));
             }
 
             // No tools asked for: the model is answering, and the turn
             // that answers is the last one.
             if completion.peek().tool_calls.is_empty() {
+                transcript.asked(&completion);
                 let formed_source = Tainted::with_label(
                     completion
                         .peek()
@@ -234,28 +372,14 @@ impl Declarative {
                 if let Some(schema) = output_schema.as_ref()
                     && let Err(detail) = crate::model::validate_schema(schema, answer.peek())
                 {
-                    return Ok(Outcome::fail(format!(
+                    return Ok(Turn::Stopped(Outcome::fail(format!(
                         "the answer does not satisfy the declared output shape: {detail}"
-                    )));
+                    ))));
                 }
-                // A tool-calling agent reaches oversight by the same path a
-                // completion does. It did not, and the manifest said nothing
-                // about that: `oversight` parsed, built and ran while no human
-                // was ever asked — a declared control the runtime silently did
-                // not apply, on the execution kind that most needs it, since it
-                // is the one that has already touched the world by the time it
-                // answers.
-                return self
-                    .settle(
-                        cx,
-                        answer,
-                        formed_source,
-                        &bindable_input,
-                        oversight,
-                        formation.as_ref(),
-                        &role,
-                    )
-                    .await;
+                return Ok(Turn::Answered {
+                    answer,
+                    formed_source,
+                });
             }
 
             // Providers may emit several calls in one response. Execute them in
@@ -340,7 +464,7 @@ impl Declarative {
                     None
                 };
                 if grant.requires_approval && standing.is_none() {
-                    let Some(spec) = oversight.as_ref() else {
+                    let Some(spec) = oversight else {
                         // Unreachable through the parser, which refuses the
                         // pair. Stated rather than unwrapped: a panic here
                         // would be a crash for a wiring mistake.
@@ -470,10 +594,10 @@ impl Declarative {
         // the last completion: an agent still asking for tools has not
         // finished, and returning its half-formed reasoning as the answer
         // is the failure that looks like success.
-        Ok(Outcome::fail(format!(
+        Ok(Turn::Stopped(Outcome::fail(format!(
             "'{}' did not finish within {} model turns — it was still asking for tools",
             self.name, self.max_turns
-        )))
+        ))))
     }
 
     /// Ask the human, then keep what they approved.
@@ -500,11 +624,11 @@ impl Declarative {
         answer: Tainted<Value>,
         formed_source: Tainted<Value>,
         input: &Tainted<Value>,
-        oversight: Option<Proposal>,
+        oversight: Option<&Proposal>,
         formation: Option<&crate::manifest::MemoryFormation>,
         role: &ModelRole,
-    ) -> Result<Outcome, SkillError> {
-        if let Some(spec) = oversight.as_ref().filter(|s| s.gates_the_answer()) {
+    ) -> Result<Settled, SkillError> {
+        if let Some(spec) = oversight.filter(|s| s.gates_the_answer()) {
             // Register the obligation the wait is bounded by. A declarative
             // agent writes no code, so nothing else can — and naming an
             // unregistered obligation is what made this feature fail outright
@@ -520,10 +644,10 @@ impl Declarative {
             if !decision.approved() {
                 // Named and quoted, because "the agent failed" is not something
                 // an operator can act on and "Carol refused, because X" is.
-                return Ok(Outcome::fail(format!(
+                return Ok(Err(Outcome::fail(format!(
                     "{} refused this answer: {}",
                     decision.decided, decision.reason
-                )));
+                ))));
             }
         }
         self.form_answer(cx, formation, formed_source, input, role)
@@ -533,10 +657,10 @@ impl Declarative {
         // reviewer then refused is a compliance desk acting on a finding this
         // plane retracted. Ordering it last means every row in a worklist
         // corresponds to an answer that was actually returned.
-        if let Some(spec) = oversight.as_ref() {
+        if let Some(spec) = oversight {
             self.triage(cx, spec, &answer).await?;
         }
-        Ok(Outcome::done(answer))
+        Ok(Ok(answer))
     }
 
     /// Open a task beside the answer for every rule that matches it.
@@ -810,7 +934,6 @@ impl Declarative {
         formation: Option<crate::manifest::MemoryFormation>,
         output_schema: Option<Value>,
     ) -> Result<Outcome, SkillError> {
-        let stream = cx.model_stream();
         let provider = self.model_provider()?;
         // The plan is this run's authorization order, and the planner reads
         // the input to write it. Untrusted input authoring a plan is the
@@ -870,7 +993,6 @@ impl Declarative {
         let completion = cx
             .sink_with(&prompt, |value| {
                 let mut call = ModelCall::new(Arc::clone(&provider), role.model.clone(), value)
-                    .observed_by(stream.clone())
                     .expecting(plan_schema(self.max_turns));
                 call = role.applied_to(call);
                 if let Some(ceiling) = egress {
@@ -1060,7 +1182,6 @@ impl Declarative {
                                 parse_role.model.clone(),
                                 value,
                             )
-                            .observed_by(stream.clone())
                             .expecting(schema);
                             call = parse_role.applied_to(call);
                             if let Some(ceiling) = egress {
@@ -1128,16 +1249,18 @@ impl Declarative {
         }
 
         let formed_source = answer.clone();
-        self.settle(
-            cx,
-            answer,
-            formed_source,
-            &input,
-            oversight,
-            formation.as_ref(),
-            &role,
-        )
-        .await
+        let settled = self
+            .settle(
+                cx,
+                answer,
+                formed_source,
+                &input,
+                oversight.as_ref(),
+                formation.as_ref(),
+                &role,
+            )
+            .await?;
+        Ok(settled.map_or_else(|refused| refused, Outcome::done))
     }
 }
 
@@ -1154,10 +1277,9 @@ impl Skill for Declarative {
         cx: &mut StepCtx<'_>,
         input: Tainted<Value>,
     ) -> Result<Outcome, SkillError> {
-        let stream = cx.model_stream();
         // Read into owned values before any effect runs, so nothing borrows the
         // agent across an await.
-        let (system, role, schema, egress, oversight, granted, memory) = {
+        let (system, role, schema, egress, oversight, granted, memory, talk) = {
             let m = cx.manifest().ok_or_else(|| {
                 // Unreachable through the builder, which only registers this
                 // skill when a manifest declared it. Stated rather than
@@ -1181,6 +1303,7 @@ impl Skill for Declarative {
                 m.spec.oversight.as_ref().map(Proposal::from_manifest),
                 m.spec.tools.clone(),
                 m.spec.memory.clone(),
+                m.spec.conversation.clone(),
             )
         };
         let formation = memory.as_ref().and_then(|m| m.formation.clone());
@@ -1197,94 +1320,23 @@ impl Skill for Declarative {
         };
 
         match self.kind {
-            ExecutionKind::Completion => {
+            ExecutionKind::Completion | ExecutionKind::ToolCalling => {
                 let role = self.require_role(role)?;
-                // `Tainted::object`, not `input.map(...)`. The instruction comes from the
-                // manifest — reviewed, and inside the digest — so it is trusted; the
-                // input is whoever called us and stays whatever it arrived as. `map`
-                // cannot prove how a closure reshaped a value, so it taints the whole
-                // result and the *declared* instruction becomes indistinguishable from
-                // the caller's data. `/system` is a protected field precisely so that
-                // conflation is refused rather than obeyed.
-                // See `tool_loop`: a subject binding resolves against the run's
-                // own input, not against the prompt object it is folded into.
-                let provider = self.model_provider()?;
-                let bindable_input = input.clone();
-                let prompt = prompt_object(&system, input, remembered);
-                // The completion's floor derives from the egress ceiling
-                // applied below; see the tool loop's model call for why
-                // nothing restates it here.
-                let completion = cx
-                    .sink_with(&prompt, |value| {
-                        let mut call =
-                            ModelCall::new(Arc::clone(&provider), role.model.clone(), value)
-                                .observed_by(stream.clone());
-                        call = role.applied_to(call);
-                        if let Some(schema) = schema {
-                            call = call.expecting(schema);
-                        }
-                        // The declared egress ceiling, applied to the one sink
-                        // a declarative agent has. Without it the call keeps
-                        // `ModelCall`'s conservative default of `Public`, so a
-                        // declarative agent could only ever handle public data
-                        // — and an agent commissioned with a *specialist's*
-                        // answer is handling untrusted data by definition,
-                        // which is `Internal` at least.
-                        //
-                        // A manifest that declares no ceiling keeps the
-                        // default: a deployment that never said what may leave
-                        // does not get to send internal data because it was
-                        // convenient.
-                        if let Some(ceiling) = egress {
-                            call = call.with_max_sensitivity(ceiling);
-                        }
-                        call
-                    })
-                    .await?;
-                // A cut-off answer is not the agent's answer, for the reason
-                // the tool loop gives: a partial result must never be shaped
-                // like a whole one, and with a result contract the part that
-                // survived may still validate.
-                let cut_off = completion.peek().truncated;
-                if cut_off {
-                    return Ok(Outcome::fail(
-                        "the model ran out of output budget mid-answer, so this is a partial \
-                         answer and not the agent's answer — raise \
-                         `spec.models.<role>.max_tokens`, or narrow what the agent is asked \
-                         to produce",
-                    ));
-                }
-                let label = completion.label().join(prompt.label());
-                let completion = Tainted::with_label(completion.into_unlabelled(), label);
-                let formed_source = Tainted::with_label(
-                    completion
-                        .peek()
-                        .structured
-                        .clone()
-                        .unwrap_or_else(|| json!({ "text": completion.peek().text.clone() })),
-                    completion.label().clone(),
-                );
-                // wanted — the manifest already said.
-                let answer =
-                    completion.map(|c| c.structured.unwrap_or_else(|| json!({ "text": c.text })));
-
-                self.settle(
+                let asking = Asking {
+                    role,
+                    egress,
+                    granted,
+                    output_schema: schema,
+                };
+                self.converse(
                     cx,
-                    answer,
-                    formed_source,
-                    &bindable_input,
-                    oversight,
+                    input,
+                    remembered,
+                    &system,
+                    &asking,
+                    oversight.as_ref(),
                     formation.as_ref(),
-                    &role,
-                )
-                .await
-            }
-
-            ExecutionKind::ToolCalling => {
-                let role = self.require_role(role)?;
-                self.tool_loop(
-                    cx, input, remembered, system, role, egress, granted, oversight, formation,
-                    schema,
+                    talk.as_ref(),
                 )
                 .await
             }
@@ -1335,6 +1387,23 @@ impl Proposal {
             },
             triage: o.triage.clone(),
         }
+    }
+
+    /// This policy for turn `turn` of a conversation: later turns get review
+    /// windows of their own, or the first turn's would have closed before a
+    /// reviewer saw the second answer.
+    fn for_turn(&self, turn: u32) -> Self {
+        let mut own = self.clone();
+        if turn > 1 {
+            let named = |name: &mut String| *name = format!("{name}#{turn}");
+            if let Some(deadline) = &mut own.deadline {
+                named(&mut deadline.name);
+            }
+            for rule in &mut own.triage {
+                named(&mut rule.deadline.name);
+            }
+        }
+        own
     }
 
     /// The obligation a wait is bounded by, registered on the case.

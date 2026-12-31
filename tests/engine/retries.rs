@@ -788,6 +788,7 @@ async fn resume_continues_a_retry_the_crashed_run_never_started() {
                         admitted_by: None,
                         served_unchained: false,
                         plane_chain: false,
+                        conversation: None,
                     },
                 ),
                 Append::new(

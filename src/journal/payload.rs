@@ -167,6 +167,7 @@ pub(crate) fn payloads(kind: &mut super::RecordKind) -> Vec<SealedField<'_>> {
             // Clear: which holder a run draws as is control-plane.
             served_unchained: _,
             plane_chain: _,
+            conversation: _,
         } => vec![SealedField::Value(input)],
         // The frozen plan is sealed because it can *embed* the caller's data,
         // not merely reference it: a `planned` agent's planner reads the
@@ -421,6 +422,7 @@ pub(crate) fn payloads(kind: &mut super::RecordKind) -> Vec<SealedField<'_>> {
         | K::RunCancelled {
             actor: _,
             reason: _,
+            mode: _,
         }
         // An operator's own words about a run, like a cancellation's — the
         // record of a judgement, not the caller's data it was made about.

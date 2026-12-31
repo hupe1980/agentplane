@@ -382,10 +382,9 @@ impl JournalStore for NoExactlyOnce {
     async fn request_cancel(
         &self,
         run: agentplane::core::RunId,
-        actor: &agentplane::core::Operator,
-        reason: &str,
+        stop: &agentplane::journal::Cancellation,
     ) -> Result<bool, agentplane::core::StoreError> {
-        self.inner.request_cancel(run, actor, reason).await
+        self.inner.request_cancel(run, stop).await
     }
     async fn cancellation(
         &self,

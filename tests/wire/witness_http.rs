@@ -1068,6 +1068,7 @@ async fn sealed_run(store: &agentplane::store::RedbStore) -> agentplane::RunId {
                     admitted_by: None,
                     served_unchained: false,
                     plane_chain: false,
+                    conversation: None,
                 },
             )],
         )

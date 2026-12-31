@@ -1,100 +1,139 @@
-// Local documentation search, loaded lazily.
-//
-// The form works without any of this: it submits to GitHub's repository search,
-// which is a real answer rather than a dead input. This upgrades it to instant
-// local results — and deliberately fetches nothing until the box is focused,
-// because the index is larger than every page on the site put together.
+// The form falls back to repository search without JavaScript or a local index.
 (() => {
   const form = document.getElementById('search-form');
-  if (!form) return;
   const input = document.getElementById('search-input');
   const panel = document.getElementById('search-results');
-  const base = form.dataset.base || '';
+  const status = document.getElementById('search-status');
+  let index, timer;
+  let generation = 0;
 
-  let index = null;      // elasticlunr index, once loaded
-  let loading = null;    // in-flight load, so focus+type does not fetch twice
-
-  const script = (src) => new Promise((ok, fail) => {
-    const el = document.createElement('script');
-    el.src = src; el.onload = ok; el.onerror = fail;
-    document.head.appendChild(el);
-  });
-
-  async function load() {
-    if (index) return index;
-    if (loading) return loading;
-    loading = (async () => {
-      await script(`${base}/elasticlunr.min.js`);
-      await script(`${base}/search_index.en.js`);
-      // eslint-disable-next-line no-undef
-      index = elasticlunr.Index.load(window.searchIndex);
-      return index;
-    })();
-    return loading;
-  }
-
-  const escape = (s) => s.replace(/[&<>"]/g, (c) =>
-    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-
-  // A snippet centred on the first hit reads far better than the opening words
-  // of a page, which are the same for every result on a docs site.
-  function snippet(body, term) {
-    const at = body.toLowerCase().indexOf(term.toLowerCase());
-    if (at < 0) return escape(body.slice(0, 140)) + '…';
-    const from = Math.max(0, at - 60);
-    const text = (from ? '…' : '') + body.slice(from, at + 100) + '…';
-    return escape(text).replace(new RegExp(`(${term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'ig'), '<mark>$1</mark>');
-  }
-
-  function render(results, term) {
-    if (!results.length) {
-      panel.innerHTML = `<p class="empty">Nothing for “${escape(term)}”. <button type="submit" form="search-form">Search the repository instead</button></p>`;
-    } else {
-      panel.innerHTML = '<ul>' + results.slice(0, 8).map((r) => {
-        const d = r.doc;
-        return `<li><a href="${d.id}"><strong>${escape(d.title)}</strong>
-          <span>${snippet(d.body || d.description || '', term)}</span></a></li>`;
-      }).join('') + '</ul>';
-    }
-    panel.hidden = false;
-    input.setAttribute('aria-expanded', 'true');
+  function load() {
+    return index ??= fetch(form.dataset.base + '/search_index.en.json')
+      .then(response => {
+        if (!response.ok) throw Error(response.status);
+        return response.json();
+      })
+      .then(pages => pages.filter(page => page.body).map(page => ({
+        ...page,
+        titleKey: page.title.toLowerCase(),
+        summary: page.description.toLowerCase(),
+        text: page.body.toLowerCase(),
+      })));
   }
 
   function close() {
+    generation++;
+    clearTimeout(timer);
     panel.hidden = true;
-    input.setAttribute('aria-expanded', 'false');
+    status.textContent = '';
   }
 
-  input.addEventListener('focus', load, { once: true });
+  function fallback(message) {
+    const p = document.createElement('p');
+    const link = document.createElement('a');
+    const url = new URL(form.action);
+    url.searchParams.set('q', input.value.trim());
+    link.href = url;
+    link.textContent = 'Search GitHub';
+    p.append(message + ' ', link);
+    panel.append(p);
+    status.textContent = message;
+  }
 
-  let timer;
-  input.addEventListener('input', () => {
-    clearTimeout(timer);
-    const term = input.value.trim();
-    if (term.length < 2) return close();
+  function matches(pages, query) {
+    const terms = query.split(/\s+/);
+    const results = [];
+    for (const page of pages) {
+      // Preserve punctuation in CLI flags, API names and manifest fields.
+      let score = page.titleKey === query ? 100 : 0;
+      for (const term of terms) {
+        if (page.titleKey.includes(term)) score += 12;
+        else if (page.summary.includes(term)) score += 6;
+        else if (page.text.includes(term)) score += 1;
+        else { score = 0; break; }
+      }
+      if (!score) continue;
+      const phrase = page.text.includes(query) || page.summary.includes(query);
+      results.push({ page, score: score + (phrase ? 4 : 0) });
+    }
+    return results.sort((a, b) => b.score - a.score).slice(0, 8);
+  }
+
+  function resultLink(page, query) {
+    const link = document.createElement('a');
+    link.href = page.url;
+    const title = document.createElement('strong');
+    title.textContent = page.title;
+    link.append(title);
+    const term = page.text.includes(query) ? query : query.split(/\s+/)[0];
+    const hit = page.text.indexOf(term);
+    if (hit < 0 || page.summary.includes(query) || page.titleKey.includes(query)) {
+      link.append(page.description);
+    } else {
+      const start = Math.max(0, hit - 48);
+      const mark = document.createElement('mark');
+      mark.textContent = page.body.slice(hit, hit + term.length);
+      link.append((start ? '…' : '') + page.body.slice(start, hit), mark,
+        page.body.slice(hit + term.length, hit + term.length + 90) + '…');
+    }
+    return link;
+  }
+
+  const term = () => input.value.trim().toLowerCase();
+  function search(openFirst = false) {
+    close();
+    const current = generation;
+    const query = term();
+    if (query.length < 2) return;
     timer = setTimeout(async () => {
-      const idx = await load();
-      render(idx.search(term, { bool: 'AND', expand: true }), term);
-    }, 120);
-  });
+      status.textContent = 'Searching documentation…';
+      const pages = await load().catch(() => { index = null; });
+      if (current !== generation || document.activeElement !== input) return;
+      panel.replaceChildren();
+      if (!pages) fallback('Local search is unavailable.');
+      else {
+        const results = matches(pages, query);
+        if (!results.length) fallback('No matching guides.');
+        else if (openFirst) return location.assign(results[0].page.url);
+        else {
+          panel.append(...results.map(({ page }) => resultLink(page, query)));
+          status.textContent = results.length + (results.length === 1 ? ' matching guide.' : ' matching guides.') +
+            ' Use the arrow keys to navigate.';
+        }
+      }
+      panel.hidden = false;
+    }, openFirst ? 0 : 100);
+  }
 
-  input.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') { close(); input.blur(); }
-    if (e.key === 'ArrowDown' && !panel.hidden) {
+  input.addEventListener('input', () => search());
+  input.addEventListener('focus', () => search());
+  // Enter can arrive before the first index download finishes.
+  form.addEventListener('submit', e => {
+    e.preventDefault();
+    search(true);
+  });
+  form.addEventListener('focusout', e => { if (!form.contains(e.relatedTarget)) close(); });
+  form.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
       e.preventDefault();
-      panel.querySelector('a')?.focus();
+      input.focus();
+      close();
+    }
+    if (panel.hidden) return;
+    const links = [...panel.querySelectorAll('a')];
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const direction = e.key === 'ArrowDown' ? 1 : -1;
+      const current = links.indexOf(e.target);
+      const next = current === -1 && direction === -1 ? links.length - 1 : current + direction;
+      (links[next] || input).focus();
     }
   });
-
-  document.addEventListener('click', (e) => {
-    if (!form.contains(e.target) && !panel.contains(e.target)) close();
-  });
-
-  // `/` focuses search, the convention every docs site now shares.
-  document.addEventListener('keydown', (e) => {
-    if (e.key === '/' && document.activeElement !== input &&
-        !/^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName)) {
-      e.preventDefault(); input.focus();
-    }
+  document.addEventListener('keydown', e => {
+    if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey ||
+        e.target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
+    e.preventDefault();
+    input.focus();
+    input.select();
   });
 })();

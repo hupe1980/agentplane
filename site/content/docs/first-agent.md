@@ -1,25 +1,14 @@
 +++
-title = "Your first agent"
-description = "Build one support-triage agent from an empty file to a durable, tool-using, pinnable declaration — every step a command, every mistake a refusal."
+title = "Your first YAML agent"
+description = "Build a support agent, validate its YAML, save a run and connect a ticket tool over MCP."
 weight = 2
 
 [extra]
+search_title = "Build your first AI agent in YAML"
 group = "Start here"
 +++
 
-A tutorial, in the strict sense: you build **one** agent, from an empty file to
-a durable, tool-using, pinnable declaration, and every step is a command you
-run. Nothing here needs an API key, a network, or a Rust toolchain — the model
-is the deterministic fake until the last section, which tells you exactly what
-changes to go live.
-
-**The format teaches by refusing.** We start with a file that is deliberately
-too small and let the parser say what is missing. Every refusal below is real
-output, and each one names the fix.
-
-The [getting-started](@/docs/getting-started.md) page is the fast tour of the
-runtime's claims, and the Rust path — writing a `Skill` against the crate —
-lives there. This page is the slower, file-first walk.
+Create `triage.yaml` in an empty directory. You’ll start with a single model call and add an output schema, a persistent journal and an MCP tool. The fake model needs no API key. Step 6 uses Python 3 for the local tool server.
 
 ## 1. Install the CLI
 
@@ -27,19 +16,11 @@ lives there. This page is the slower, file-first walk.
 brew install hupe1980/tap/agentplane
 ```
 
-Or from source, `cargo install agentplane --features cli`. Or with no install
-at all:
+Alternatively, use `cargo install agentplane --features cli-full` or follow the [Docker instructions](@/docs/getting-started.md#an-agent-with-no-rust). The containers have no Python interpreter. For step 6 with Docker, use the full image and an MCP server reachable over HTTP.
 
-```sh
-docker run --rm -v "$PWD:/work" ghcr.io/hupe1980/agentplane validate /work/triage.yaml
-```
+## 2. Write a minimal manifest {#2-start-too-small-on-purpose}
 
-Every command below works the same way through the image; mount your working
-directory and prefix paths with `/work/`.
-
-## 2. Start too small, on purpose
-
-Create `triage.yaml`:
+Save the following as `triage.yaml`.
 
 ```yaml
 apiVersion: agentplane.hupe1980.github.io/v1alpha1
@@ -51,20 +32,9 @@ spec:
   budgets: { max_tokens: 20000 }
 ```
 
-(`agentplane init` writes a starter like this one, with the schema modeline
-already in it; `init --tools` writes a tool-calling one.)
+`model` is shorthand for `models.privileged`. The capability defaults to the agent name, `triage`. To expose a different name, set `capabilities: { provides: [support.triage] }`.
 
-That file is the smallest agent this format accepts. `model:` is shorthand for
-`models: { privileged: … }`, the single-model case, and the capability the agent
-answers defaults to its `metadata.name` — `triage` here — as a skill that
-declares none answers its own name. Both resolve before the digest is taken, so
-the file that spells them out is the same agent. Say
-`capabilities: { provides: [support.triage] }` when callers should ask for
-something other than the name.
-
-Each of the three `spec` entries is there because something refuses its
-absence. Try deleting them one at a time; each refusal is a design decision
-stated at the moment it bites.
+The three entries in `spec` serve different purposes. To see the validation errors below, remove one entry at a time and restore it before continuing.
 
 Without `execution`, the file still **validates** — it is then the declaration
 of an agent whose behaviour is Rust code you register yourself — but
@@ -94,9 +64,7 @@ up a bill nobody authorised — write `budgets: {}` if you mean unbounded, so
 that the decision is in the file rather than in its absence
 ```
 
-That last one is the format's whole posture in a sentence: an absent decision
-is not a default, it is a refusal — even *unbounded* has to be written down.
-With all three present:
+Restore all three fields, then validate the file.
 
 ```sh
 $ agentplane validate triage.yaml
@@ -104,14 +72,10 @@ ok: triage 0.1.0
   one call, privileged fake/triage-1: unbounded — spec.models.privileged.max_input_tokens is not declared
   worst case, tokens: no total — unbounded: spec.models.privileged.max_input_tokens
   worst case, minor units: no total — unbounded: spec.budgets.max_minor_units, spec.models.privileged.max_input_tokens
+  model calls: at most 1 (one answer), no total — unbounded: spec.models.privileged.max_input_tokens
 ```
 
-The indented lines are what the file says a run can cost, read off it and
-nothing else: its ceiling plus one call past it per step in flight. Each
-`unbounded` names the field that would bound it. That is fine for a first
-agent; under a tenant's spend quota it is what gets a run refused, because an
-unbounded run cannot be reserved — see
-[what one call can cost](@/docs/manifest.md#per-call-bound).
+Each `unbounded` line identifies a missing limit. A maximum token budget alone cannot bound the final call if the input size is unbounded. Set [per-call limits](@/docs/manifest.md#per-call-bound) before deploying under a tenant spend quota.
 
 ## 3. Run it
 
@@ -122,17 +86,11 @@ run run_01M13H32MK2V3KTJZDZQB6MQYG — Succeeded
 {"text":"fake answer to {\"input\":{\"ticket\":\"printer on fire\"},\"system\":\"\"}"}
 ```
 
-Three things worth reading off that output. The answer goes to **stdout** and
-everything else to stderr, so it pipes. The `note:` line is honest about what
-an in-memory journal means — we fix that in step 5. And the fake driver echoes
-what it was asked, which makes it a mirror: `\"system\":\"\"` says this agent
-walks up to a model with **no instructions at all**.
+The CLI writes the answer to stdout and diagnostics to stderr. The empty `system` field shows that the model received no instructions. The in-memory journal lasts only until the process exits.
 
 ## 4. Give it an identity and a result contract
 
-The prompt belongs in the file — rewording it should be a version bump a
-reviewer sees, not a deploy nothing records. And an agent whose answer feeds a
-system, not a human, should say what shape the answer takes. Add both:
+Add a role and constraints to the manifest. An output schema makes the response shape explicit for downstream code.
 
 ```yaml
 apiVersion: agentplane.hupe1980.github.io/v1alpha1
@@ -160,26 +118,9 @@ $ agentplane run triage.yaml --input '{"ticket": "printer on fire"}'
 {"severity":"fake","summary":"fake"}
 ```
 
-The schema travels to the provider and is enforced **during generation** — a
-schema applied afterwards rejects an answer you already paid for. The fake
-enforces it exactly as a real driver does, which is why the echo became a
-schema-shaped object.
+The fake provider now returns an object matching the schema. For a live provider, check the [supported schema subset](@/docs/manifest.md#spec-output).
 
-While you are editing: this format refuses typos rather than ignoring them.
-Misspell a ceiling and the file is rejected —
-
-```text
-agentplane: manifest is not well-formed: document 1: unknown field `max_tokns`,
-expected one of `max_steps`, `max_effects`, `max_tokens`, `max_minor_units`,
-`max_replans`, `max_wallclock_secs`, `max_denials`, `max_egress_bytes`,
-`max_parallel_steps`
-```
-
-— because in a tolerant parser `max_tokns: 100` does not mean "a ceiling with
-a typo"; it means **no ceiling at all**, in the one document whose purpose was
-to make the ceiling reviewable. For autocomplete and these errors inline in
-your editor, put the published schema in a modeline (see
-[editor validation](@/docs/manifest.md#editor-validation)):
+Unknown fields such as `max_tokns` fail validation. For autocomplete and inline diagnostics, put this [schema directive](@/docs/manifest.md#editor-validation) at the top of the file.
 
 ```yaml
 # yaml-language-server: $schema=https://hupe1980.github.io/agentplane/agent.schema.json
@@ -195,27 +136,16 @@ run run_01M13H3XGTE0BHXA1S1YR575BY — Succeeded
 $ agentplane replay run_01M13H3XGTE0BHXA1S1YR575BY \
     --store runs.redb --manifest triage.yaml --strict
 run run_01M13H3XGTE0BHXA1S1YR575BY — verified — the recorded `succeeded` ending was reproduced
-  recorded: triage 0.1.0 8170f033…
-  candidate: triage 0.1.0 8170f033…
+  recorded: triage 0.1.0 efc68865…
+  candidate: triage 0.1.0 efc68865…
   (same digest)
 ```
 
-The second command re-executed the run's logic and read every effect back from
-the journal — **the model was not called again**, and no provider key is
-needed to do it. That is the runtime's central claim, held by your agent on
-your disk: the completion is history, and `--strict` verifies the history
-reproduces. Hand it an *edited* `triage.yaml` and it names the first effect
-the edit changes, under both digests — the check to run on a manifest change
-before it ships ([replaying an edited declaration](@/docs/operations.md#strict-replay)).
-Without `--strict`, `replay` *resumes* — the verb you reach for when a run
-crashed or suspended partway.
+Substitute the run ID from your own output. Strict replay reads the recorded model response without a provider key. [Replay an edited manifest](@/docs/operations.md#strict-replay) to locate the first effect your change affects. Omit `--strict` only when you intend to resume work.
 
 ## 6. Give it a tool
 
-A triage agent that can read the ticket system is more useful than one that
-only reads the prompt. Tools change the agent's kind — a `completion` agent
-answers in one call; a `tool-calling` agent loops until the model stops
-asking. Change `execution` and add a grant:
+Replace `triage.yaml` with this tool loop. It allows up to three turns. The tool accepts internal data and its result can return to the model because both sensitivity ceilings allow `internal`. This example returns free text, so it omits the previous output schema.
 
 ```yaml
 apiVersion: agentplane.hupe1980.github.io/v1alpha1
@@ -232,19 +162,18 @@ spec:
   tools:
     - ref: "tool://tickets/read"
       mutates: false
+      max_sensitivity: internal
       description: "Read a ticket by id"
       arguments:
         type: object
         additionalProperties: false
         required: [id]
         properties: { id: { type: string } }
+  security: { max_sensitivity_egress: internal }
   budgets: { max_tokens: 20000 }
 ```
 
-Note what the grant does **not** say: how `tickets` is reached. An agent's
-declaration — and therefore its digest — must not change when it moves between
-your laptop and a cluster, so grants are reviewed and wiring is deployed. Run
-it without wiring anything and the plane refuses at build, not on turn three:
+The grant identifies the tool. A separate transport binding tells the runtime how to reach it. If you run the manifest without the binding, startup fails.
 
 ```text
 agentplane: agent 'triage' declares `execution.kind: tool-calling` and grants
@@ -253,24 +182,16 @@ one: `--mcp tickets=<command-or-url>` for an MCP server, or `--peer <name>=<url>
 an A2A peer
 ```
 
-The wiring is one flag — `--mcp` names the command or URL that serves `tickets`
-(`examples/mcp-server.py` in the repository is a minimal stdio MCP server to
-play with):
+Download the example server and bind it to `tickets`. The discovery check lists tools without calling them.
 
 ```sh
-$ agentplane run triage.yaml --input '{"ticket": "T-1"}' \
-    --mcp "tickets=python3 examples/mcp-server.py"
-  mcp: tickets <- python3 examples/mcp-server.py (MCP 2026-07-28)
-run run_01M13H94M4K11MZKYX4AE6THQX — Succeeded
-{"text":"fake answer to {\"system\":\"Support ticket triage\\n\\nClassify severity. Never promise a refund. Cite the ticket id.\",\"input\":{\"ticket\":\"T-1\"}}"}
+curl -fsSLO https://raw.githubusercontent.com/hupe1980/agentplane/main/examples/mcp-server.py
+agentplane mcp check triage.yaml --mcp "tickets=python3 mcp-server.py"
+agentplane run triage.yaml --input '{"ticket":"T-1"}' --store runs.redb \
+  --mcp "tickets=python3 mcp-server.py"
 ```
 
-The wiring, the grant and the loop are all real, but the deterministic fake has
-no judgement, so it answered without choosing the tool. Watching a model
-actually *choose* — and watching the
-refusals that bound what it may choose — is
-`cargo run --example tool_loop --features redb,fake-model,manifest` in the
-repository, or this same file against a live model (step 8).
+The fake provider requests the first offered tool with sample arguments. Its final answer echoes the prompt. Run `agentplane history RUN_ID --store runs.redb` with the printed ID to see the tool call between the two model calls. The sample ID is `fake` even though the prompt mentions `T-1`.
 
 Declare a grant `mutates: true` with no field rules and the file is refused:
 
@@ -294,15 +215,10 @@ runs that whole shape.
 ## 7. Pin what you built
 
 ```sh
-$ agentplane digest triage.yaml
-8386d584637902cb8b9a1ed4cab4647a7c9238535aa3d585a269b9b6193f8f82
+agentplane digest triage.yaml
 ```
 
-That number covers everything you wrote — prompt, model, schema, grants,
-ceilings — so it is the answer to *which agent was this, exactly* in every
-journal record, and what a registry pins so a published version cannot be
-quietly rewritten. It is also on the Agent Card this file would advertise as
-an A2A peer:
+Record the digest alongside your deployment. Changing the model, prompt, schema, grants or budget changes the digest. The transport binding is separate. Preview the A2A Agent Card with the same declaration.
 
 ```sh
 agentplane card triage.yaml --url https://triage.example/a2a
@@ -310,31 +226,13 @@ agentplane card triage.yaml --url https://triage.example/a2a
 
 ## 8. Where to go from here
 
-**Go live.** Change the model to a real one — that changes the digest, which
-is the point — and export the matching key. Nothing else moves:
-
-```yaml
-  models:
-    privileged: { provider: anthropic, model: claude-sonnet-5 }
-```
+- **Use a live model.** Set `models.privileged` to a model available to your account and [configure its credentials](@/docs/getting-started.md#model-credentials). Keep the tool binding when you run it. Live calls may incur charges.
+- **Serve the agent.** [Set up the policy and tokens](@/docs/getting-started.md#hosting-it-still-without-rust) for authenticated A2A or MCP clients.
+- **Continue a conversation.** Add [`spec.conversation`](@/docs/chat.md) to a text agent.
+- **Consult another agent.** Separate manifests with `---` and [grant a peer capability](@/docs/cookbook.md#consult-another-agent-from-a-file).
+- **Implement custom logic.** [Write a Rust skill](@/docs/getting-started.md#write-a-skill).
 
 ```sh
-export ANTHROPIC_API_KEY=…
-agentplane run triage.yaml --input '{"ticket": "printer on fire"}' --store runs.redb
+agentplane run triage.yaml --input '{"ticket":"T-1"}' --store runs.redb \
+  --mcp "tickets=python3 mcp-server.py"
 ```
-
-**Host it.** `agentplane serve` puts this same file behind the A2A 1.0 peer
-surface — with a policy file and bearer tokens, both required, neither
-defaulted. The [getting-started](@/docs/getting-started.md#hosting-it-still-without-rust)
-page walks it, including the one manifest line serving requires.
-
-**Grow it into a room.** Several manifests in one file, separated by `---`,
-give you a multi-agent room with no Rust anywhere —
-`examples/room.yaml` in the repository is a working one, and the
-[cookbook](@/docs/cookbook.md#consult-another-agent-from-a-file) explains the
-`tool://agent/...` grant that lets one agent consult another.
-
-**Drop to Rust when a decision is code.** A skill with an `if` in it beats a
-prompt asking a model to pretend to be one. The
-[getting-started](@/docs/getting-started.md#write-a-skill) page begins there,
-and `examples/` holds runnable answers to specific questions.

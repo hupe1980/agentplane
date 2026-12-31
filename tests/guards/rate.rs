@@ -215,6 +215,7 @@ fn plane(
     retry: bool,
 ) -> Arc<Runtime> {
     Runtime::builder(journal)
+        .lease_ttl(std::time::Duration::from_secs(2))
         .tenant(tenant())
         .quota(quotas, TenantQuota::default())
         .tools(catalog(retry), Arc::clone(payments) as Arc<dyn ToolClient>)
@@ -843,7 +844,15 @@ async fn a_dispatch_recovered_after_its_reservation_reserves_once() {
         Refunds::new(),
         false,
     );
-    let out = recovered.replay(run, Mode::Resume).await.expect("resumes");
+    // The instance that died still holds the run until its lease lapses.
+    let out = loop {
+        match recovered.replay(run, Mode::Resume).await {
+            Err(agentplane::core::RuntimeError::LeaseHeld { .. }) => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            other => break other.expect("resumes"),
+        }
+    };
     assert!(
         matches!(out.status, RunStatus::Succeeded),
         "the recovered dispatch was refused against its own reservation: {:?}",

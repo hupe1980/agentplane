@@ -62,3 +62,6 @@ __pycache__/
 
 # Local bug reports and feature requests for dependencies.
 /FEEDBACK_*.md
+
+# macOS Finder metadata
+.DS_Store

@@ -136,6 +136,7 @@ async fn an_append_on_one_instance_wakes_a_follower_on_another() {
             admitted_by: None,
             served_unchained: false,
             plane_chain: false,
+            conversation: None,
         },
     );
     writer_side
@@ -788,7 +789,130 @@ spec:
     }
 }
 
-/// The case layer, against the same battery `SQLite` is held to.
+/// **A wait an arriving event is taking is not given a buffered one.**
+///
+/// Another instance has elected this wait for one event and has not committed.
+/// A claim that judged the wait from its own snapshot would find it empty,
+/// take a second event for it, and the run would journal one and shed the
+/// other. The claim waits, then finds the wait holding its message.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn postgres_a_claim_waits_for_an_event_being_matched_to_the_same_wait() {
+    use agentplane::case::EventStore;
+    use agentplane::core::{
+        CorrelationKey, EffectKey, InboundEvent, Phase, RunId, StepId, Subscription, Timestamp,
+    };
+
+    let Some(database) = start_postgres().await else {
+        return;
+    };
+    let port = database.port;
+    let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
+    let store = Arc::new(connect_retrying(&url).await);
+    let at = |s| Timestamp::from_unix_timestamp(s).expect("instant");
+    // Two keys, so the wait is two rows: locking either one alone is not
+    // locking the wait.
+    let keys = vec![
+        CorrelationKey::new("doc", "A"),
+        CorrelationKey::new("doc", "B"),
+    ];
+    let sub = Subscription {
+        run: RunId::generate(),
+        case: None,
+        effect: EffectKey::from_hex(&"ab".repeat(32)).expect("effect"),
+        step: StepId(0),
+        phase: Phase::Forward,
+        kind: "reply".into(),
+        correlation: keys.clone(),
+        from: None,
+    };
+    store.subscribe(&sub, at(1_000)).await.expect("subscribe");
+    let buffered = InboundEvent::new("urn:t", "older", "reply", serde_json::json!(1))
+        .correlate(keys[0].clone());
+    let arriving = InboundEvent::new("urn:t", "newer", "reply", serde_json::json!(2))
+        .correlate(keys[1].clone());
+    assert!(store.buffer(&buffered, at(1_001)).await.expect("buffer"));
+    assert!(store.buffer(&arriving, at(1_002)).await.expect("buffer"));
+
+    let (mut raw, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .expect("raw connection");
+    tokio::spawn(connection);
+    let (run, effect) = (sub.run.to_string(), sub.effect.to_hex());
+    let other = raw.transaction().await.expect("begin");
+    other
+        .execute(
+            "SELECT 1 FROM subscriptions WHERE run_id = $1 FOR UPDATE",
+            &[&run],
+        )
+        .await
+        .expect("elect the wait");
+    other
+        .execute(
+            "UPDATE inbound_events SET claimed_by = $1, claimed_at = 1003, claimed_for = $2
+              WHERE bare_id = 'newer'",
+            &[&run, &effect],
+        )
+        .await
+        .expect("claim the arriving event");
+    other
+        .execute(
+            "UPDATE subscriptions SET parked_at = 1003 WHERE run_id = $1",
+            &[&run],
+        )
+        .await
+        .expect("park the wait");
+
+    let claim = {
+        let (store, sub) = (Arc::clone(&store), sub.clone());
+        tokio::spawn(async move { store.claim_for(&sub, at(1_004)).await })
+    };
+    let (watch, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .expect("raw connection");
+    tokio::spawn(connection);
+    let blocked = async {
+        loop {
+            let waiting: i64 = watch
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'",
+                    &[],
+                )
+                .await
+                .expect("activity")
+                .get(0);
+            if waiting > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), blocked)
+        .await
+        .expect("the claim never met the other instance's lock");
+    other.commit().await.expect("commit");
+
+    let got = claim
+        .await
+        .expect("join")
+        .expect("claim")
+        .expect("a message");
+    assert_eq!(
+        got.event.id, "newer",
+        "the wait was given a second message beside the one it holds"
+    );
+    let claimed: i64 = watch
+        .query_one(
+            "SELECT count(*) FROM inbound_events WHERE claimed_by = $1",
+            &[&run],
+        )
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(claimed, 1, "two messages are claimed for one wait");
+}
+
+/// Run the same case conformance suite as the redb backend.
 #[tokio::test]
 async fn postgres_satisfies_the_case_layer_contracts() {
     use agentplane::batch::BatchStore;
@@ -1020,6 +1144,7 @@ async fn journal_is_apart(acme: &PostgresStore, globex: &PostgresStore) {
                 admitted_by: None,
                 served_unchained: false,
                 plane_chain: false,
+                conversation: None,
             },
         )],
     )
@@ -2088,6 +2213,7 @@ async fn admitted_as(
                     admitted_by: None,
                     served_unchained: false,
                     plane_chain: false,
+                    conversation: None,
                 },
             )],
         )
@@ -3280,7 +3406,10 @@ async fn postgres_keeps_the_agent_key_across_append_transactions() {
     let key = Arc::new(StubSigner::new("agent-a"));
     let store = connect_retrying(&url)
         .await
-        .signing_by_agent([(digest, key.clone() as Arc<dyn Signer>)].into())
+        .signing_by_agent(
+            Arc::new(StubSigner::new("plane")),
+            [(digest, key.clone() as Arc<dyn Signer>)].into(),
+        )
         .unwrap();
     let run = RunId::generate();
     let lease = admitted_as(
@@ -3310,4 +3439,90 @@ async fn postgres_keeps_the_agent_key_across_append_transactions() {
     let records = store.read(run, 1).await.unwrap();
     assert_eq!(records.len(), 2);
     Record::verify_agent(&records, digest, "agent-a", key.as_ref()).unwrap();
+}
+
+/// **A declared conversation runs on the shared store**: three turns, each on
+/// a plane of its own, and an idle end by whichever instance sweeps.
+#[cfg(feature = "manifest")]
+#[tokio::test]
+async fn postgres_holds_a_declared_conversation() {
+    use agentplane::case::{CaseStore, EventStore, TimerStore};
+    use agentplane::core::{Message, Tainted, TenantId};
+    use agentplane::journal::{Ending, Floor};
+    use agentplane::runtime::{Agent, RunStatus, RunTerms, Runtime};
+    use serde_json::json;
+
+    let Some(database) = start_postgres().await else {
+        return;
+    };
+    let port = database.port;
+    let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
+    let manifest = agentplane::manifest::Manifest::parse(
+        r#"
+apiVersion: agentplane.hupe1980.github.io/v1alpha1
+kind: Agent
+metadata: { name: helper, version: "1.0.0" }
+spec:
+  identity: { role: A helper. }
+  capabilities: { provides: [help] }
+  model: { provider: fake, model: m }
+  execution: { kind: completion }
+  conversation: { idle_seconds: 60, max_messages: 5 }
+  security: { max_sensitivity_egress: internal }
+  budgets: {}
+"#,
+    )
+    .unwrap();
+    let fake = agentplane::testkit::FakeProvider::new();
+    fake.will_say("One.").will_say("Two.").will_say("Three.");
+    let tenant = TenantId::new("talk").unwrap();
+    let instance = |owner: &'static str| {
+        let (url, tenant, manifest) = (url.clone(), tenant.clone(), manifest.clone());
+        let fake = Arc::clone(&fake) as Arc<dyn agentplane::model::ModelProvider>;
+        async move {
+            let store = Arc::new(connect_retrying(&url).await.for_tenant(tenant.clone()));
+            Runtime::builder(Arc::clone(&store) as Arc<dyn JournalStore>)
+                .tenant(tenant)
+                .owner(owner)
+                .cases(Arc::clone(&store) as Arc<dyn CaseStore>)
+                .events(Arc::clone(&store) as Arc<dyn EventStore>)
+                .timers(store as Arc<dyn TimerStore>)
+                .provider("fake", fake)
+                .agent(Agent::new(&manifest))
+                .build()
+        }
+    };
+
+    let run = instance("a")
+        .await
+        .start("help", Tainted::trusted(json!({ "text": "hi" })))
+        .terms(RunTerms::default().admitted_by("ada").conversing("m-0"))
+        .run()
+        .await
+        .unwrap()
+        .run_id;
+    let second = Message::new("ada", "1", "and?");
+    for (owner, message) in [
+        ("b", &second),
+        ("c", &Message::new("ada", "2", "and then?")),
+        ("d", &second),
+    ] {
+        let talk = instance(owner).await.say(run, message).await.unwrap();
+        assert!(matches!(talk.floor, Floor::Person { .. }), "{talk:?}");
+    }
+    assert_eq!(
+        fake.calls(),
+        3,
+        "a restart or a resend asked the model again"
+    );
+
+    let sweeper = instance("e").await;
+    #[allow(clippy::disallowed_methods)]
+    let later = time::OffsetDateTime::now_utc() + time::Duration::seconds(120);
+    assert_eq!(sweeper.fire_timers(later).await.unwrap().fired, 1);
+    let ended = sweeper.recorded_outcome(run).await.unwrap().unwrap();
+    assert_eq!(ended.status, RunStatus::Succeeded);
+    let talk = sweeper.conversation(run).await.unwrap().unwrap();
+    assert_eq!(talk.floor, Floor::Closed(Ending::Idle));
+    assert_eq!(talk.answer().unwrap()["text"], "Three.");
 }

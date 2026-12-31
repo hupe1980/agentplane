@@ -1,15 +1,14 @@
 +++
 title = "Plans, cases and time"
-description = "Frozen authorization graphs, month-long cases, durable waits and timers, budgets that bind, human tasks and batch runs."
-weight = 11
+description = "Coordinate multiple runs in a case, wait for people or events and enforce deadlines and budgets."
+weight = 16
 
 [extra]
+search_title = "Long-running agent workflows, timers and approvals"
 group = "How it works"
 +++
 
-A run is minutes; a business process is months. This page covers the graph a
-run executes, the case that outlives it, the ways a run waits, the ceilings that
-bound it, and the humans it waits on.
+A plan defines the steps in one run. A case groups related runs under a business key. For example, a refund case can link the run that checks an order, a reviewer’s decision and a later settlement run. Each run can suspend on a timer, an event or a human task.
 
 ## Plans
 
@@ -228,7 +227,7 @@ behind a tidy status.
 On its own it would only be a check. *A closed case owes nothing* is a property
 of the store rather than of the order two callers happened to run in, so the
 write that could break it afterwards refuses too: registering an obligation on
-a closed case is `CaseClosed`. Without that half the sweep breaches the late
+a closed case, or attaching a run to one, is `CaseClosed`. Without that half the sweep breaches the late
 obligation and escalates, and a matter audited as settled acquires a duty and
 misses it with no run and no operator involved. The two decide one at a time —
 redb by its single write transaction, PostgreSQL by taking the case row's lock
@@ -695,17 +694,17 @@ included — is refused before anything is recorded.
 checked inside the same transaction that reserves the task. Without an enforced
 exclusion, dual control is a naming convention.
 
-Whoever **asked for the run** is barred without a line of code: a served surface
+Whoever **asked for the run** is barred without a line of code. A served surface
 admits each run with its authenticated caller (`RunTerms::admitted_by` for an
-embedder), the run's `RunAdmitted` record keeps the name, and every task the run
-opens excludes it — including the approvals of a declarative agent, which has no
-code in which to say so. A run acting under a caller's delegation chain also
-bars the person at its root and the workload acting for them: a caller serving
-somebody else admits as itself, and the party the run acts for must not review
-it either. A run the embedder started acts under the plane's own chain, whose
-principals did not ask for it, so they are not barred. Which of the two a run is
-comes from its `RunAdmitted.plane_chain`, never from comparing chains: a caller
-presenting a chain equal to the plane's is still the caller.
+embedder), `RunAdmitted` keeps the name, and every task the run opens excludes
+it, the approvals of a declarative agent included. A run acting under a caller's
+delegation chain also bars the person at its root and the workload acting for
+them.
+
+A run the embedder started acts under the plane's own chain, whose principals
+did not ask for it, so they are not barred. Which of the two a run is comes from
+its `RunAdmitted.plane_chain`, never from comparing chains: a caller presenting a
+chain equal to the plane's is still the caller.
 
 Claiming is also atomic: two reviewers opening one queue must not both believe
 they hold a task, and a check followed by a separate write has exactly that

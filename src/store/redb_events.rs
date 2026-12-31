@@ -9,6 +9,7 @@
 use async_trait::async_trait;
 use redb::{ReadableTable, TableDefinition};
 
+use crate::case::START_CLAIM;
 use crate::case::{BufferedEvent, EventStore, TargetedDelivery};
 use crate::core::{
     CaseId, CorrelationKey, DeadLetter, EffectKey, InboundEvent, RunId, StoreError, Subscription,
@@ -355,59 +356,6 @@ fn dead_letter_as_erased(
         .map_err(|e| be(&e))?
         .insert((tenant, received, key), ())
         .map_err(|e| be(&e))?;
-    Ok(())
-}
-
-/// Unpark the waits of `run` that `event_id`'s correlation keys match.
-///
-/// The erasure of a claimed, undelivered event releases its claim; the wait
-/// that was parked holding it is a wait again, matchable by the next event,
-/// rather than a pair the redelivery pass tries for ever.
-fn unpark_for(
-    w: &redb::WriteTransaction,
-    tenant: &str,
-    run: &str,
-    event_id: &str,
-) -> Result<(), StoreError> {
-    let keys = load_correlation(
-        &w.open_table(EVENT_CORR).map_err(|e| be(&e))?,
-        tenant,
-        event_id,
-    )?;
-    let effects: Vec<String> = w
-        .open_table(PARKED)
-        .map_err(|e| be(&e))?
-        .range((tenant, run, "")..=(tenant, run, MAX_STR))
-        .map_err(|e| be(&e))?
-        .map(|e| e.map(|(k, _)| k.value().2.to_owned()).map_err(|e| be(&e)))
-        .collect::<Result<_, _>>()?;
-    let subs = w.open_table(SUBS).map_err(|e| be(&e))?;
-    let mut matching = Vec::new();
-    for effect in effects {
-        for k in &keys {
-            if subs
-                .get((
-                    tenant,
-                    run,
-                    effect.as_str(),
-                    k.namespace.as_str(),
-                    k.value.as_str(),
-                ))
-                .map_err(|e| be(&e))?
-                .is_some()
-            {
-                matching.push(effect);
-                break;
-            }
-        }
-    }
-    drop(subs);
-    let mut parked = w.open_table(PARKED).map_err(|e| be(&e))?;
-    for effect in matching {
-        parked
-            .remove((tenant, run, effect.as_str()))
-            .map_err(|e| be(&e))?;
-    }
     Ok(())
 }
 
@@ -1376,6 +1324,157 @@ impl EventStore for RedbStore {
         .await
     }
 
+    async fn claim_start(&self, source: &str, id: &str, at: Timestamp) -> Result<bool, StoreError> {
+        let tenant = self.tenant_name();
+        let key = crate::core::origin_key(source, id);
+        self.with_db(move |db| {
+            let w = begin_write(db)?;
+            let claimed = {
+                let mut events = w.open_table(EVENTS).map_err(|e| be(&e))?;
+                let row = events
+                    .get((tenant.as_str(), key.as_str()))
+                    .map_err(|e| be(&e))?
+                    .map(|v| {
+                        let (src, bid, kd, pl, ra, by, _, held, dead, _, ba, bb) = v.value();
+                        let own = [src, bid, kd, pl, by, ba, bb].map(str::to_owned);
+                        (own, ra, held == 1, dead == 1)
+                    });
+                match row {
+                    Some(([_, _, _, _, by, _, _], _, true, false)) => by == START_CLAIM,
+                    Some(([src, bid, kd, pl, _, ba, bb], received, false, false)) => {
+                        claim_row(
+                            &mut events,
+                            (&tenant, &key),
+                            (&src, &bid, &kd, &pl, received),
+                            (START_CLAIM, ts(at)),
+                            (&ba, &bb),
+                        )?;
+                        w.open_table(EVENTS_LIVE)
+                            .map_err(|e| be(&e))?
+                            .remove((tenant.as_str(), received, key.as_str()))
+                            .map_err(|e| be(&e))?;
+                        w.open_table(EVENTS_CLAIMED)
+                            .map_err(|e| be(&e))?
+                            .insert((tenant.as_str(), START_CLAIM, key.as_str()), START_CLAIM)
+                            .map_err(|e| be(&e))?;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            w.commit().map_err(|e| be(&e))?;
+            Ok(claimed)
+        })
+        .await
+    }
+
+    async fn conclude_start(
+        &self,
+        source: &str,
+        id: &str,
+        run: Option<RunId>,
+    ) -> Result<(), StoreError> {
+        let tenant = self.tenant_name();
+        let key = crate::core::origin_key(source, id);
+        let run = run.map(|run| run.to_string());
+        self.with_db(move |db| {
+            let w = begin_write(db)?;
+            {
+                let pending = w
+                    .open_table(EVENTS_CLAIMED)
+                    .map_err(|e| be(&e))?
+                    .remove((tenant.as_str(), START_CLAIM, key.as_str()))
+                    .map_err(|e| be(&e))?
+                    .is_some();
+                let mut events = w.open_table(EVENTS).map_err(|e| be(&e))?;
+                let row = events
+                    .get((tenant.as_str(), key.as_str()))
+                    .map_err(|e| be(&e))?
+                    .map(|v| {
+                        let (src, bid, kd, pl, ra, _, at, held, dead, _, ba, bb) = v.value();
+                        let own = [src, bid, kd, pl, ba, bb].map(str::to_owned);
+                        (own, ra, at, held == 0 && dead == 0)
+                    })
+                    .filter(|(.., free)| pending || (*free && run.is_some()));
+                if let Some(([src, bid, kd, pl, ba, bb], received, at, _)) = row {
+                    let (payload, by, at, held) = match &run {
+                        Some(run) => ("null", run.as_str(), at, 1u8),
+                        None => (pl.as_str(), "", 0, 0u8),
+                    };
+                    events
+                        .insert(
+                            (tenant.as_str(), key.as_str()),
+                            (
+                                src.as_str(),
+                                bid.as_str(),
+                                kd.as_str(),
+                                payload,
+                                received,
+                                by,
+                                at,
+                                held,
+                                0u8,
+                                "",
+                                ba.as_str(),
+                                bb.as_str(),
+                            ),
+                        )
+                        .map_err(|e| be(&e))?;
+                    let mut live = w.open_table(EVENTS_LIVE).map_err(|e| be(&e))?;
+                    let at = (tenant.as_str(), received, key.as_str());
+                    if run.is_none() {
+                        live.insert(at, ()).map_err(|e| be(&e))?;
+                    } else {
+                        live.remove(at).map_err(|e| be(&e))?;
+                    }
+                }
+            }
+            w.commit().map_err(|e| be(&e))?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn pending_starts(&self, limit: usize) -> Result<Vec<BufferedEvent>, StoreError> {
+        let tenant = self.tenant_name();
+        self.with_db(move |db| {
+            let r = db.begin_read().map_err(|e| be(&e))?;
+            let claimed = r.open_table(EVENTS_CLAIMED).map_err(|e| be(&e))?;
+            let events = r.open_table(EVENTS).map_err(|e| be(&e))?;
+            let corr = r.open_table(EVENT_CORR).map_err(|e| be(&e))?;
+            let mut out = Vec::new();
+            for entry in claimed
+                .range((tenant.as_str(), START_CLAIM, "")..=(tenant.as_str(), START_CLAIM, MAX_STR))
+                .map_err(|e| be(&e))?
+            {
+                let (key, _) = entry.map_err(|e| be(&e))?;
+                let key = key.value().2.to_owned();
+                let Some(row) = events
+                    .get((tenant.as_str(), key.as_str()))
+                    .map_err(|e| be(&e))?
+                else {
+                    continue;
+                };
+                let (src, bid, kind, payload, received, _, _, _, _, _, ba, bb) = row.value();
+                out.push(BufferedEvent {
+                    event: InboundEvent {
+                        source: src.to_owned(),
+                        id: bid.to_owned(),
+                        kind: kind.to_owned(),
+                        correlation: load_correlation(&corr, &tenant, &key)?,
+                        payload: serde_json::from_str(payload)?,
+                        by: decode_minter(ba, bb)?,
+                    },
+                    received_at: from_ts(received)?,
+                });
+            }
+            out.sort_by_key(|pending| pending.received_at);
+            out.truncate(limit);
+            Ok(out)
+        })
+        .await
+    }
+
     async fn unsubscribe(&self, run: RunId, effect: EffectKey) -> Result<(), StoreError> {
         let tenant = self.tenant_name();
         let (run, effect) = (run.to_string(), effect.to_hex());
@@ -1579,19 +1678,27 @@ impl EventStore for RedbStore {
                     // Claimed and not yet journaled: the claimant's
                     // unsubscribe removes this index entry when it sheds the
                     // delivered payload, so an entry here is a claim no run
-                    // has consumed.
-                    let undelivered_claim = claimed
-                        && w.open_table(EVENTS_CLAIMED)
+                    // has consumed, and it names the wait the claim was for.
+                    let held_for = if claimed {
+                        w.open_table(EVENTS_CLAIMED)
                             .map_err(|e| be(&e))?
                             .remove((tenant.as_str(), claimant.as_str(), key.as_str()))
                             .map_err(|e| be(&e))?
-                            .is_some();
-                    if (!claimed && !dead) || undelivered_claim {
+                            .map(|effect| effect.value().to_owned())
+                    } else {
+                        None
+                    };
+                    if (!claimed && !dead) || held_for.is_some() {
                         dead_letter_as_erased(&w, &mut events, &tenant, &key, received)?;
                     }
-                    if undelivered_claim {
-                        drop(events);
-                        unpark_for(&w, &tenant, &claimant, &key)?;
+                    // That wait alone is a wait again, matchable by the next
+                    // event. Another wait of the run on the same key still
+                    // holds its own message.
+                    if let Some(effect) = held_for {
+                        w.open_table(PARKED)
+                            .map_err(|e| be(&e))?
+                            .remove((tenant.as_str(), claimant.as_str(), effect.as_str()))
+                            .map_err(|e| be(&e))?;
                     }
                 }
                 existed

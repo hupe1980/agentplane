@@ -736,6 +736,7 @@ async fn a_tenant_cannot_read_another_tenants_run_even_holding_its_id() {
                 admitted_by: None,
                 served_unchained: false,
                 plane_chain: false,
+                conversation: None,
             },
         )],
     )
@@ -1607,10 +1608,7 @@ async fn erasing_a_held_case_directly_is_refused_before_anything_is_destroyed() 
         .expect("place hold");
     // A run nobody has shown concluded, too: the hold is the answer, because
     // it is the one that says on whose instruction the matter stays.
-    cases
-        .attach_run(held, agentplane::core::RunId::generate())
-        .await
-        .expect("attach");
+    attach_before_closure(cases.as_ref(), held, agentplane::core::RunId::generate()).await;
 
     match erase_case(
         Some(blobs.as_ref()),
@@ -2084,6 +2082,7 @@ fn admitted() -> agentplane::journal::RecordKind {
         admitted_by: None,
         served_unchained: false,
         plane_chain: false,
+        conversation: None,
     }
 }
 
@@ -2102,6 +2101,20 @@ async fn concluded(
     }
 }
 
+/// Make `run` one the closed `case` took while it was open.
+async fn attach_before_closure(
+    cases: &dyn agentplane::case::CaseStore,
+    case: agentplane::core::CaseId,
+    run: agentplane::core::RunId,
+) {
+    cases
+        .set_status(case, agentplane::core::CaseStatus::Open)
+        .await
+        .expect("reopen");
+    cases.attach_run(case, run).await.expect("attach");
+    cases.close(case).await.expect("close");
+}
+
 /// **A closed case is not a case with no live work.**
 ///
 /// A run suspended on a wait is still a run the plane may resume, and closing
@@ -2118,7 +2131,7 @@ async fn erasing_a_closed_case_with_a_suspended_run_is_refused() {
 
     let (store, blobs, case, digest) = closed_matter("CLM-S").await;
     let run = RunId::generate();
-    store.attach_run(case, run).await.expect("attach");
+    attach_before_closure(store.as_ref(), case, run).await;
     journaled(
         store.as_ref(),
         run,

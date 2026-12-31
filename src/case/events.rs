@@ -69,6 +69,11 @@ pub const ERASED_REASON: &str = "erased";
 pub const ADDRESSEE_CONCLUDED_REASON: &str =
     "the run it was addressed to concluded without consuming it";
 
+/// What stands in the claimant's place while an event starts a run that has
+/// no id yet.
+#[cfg(any(feature = "redb", feature = "postgres"))]
+pub(crate) const START_CLAIM: &str = "start";
+
 #[async_trait]
 pub trait EventStore: Send + Sync + Debug {
     /// Whose rows this handle can reach.
@@ -151,6 +156,37 @@ pub trait EventStore: Send + Sync + Debug {
         event: &InboundEvent,
         at: Timestamp,
     ) -> Result<TargetedDelivery, StoreError>;
+
+    /// Claim a buffered event to start a run with, so that no wait takes it.
+    ///
+    /// `true` when this call claimed it, and again on every later call until
+    /// [`conclude_start`](Self::conclude_start): the claim and the admission
+    /// are two writes, and whoever comes next after a crash between them must
+    /// be able to finish. `false` when a run holds the event, or it is dead or
+    /// was never buffered.
+    ///
+    /// **Must decide and claim in one transaction**, against the same row
+    /// [`claim_for`](Self::claim_for) and [`match_waiter`](Self::match_waiter)
+    /// claim. That is what makes *resumed* and *started* exclusive.
+    async fn claim_start(&self, source: &str, id: &str, at: Timestamp) -> Result<bool, StoreError>;
+
+    /// End a claim [`claim_start`](Self::claim_start) made.
+    ///
+    /// With a run, the event is that run's and its payload is shed: the run's
+    /// own first record holds it. That stands even where another delivery of
+    /// the event was refused and gave the claim back in the meantime.
+    ///
+    /// Without one, the event is unclaimed again with its payload. An event a
+    /// run holds is left as it is, so two finishers do no harm.
+    async fn conclude_start(
+        &self,
+        source: &str,
+        id: &str,
+        run: Option<RunId>,
+    ) -> Result<(), StoreError>;
+
+    /// Events claimed for a start nobody concluded, oldest first.
+    async fn pending_starts(&self, limit: usize) -> Result<Vec<BufferedEvent>, StoreError>;
 
     /// Drop a subscription once it has been satisfied.
     ///

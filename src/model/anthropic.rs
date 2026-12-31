@@ -1145,11 +1145,8 @@ impl Anthropic {
                 }
             }
             if acc.invalid_json {
-                return Err(ModelError::Unusable {
-                    model: model.clone(),
-                    usage: Usage::default(),
-                    detail: "malformed or ambiguous JSON stream event".into(),
-                });
+                let reported = acc.started().then(|| acc.billed());
+                return Err(super::wire::unreadable_event(model, reported));
             }
             // An `error` event inside a 200. Handled as soon as it lands rather
             // than after the loop: the provider may hold the connection open

@@ -298,10 +298,9 @@ impl JournalStore for PassJournal {
     async fn request_cancel(
         &self,
         run: RunId,
-        actor: &crate::core::Operator,
-        reason: &str,
+        stop: &crate::journal::Cancellation,
     ) -> Result<bool, StoreError> {
-        self.inner.request_cancel(run, actor, reason).await
+        self.inner.request_cancel(run, stop).await
     }
 
     async fn cancellation(

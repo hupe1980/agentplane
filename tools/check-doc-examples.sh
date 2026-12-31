@@ -1,81 +1,28 @@
 #!/usr/bin/env bash
 #
-# Build the examples a newcomer copies first.
-#
-# `cargo test --doc` covers rustdoc inside `src/`. It does not touch the
-# markdown under `site/content/docs/`, so the getting-started snippets — the
-# very first code anyone runs — were unverified. A copy-pasted example that does
-# not compile is the worst first impression a crate can make, and it is exactly
-# the kind of rot that sets in silently after an API change.
-#
-# Which blocks are checked, stated as what the code below actually does. A
-# checker whose comment overstates its own reach is worse than a narrower one,
-# because it is the reason nobody looks again.
-#
-# Five blocks are checked, each named by a marker unique to it:
-#
-#   * the skill        (`impl Skill`)          — self-contained
-#   * the wiring       (`Runtime::builder`)    — self-contained
-#   * the typed tool   (`impl Tool for`)       — self-contained, in its own module
-#   * the tool call    (`.call_tool(ToolId`)   — a *fragment*
-#   * the human task   (`cx.task(`)            — a *fragment*
-#
-# A fragment is compiled verbatim inside a function that supplies its free
-# names (`cx`, `model_written_memo`; `cx`, `justification`). That coupling is
-# deliberate and narrow: the harness states the contract in one place, and a
-# page that renames one of them fails here rather than in a reader's editor.
-#
-# Anything else on the page is prose-adjacent illustration and is not compiled.
-# Adding a block does not silently add coverage — say so here, or it has none.
+# Compile the five Rust blocks selected below from the getting-started guide.
+# The harness supplies free variables for the tool and human-task fragments.
+# Other Markdown examples are outside this check.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="${TMPDIR:-/tmp}/agentplane-doc-examples"
 rm -rf "$WORK"; mkdir -p "$WORK/src"
 
-# The MSRV agrees everywhere it is written down.
-#
-# It is a fact maintained in five places — `Cargo.toml`, the `msrv` recipe, the
-# CI toolchain pin, and two lines of README — and the pipeline pins an *exact*
-# toolchain, so a `rust-version` bump that misses `ci.yml` fails the msrv job
-# rather than quietly disagreeing. Compared exactly, because a patch release is
-# precisely what an MSRV can turn on.
-#
-# There is deliberately **no crate-version check here any more**, and its
-# removal is the point rather than a gap. It compared the site's
-# `agentplane = "X.Y"` lines against `Cargo.toml`, which conflates two different
-# facts: `Cargo.toml` holds the version being *developed*, while a reader should
-# depend on the latest version *published*. Those legitimately differ for as
-# long as a release takes — so the check forced the docs to state something
-# false the moment the version was bumped, and a second guard was then added to
-# catch the falsehood the first one required. Two guards policing a duplicated
-# fact.
-#
-# The fact is gone instead: the pages say `cargo add agentplane`, which asks the
-# registry and cannot be stale. Nothing to compare, nothing to drift.
+# Match the exact MSRV in Cargo.toml. Installation examples use cargo add
+# because the checkout can be ahead of the published crate.
 python3 - "$ROOT" <<'PY'
 import pathlib, re, sys
 
 root = pathlib.Path(sys.argv[1])
-# Read `[package]` by hand rather than with `tomllib`: that is 3.11+, and this
-# repository's own virtualenv is 3.9. The justfile parses Cargo.toml the same
-# way for the same reason.
+# Keep this usable with Python 3.9, which has no tomllib.
 manifest = (root / "Cargo.toml").read_text()
 package = manifest[manifest.index("[package]") : manifest.index("\n[", manifest.index("[package]") + 1)]
 msrv = re.search(r'^rust-version\s*=\s*"([^"]+)"', package, re.M).group(1)
 
 bad = []
 
-# No page may reintroduce a hand-written version. `cargo add` is the whole
-# remedy, and one `agentplane = "0.7"` slipping back in is how the drift starts
-# again — silently, because a version that happens to be current today reads as
-# correct.
 pattern = re.compile(r'agentplane\s*=\s*(?:\{[^}]*?version\s*=\s*)?"[0-9]+\.[0-9]+')
-# Templates as well as prose. The landing page is the *first* install
-# instruction anybody reads and it is not Markdown, so scanning only
-# `site/content` let it pin `agentplane = "0.1"` while this check reported
-# that no page pins a version — a checker whose message outran its reach,
-# which is worse than one that admits a narrow scope.
 pages = (
     sorted((root / "site/content").rglob("*.md"))
     + sorted((root / "site/templates").rglob("*.html"))
@@ -97,11 +44,6 @@ for rel, pat, what in [
     (".github/workflows/ci.yml", r'rust-toolchain@([0-9][0-9.]*)', "the CI toolchain pin"),
     ("README.md", r'rustc-([0-9][0-9.]*)%2B', "the MSRV badge"),
     ("README.md", r'Rust \*\*([0-9][0-9.]*)\+\*\*', "the prose MSRV"),
-    # The image builds with the declared minimum rather than "whatever stable
-    # is today", so the published binary is built by the toolchain this
-    # repository actually tests against. That makes the Dockerfile a fifth copy
-    # of the number — fine, because this line is what keeps it honest. The
-    # failure this project had was a copy nothing checked.
     ("Dockerfile", r'ARG RUST_VERSION=([0-9][0-9.]*)', "the Dockerfile toolchain"),
 ]:
     path = root / rel
@@ -110,13 +52,7 @@ for rel, pat, what in [
             if found != msrv:
                 bad.append(f"{rel}:{n}: {what} says {found}, rust-version is {msrv}")
 
-# The landing page's own snippet. It is the first Rust anybody copies and it is
-# not Markdown, so the harness below — which compiles fenced blocks out of
-# `site/content` — never saw it. It shipped a call passing a bare `json!` where
-# the signature takes `Tainted<Value>`: the shortest possible example, and it
-# did not compile. A full compile of a fragment with no `fn main` is not what
-# this can do, so it checks the one shape that went wrong — every `.run(` and
-# `.replay(` in a template hands its input through a wrapper rather than raw.
+# Catch bare JSON passed to runtime methods in HTML examples.
 for page in sorted((root / "site/templates").rglob("*.html")):
     for n, line in enumerate(page.read_text().splitlines(), 1):
         for call in re.findall(r'\.run\(\s*"[^"]*"\s*,\s*([A-Za-z_:]+)', line):
@@ -141,11 +77,7 @@ version = "0.0.0"
 edition = "2024"
 
 [dependencies]
-# The manifest feature is on because the pages this harness compiles document
-# the plane's tool wiring -- a catalogue, a grant, and the plane's destination
-# allowlist -- and all three live behind it. Compiling them without it checked a
-# different program than the one a reader copies. (No backticks in this
-# heredoc: it is unquoted, so they would run as commands.)
+# The tool grant example needs manifest support.
 agentplane = { path = "$ROOT", features = ["redb", "testkit", "manifest"] }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
@@ -191,22 +123,14 @@ def indent(text, n):
     return "\n".join(" " * n + l if l else l for l in text.splitlines())
 
 
-wiring_uses, wiring_body = split_uses(wiring)
 tool_uses, tool_body = split_uses(tool_call)
 task_uses, task_body = split_uses(task)
 
-# A fragment's free names are supplied as parameters so the block itself is
-# compiled **verbatim**. Rewriting it to fit would check a different program
-# from the one the page publishes, which is the failure mode a snippet harness
-# exists to prevent.
-#
-# Each fragment lives in its own module so its `use` lines are compiled as the
-# page writes them without colliding with another block's — two snippets on
-# one page legitimately import the same name, and rewriting either to avoid that
-# would check a program the page does not publish.
+# Compile the complete program as printed. Isolate fragments in modules
+# so their imports do not conflict with those of the running example.
 (work / "src/main.rs").write_text(f"""{skill}
 
-{wiring_uses}
+{wiring}
 
 /// The typed tool, verbatim.
 #[allow(dead_code)]
@@ -247,11 +171,6 @@ mod human_task {{
     }}
 }}
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {{
-{indent(wiring_body, 4)}
-    Ok(())
-}}
 """)
 print("assembled the getting-started skill, wiring, typed tool, tool call and task")
 PY

@@ -228,15 +228,12 @@ impl<T> Reconciliation<T> {
 pub enum Recovery {
     /// Pure read or idempotent write — safe to re-run.
     Retry,
-    /// The provider honors an idempotency key; replay reuses the same one.
+    /// Retry with the same idempotency key on a provider that honors it.
     Idempotent { key: String },
     /// The effect can be queried to learn whether it landed.
     Reconcile,
-    /// Undecidable. Escalate to a human; never guess.
-    ///
-    /// The default for anything that mutates external state. In a regulated
-    /// domain this is the correct posture, and it is the line between a
-    /// durable-execution demo and something you point at an accounting ledger.
+    /// Pause for an operator to resolve the unknown outcome. This is the
+    /// default when the effect declares no automatic recovery strategy.
     #[default]
     RequiresOperator,
 }

@@ -403,7 +403,7 @@ async fn a_stop_from_a_plane_without_the_agent_is_recorded_and_not_judged() {
         .request_cancel(run, &by("alice"), "the dispute was withdrawn")
         .await
         .expect("the terminal records the stop");
-    assert!(recorded);
+    assert!(recorded.recorded);
     assert_ne!(
         last_conclusion(&f.store, run).await.as_deref(),
         Some("quarantined"),

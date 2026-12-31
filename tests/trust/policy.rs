@@ -637,6 +637,7 @@ async fn an_open_run_refuses_to_resume_under_a_different_policy_bundle() {
                         admitted_by: None,
                         served_unchained: false,
                         plane_chain: false,
+                        conversation: None,
                     },
                 ),
                 Append::new(

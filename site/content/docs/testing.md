@@ -1,15 +1,16 @@
 +++
 title = "Testing agents"
-description = "Test AI agents in Rust with a fake provider, verify golden runs with strict replay, and locate changed JSON fields without calling external tools."
-weight = 7
+description = "Test skills with a fake model, replay golden runs and locate the first changed field in a JSON answer."
+weight = 12
 
 [extra]
+search_title = "Test AI agents offline in Rust"
 group = "Build"
 +++
 
 Use `Runtime::verify(run)` to check a recorded run against your current agent code. Strict replay reads model and tool results from the journal, re-runs the agent logic, and reports the first field that changed in its answer.
 
-The fake provider and fault-injection helpers require the `testkit` feature. Strict replay and output verification are part of the runtime.
+The `fake-model` feature provides `model::fake::FakeProvider`. Enable `testkit` for the test helpers and fault injection as well. The runtime includes strict replay and output verification.
 
 ```sh
 cargo add --dev agentplane --features redb,testkit,manifest
@@ -18,11 +19,7 @@ cargo add --dev tokio --features macros,rt-multi-thread
 
 ## The golden run
 
-`FakeProvider` answers model calls from a script. It is deterministic by
-construction, **never reports a call as free**, and refuses to answer as a real
-provider — so a journal it produced can never be mistaken for a genuine one.
-
-Things to know:
+A golden run is a recorded execution you keep as a regression test. Script the provider to make the sequence of calls predictable, save the journal, then verify the run against the code under test. The fake reports usage so the test exercises the budget checks.
 
 **`FakeProvider::new()` returns `Arc<Self>` already.** Wrapping it again gives
 `Arc<Arc<FakeProvider>>`, whose error reads as though the type does not
@@ -119,10 +116,21 @@ rather than a probability. A failing schedule is therefore a number that
 reproduces forever.
 
 ```rust,ignore
+use agentplane::runtime::{Runtime, Stores};
 use agentplane::testkit::{Fault, Faulty, Schedule};
 
-let store = Faulty::new(inner, Schedule::default().at(7, Fault::CommittedThenLost));
+let mut stores = Stores::on(backend.clone());
+stores.journal = Arc::new(Faulty::new(
+    backend,
+    Schedule::default().at(7, Fault::CommittedThenLost),
+));
+let plane = Runtime::builder_with(stores).build();
 ```
+
+It is a journal and nothing else, so it takes the journal's place in `Stores`
+and the other seams stay on the real backend. A pass that meets a fault other
+than `Fenced` ends with `RuntimeError::Store` and leaves the run open: resume it
+once the schedule is healthy and assert on what the second pass did.
 
 The faults, and `CommittedThenLost` is why the module exists:
 

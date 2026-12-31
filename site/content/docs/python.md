@@ -1,9 +1,10 @@
 +++
 title = "Python bindings"
-description = "Use pyagentplane to run AI agents with Ollama or a hosted model, save a journal and check for output changes with offline replay."
-weight = 21
+description = "Run a YAML agent in Python with pyagentplane. Save results, replay them offline and connect Ollama or a hosted model."
+weight = 3
 
 [extra]
+search_title = "Run and replay AI agents in Python"
 group = "Start here"
 +++
 

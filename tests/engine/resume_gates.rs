@@ -762,6 +762,7 @@ async fn cancellation_refuses_to_unwind_through_a_recorded_in_doubt_mutation() {
                         admitted_by: None,
                         served_unchained: false,
                         plane_chain: false,
+                        conversation: None,
                     },
                 ),
                 Append::new(

@@ -3580,10 +3580,14 @@ fn the_example_bundle_names_every_action_the_crate_asks_about() {
         "found {expected:?} — the extraction broke and this guard now proves nothing"
     );
     expected.extend(canonical(&read("src/api/a2a.rs"), "a2a:"));
+    expected.extend(canonical(&read("src/api/agui.rs"), "agui:"));
+    expected.extend(canonical(&read("src/api/webhook.rs"), "webhook:"));
     expected.extend(canonical(&read("src/tools/serve.rs"), "mcp:"));
     assert!(
-        expected.iter().any(|a| a.starts_with("mcp:")),
-        "no `mcp:` action was extracted — the guard now proves nothing about them"
+        ["mcp:", "agui:", "webhook:"]
+            .iter()
+            .all(|surface| expected.iter().any(|a| a.starts_with(surface))),
+        "a surface's actions were not extracted — the guard now proves nothing about them"
     );
     // The runtime's own three, taken from the type rather than from source:
     // `core` is unconditional, so nothing here depends on a feature.
@@ -3600,11 +3604,13 @@ fn the_example_bundle_names_every_action_the_crate_asks_about() {
 
     for token in bundle.split(|c: char| !(c.is_alphanumeric() || c == ':' || c == '.' || c == '_'))
     {
-        // A bare `api:`, `a2a:` or `mcp:` is the prose wildcard `api:*` with
+        // A bare `api:`, `a2a:`, `agui:`, `webhook:` or `mcp:` is the prose wildcard `api:*` with
         // the star eaten by the tokenizer, not a malformed action.
         let named = token
             .strip_prefix("api:")
             .or_else(|| token.strip_prefix("a2a:"))
+            .or_else(|| token.strip_prefix("agui:"))
+            .or_else(|| token.strip_prefix("webhook:"))
             .or_else(|| token.strip_prefix("mcp:"));
         assert!(
             named.is_none_or(str::is_empty) || expected.iter().any(|a| a == token),
@@ -3862,14 +3868,18 @@ fn the_dev_page_script_inserts_text_only() {
     );
 }
 
-/// **Every model call the runtime builds carries the plane's stream observer.**
+/// **Every model call the runtime builds is observed, or is not the agent
+/// speaking.**
 ///
-/// The observer is attached per call, at each site that builds one, so a new
-/// site that forgets it streams nothing and nothing else fails: a surface
-/// following a run would go quiet for that path alone.
+/// The observer is attached per call. A new site that forgets it leaves a
+/// surface quiet for that path alone, and one attached to a plan or to memory
+/// formation shows a person working data as the agent's answer.
 #[test]
 fn every_model_call_the_runtime_builds_is_observed() {
-    let mut sites = 0;
+    /// Functions whose calls produce data the run works with.
+    const NOT_THE_ANSWER: &[&str] = &["planned", "compact", "form_memories"];
+    let mut observed = 0;
+    let mut quiet = std::collections::BTreeSet::new();
     for file in walk("src/runtime") {
         let text = read(&file);
         let code: Vec<&str> = text
@@ -3877,21 +3887,33 @@ fn every_model_call_the_runtime_builds_is_observed() {
             .filter(|l| !l.trim_start().starts_with("//"))
             .collect();
         let code = code.join("\n");
-        let mut from = 0;
-        while let Some(at) = code[from..].find("ModelCall::new(") {
-            let start = from + at;
-            sites += 1;
+        for (start, _) in code.match_indices("ModelCall::new(") {
+            let function = code[..start]
+                .rsplit_once(" fn ")
+                .and_then(|(_, rest)| rest.split(['(', '<']).next())
+                .unwrap_or_default();
             let window = &code[start..code.len().min(start + 400)];
-            assert!(
-                window.contains(".observed_by("),
-                "{file}: a ModelCall built here does not attach the plane's stream \
-                 observer with `.observed_by(..)`"
-            );
-            from = start + 1;
+            let attached = window.contains(".observed_by(");
+            if NOT_THE_ANSWER.contains(&function) {
+                assert!(
+                    !attached,
+                    "{file}: `{function}` forwards working data as the agent's words"
+                );
+                quiet.insert(function.to_owned());
+            } else {
+                assert!(
+                    attached,
+                    "{file}: the ModelCall built in `{function}` does not attach the \
+                     plane's stream observer with `.observed_by(..)`"
+                );
+                observed += 1;
+            }
         }
     }
-    assert!(
-        sites >= 7,
-        "found {sites} model-call sites; the scan read nothing"
+    assert!(observed >= 3, "found {observed} observed model-call sites");
+    assert_eq!(
+        quiet.len(),
+        NOT_THE_ANSWER.len(),
+        "a function listed as not answering builds no model call any more: {quiet:?}"
     );
 }

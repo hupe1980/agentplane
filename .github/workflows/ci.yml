@@ -34,13 +34,10 @@ jobs:
           tool: cargo-deny@0.20.2
       - name: Check dependency sources and advisories with cargo deny
         run: python3 tools/release/audit.py --deny
-      # `just ci` refuses a broken internal doc anchor, so the site generator
-      # has to be here. Pinned to the version the pages job builds with: a
-      # heading's generated id is that version's slugification rule, and two
-      # versions would be two rules.
+      # Match Pages so the link check uses the deployed heading IDs.
       - uses: taiki-e/install-action@v2
         with:
-          tool: zola@0.22.1
+          tool: zola@0.23.6
       - run: just ci
 
   python-bindings:
@@ -152,6 +149,21 @@ jobs:
       - run: just dev-page-smoke
         env:
           CHROMIUM: ${{ steps.chrome.outputs.chrome-path }}
+
+  # The published AG-UI client against a served plane; `just ci-full` runs the
+  # same recipe.
+  agui-smoke:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: extractions/setup-just@v2
+      - run: just agui-smoke
 
   msrv:
     runs-on: ubuntu-latest

@@ -764,10 +764,9 @@ async fn a_sealed_run_served_as_a_consistent_prefix_is_a_finding() {
         async fn request_cancel(
             &self,
             run: RunId,
-            actor: &agentplane::core::Operator,
-            reason: &str,
+            stop: &agentplane::journal::Cancellation,
         ) -> Result<bool, StoreError> {
-            self.0.request_cancel(run, actor, reason).await
+            self.0.request_cancel(run, stop).await
         }
         async fn cancellation(&self, run: RunId) -> Result<Option<Cancellation>, StoreError> {
             self.0.cancellation(run).await
@@ -845,6 +844,7 @@ async fn a_sealing_record_claiming_a_foreign_head_is_a_finding() {
                     admitted_by: None,
                     served_unchained: false,
                     plane_chain: false,
+                    conversation: None,
                 },
             ),
             Append::new(
@@ -909,6 +909,7 @@ async fn run_holding(
             admitted_by: None,
             served_unchained: false,
             plane_chain: false,
+            conversation: None,
         },
     )];
     records.extend(body.into_iter().map(|k| Append::new(run, k)));
@@ -1486,6 +1487,7 @@ async fn every_verified_run_is_warranted_or_reported_as_unadmitted() {
                 admitted_by: None,
                 served_unchained: false,
                 plane_chain: false,
+                conversation: None,
             },
         )],
     )
@@ -1945,10 +1947,9 @@ async fn a_log_growing_during_the_audit_is_not_a_deletion_finding() {
         async fn request_cancel(
             &self,
             run: RunId,
-            actor: &agentplane::core::Operator,
-            reason: &str,
+            stop: &agentplane::journal::Cancellation,
         ) -> Result<bool, StoreError> {
-            self.inner.request_cancel(run, actor, reason).await
+            self.inner.request_cancel(run, stop).await
         }
         async fn cancellation(&self, run: RunId) -> Result<Option<Cancellation>, StoreError> {
             self.inner.cancellation(run).await
@@ -2246,6 +2247,7 @@ async fn another_trusted_agent_cannot_sign_this_run() {
     let store = RedbStore::open_in_memory()
         .unwrap()
         .signing_by_agent(
+            signer("plane", [7; 32]) as Arc<dyn Signer>,
             [
                 (digest, a as Arc<dyn Signer>),
                 (Digest::of(b"manifest-b"), b.clone() as Arc<dyn Signer>),
@@ -2275,6 +2277,7 @@ async fn another_trusted_agent_cannot_sign_this_run() {
         admitted_by: None,
         served_unchained: false,
         plane_chain: false,
+        conversation: None,
     };
     store
         .append(lease.epoch, vec![Append::new(run, admission)])
@@ -2295,10 +2298,75 @@ async fn another_trusted_agent_cannot_sign_this_run() {
     let mut records = store.read(run, 1).await.unwrap();
     Record::verify_agent(&records, digest, "a", &verifier).unwrap();
     assert!(Record::verify_agent(&records, Digest::of(b"manifest-b"), "a", &verifier).is_err());
+    // What a key ring opened is not what was signed; the stored bytes are.
+    let mut opened = records.clone();
+    opened[1].body.kind = RecordKind::Note {
+        text: "opened".into(),
+    };
+    Record::verify_agent(&opened, digest, "a", &verifier).unwrap();
     records[1] =
         Record::seal_signed(records[1].body.clone(), records[0].hash, Some(b.as_ref())).unwrap();
     Record::verify_signed(&records, Digest::ZERO, &verifier, true).unwrap();
     assert!(Record::verify_agent(&records, digest, "a", &verifier).is_err());
     records[1].signature = None;
     assert!(Record::verify_agent(&records, digest, "a", &verifier).is_err());
+}
+
+/// **The plane's own acts are signed by the plane.** A sweep and a lifted halt
+/// are runs no agent was admitted for; refusing them would stop the sweeper on
+/// the first deployment that gave its agents keys.
+#[tokio::test]
+async fn the_planes_own_runs_are_signed_by_the_plane() {
+    use agentplane::core::{Operator, Signer, Timestamp};
+    use agentplane::quota::{HaltScope, QuotaStore, TenantQuota};
+
+    let store = Arc::new(
+        RedbStore::open_in_memory()
+            .unwrap()
+            .signing_by_agent(
+                signer("plane", PLANE_A) as Arc<dyn Signer>,
+                [(
+                    Digest::of(b"manifest-a"),
+                    signer("a", PLANE_B) as Arc<dyn Signer>,
+                )]
+                .into(),
+            )
+            .unwrap(),
+    );
+    let rt = Runtime::builder(store.clone() as Arc<dyn JournalStore>)
+        .quota(store.clone() as Arc<dyn QuotaStore>, TenantQuota::default())
+        .skill(Trivial)
+        .build();
+    let ops = Operator::asserted("ops").unwrap();
+    let at = Timestamp::from_unix_timestamp(1_800_000_000).unwrap();
+    rt.set_halt(&HaltScope::Tenant, &ops, at, "INC-7")
+        .await
+        .unwrap();
+    let lifted = rt
+        .lift_halt(&HaltScope::Tenant, &ops, at)
+        .await
+        .expect("the plane signs its own act")
+        .expect("a halt was standing");
+    let records = store.read(lifted.record, 1).await.unwrap();
+    assert!(
+        records
+            .iter()
+            .all(|r| r.signature.as_ref().is_some_and(|s| s.key_id == "plane")),
+        "{records:?}"
+    );
+
+    // An agent's work still needs an agent's key.
+    let ungoverned = rt.start("trivial", Tainted::trusted(json!({}))).run().await;
+    assert!(ungoverned.is_err(), "{ungoverned:?}");
+
+    // And the plane cannot be given one of theirs.
+    assert!(
+        RedbStore::open_in_memory()
+            .unwrap()
+            .signing_by_agent(
+                signer("a", PLANE_A) as Arc<dyn Signer>,
+                [(Digest::of(b"m"), signer("a", PLANE_B) as Arc<dyn Signer>)].into(),
+            )
+            .is_err()
+    );
 }

@@ -591,7 +591,7 @@ async fn an_exhausted_run_pauses_with_its_work_standing() {
         .request_cancel(out.run_id, &operator("ops"), "not worth finishing")
         .await
         .unwrap();
-    assert!(fresh, "the first stop request records");
+    assert!(fresh.recorded, "the first stop request records");
     assert_eq!(
         entries(&l),
         vec!["do:a", "do:b", "undo:b", "undo:a"],

@@ -1,9 +1,10 @@
 +++
-title = "How this is proven"
-description = "Verify CLI release provenance, inspect Rust dependencies and reproduce the runtime’s crash recovery, mutation and TLA+ checks."
-weight = 13
+title = "Project assurance"
+description = "Verify a CLI release and reproduce the project’s crash recovery, mutation and TLA+ checks."
+weight = 20
 
 [extra]
+search_title = "Release verification, TLA+ and mutation tests"
 group = "Trust"
 +++
 
@@ -13,7 +14,11 @@ group = "Trust"
 
 | File | Guards |
 |---|---|
-| `tests/engine/durability.rs` | The claims that would otherwise be marketing |
+| `tests/engine/durability.rs` | Replay of completed calls, output labels and changes in effect order |
+| `tests/process/conversation.rs` | Turn ownership, message deduplication and idle expiry |
+| `tests/process/triggers.rs` | Event admission, rate limits and redelivery |
+| `tests/wire/agui.rs` | Streaming, thread access and reconnects |
+| `tests/wire/webhook.rs` | Sender authentication and event delivery |
 | `tests/engine/recovery.rs` | Crash, resume, orphan handling, lease contention |
 | `tests/process/cases.rs` | Correlation, case state across runs, obligations, closure |
 | `tests/process/waits.rs` | Suspension, delivery, the arrive-before-wait race, dead letters |
@@ -37,7 +42,7 @@ group = "Trust"
 | `tests/trust/boundary.rs` | Effect output is labelled at the source, propagates, gates sinks, and survives replay |
 | `tests/wire/api.rs` | That the HTTP surface cannot be told who is acting, that both gates run on every route, and that four-eyes survives the hop |
 | `tests/trust/signature.rs` | That a *valid* chain rewritten by somebody who could hash but not sign is still caught |
-| `tests/engine/cancellation.rs` | That a stop unwinds what the run did, refuses to unwind around an unknown outcome, and names who asked |
+| `tests/engine/cancellation.rs` | Stop requests, keeping or undoing completed work, and unresolved outcomes |
 | `tests/engine/quarantine.rs` | That a person can answer a doubt and the runtime still decides the run — and that giving up leaves the doubt reportable |
 | `tests/wire/drivers.rs` | The two wire drivers' failure mappings — whether a peer acted, and whether a model call was billed |
 | `tests/trust/format.rs` | The durable formats against frozen bytes — every record kind's canonical form and digest, a sealed export a future build must still verify, and what a reader does with a shape it does not know |
@@ -47,31 +52,13 @@ group = "Trust"
 | `tests/guards/vault.rs` | The key-ring contract against a real Vault — where the status codes an in-process ring cannot get wrong actually live |
 | `tla/` | TLA+ models — `Authorization`, `Delegation`, `Delivery`, `EffectGroup`, `EffectProtocol`, `Equivocation`, `Fencing`, `KeyLifecycle`, `Quota`, `RateWindow`, `RetrySafety`, `Saga`, `SinkGate`, `TaskDelivery` — plus the mutants that prove those models constrain anything |
 
-`postgres.rs`, `a2a_interop.rs` and `vault.rs` need a Docker daemon or a
-foreign implementation, and are skipped
-rather than failed without one — so they stay compiled and exercised by
-`just test` on every machine, between the rarer runs that have both.
+The PostgreSQL, Vault and A2A interoperability tests require external services or implementations. Check the [contributor guide](https://github.com/hupe1980/agentplane/blob/main/CONTRIBUTING.md) for the corresponding recipes.
 
-### A format checks itself against its own bytes, not against its own reader
+### Checking the recorded bytes {#a-format-checks-itself-against-its-own-bytes-not-against-its-own-reader}
 
-Two of the entries above are checked-in artifacts rather than assertions:
-`tests/golden/records.jsonl` (one canonical record per kind, with its chain
-digest) and `tests/golden/export.jsonl` (a sealed export). They exist because a
-test that serialises and then deserialises proves only that the build agrees
-with itself, and the failure they catch is the one that passes every such test:
-a serde attribute renamed, a `skip_serializing_if` added, the canonicalization
-rule changed — each rehashing every record this project will ever write, each
-reading in review as a tidy-up.
+`tests/golden/records.jsonl` contains a canonical record and chain digest for each kind. `tests/golden/export.jsonl` contains a sealed export. Comparing production output with these fixtures catches changes that a round trip through the same serializer and parser could miss, such as a renamed field.
 
-**Both are sealed through the production path**, never re-derived. A vector
-generator that serialises the value *equivalently* pins the equivalence rather
-than the format: canonical form sorts object members, so a corpus built with
-`serde_json` directly is sensitive to struct declaration order — which the chain
-does not depend on — and blind to the canonicalization rule, which is the whole
-of what it does depend on. The bytes come off `Record::seal`, the one function
-every backend appends through, so there is no equivalent way to produce them.
-
-Regenerating them is a separate command:
+Generate vectors through `Record::seal`, the same path the backends use. Regenerate the fixtures only when you intend to change the format.
 
 ```sh
 AGENTPLANE_BLESS_GOLDEN=1 cargo test --test trust format::
@@ -273,6 +260,6 @@ python3 tools/release/verify-artifact.py "${ARCHIVE:?}" \
   --revision "${REVISION:?}" --target aarch64-apple-darwin
 ```
 
-Only `verified` exits zero. One signed statement must bind the archive name and SHA-256 to the repository ID, workflow, tag, commit and GitHub-hosted runner. Stop on mismatch (exit 1) or missing evidence (exit 2). The helper prints the digest without extracting the archive. Recheck it if the file may have changed.
+Only `verified` exits zero. One signed statement must bind the archive name and SHA-256 to the repository ID, workflow, tag, commit and GitHub-hosted runner. Exit 1 means GitHub answered and the archive does not match: `digest-not-attested` for changed bytes, `origin-mismatch` for another build. Exit 2 means the evidence could not be read, so retry. Install neither. The helper prints the digest without extracting the archive. Recheck it if the file may have changed.
 
 Release assets include `agentplane.cdx.json`, a CycloneDX 1.6 inventory of the root Rust lockfile including development, optional and build dependencies. It covers all targets. Python dependencies and OS packages are outside its scope. The CLI embeds its compiled Rust dependency metadata.

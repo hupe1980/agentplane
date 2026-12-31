@@ -726,7 +726,7 @@ async fn a_run_can_be_stopped_and_the_stopper_is_named() {
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    assert_eq!(body["requested_by"], "bob");
+    assert_eq!(body["stop"]["requested_by"]["actor"], "bob");
     assert_eq!(body["recorded"], true);
 
     // The run is stopped, and the view says so.
@@ -746,6 +746,57 @@ async fn a_run_can_be_stopped_and_the_stopper_is_named() {
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["recorded"], false, "{body}");
+    assert_eq!(body["stop"]["requested_by"]["actor"], "bob", "{body}");
+    assert_eq!(body["stop"]["reason"], "counterparty withdrew", "{body}");
+}
+
+/// **Undoing and keeping are different permissions.** A caller who holds one is
+/// refused the other before anything is recorded, and the answer names the mode
+/// that stands.
+#[tokio::test]
+async fn the_gate_sees_which_stop() {
+    for (holds, verb, other, mode) in [
+        ("api:run.cancel", "cancel", "keep", "undo"),
+        ("api:run.keep", "keep", "cancel", "keep"),
+    ] {
+        let store = Arc::new(RedbStore::open_in_memory().unwrap());
+        let rt = Runtime::builder(store.clone() as Arc<dyn JournalStore>)
+            .cases(store.clone() as Arc<dyn CaseStore>)
+            .events(store.clone() as Arc<dyn EventStore>)
+            .tasks(store.clone() as Arc<dyn TaskStore>)
+            .policy(Arc::new(OnlyAllows(holds)) as Arc<dyn PolicyEngine>)
+            .skill(ProposesRefund)
+            .build();
+        let f = Fixture { store, rt };
+        let task = f.pending_task().await;
+        let run = (f.store.clone() as Arc<dyn TaskStore>)
+            .task(agentplane::core::TaskId::parse(&task).unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .run;
+        let router = f.router();
+        let body = json!({ "reason": "wrong customer" });
+
+        let (status, refused) = send(
+            &router,
+            post(&format!("/runs/{run}/{other}"), Some("bob"), &body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{holds}: {refused}");
+        assert!(
+            f.rt.cancellation(run).await.unwrap().is_none(),
+            "{holds}: a refused stop was recorded"
+        );
+
+        let (status, answer) = send(
+            &router,
+            post(&format!("/runs/{run}/{verb}"), Some("bob"), &body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{holds}: {answer}");
+        assert_eq!(answer["stop"]["mode"], mode, "{answer}");
+    }
 }
 
 /// A stop request body cannot name the actor either.
@@ -791,7 +842,7 @@ async fn a_pending_stop_is_visible_on_the_run() {
     let router = f.router();
 
     let (_, before) = send(&router, get(&format!("/runs/{run}"), Some("bob"))).await;
-    assert!(before["cancellation_requested_by"].is_null(), "{before}");
+    assert!(before["stop"].is_null(), "{before}");
 
     send(
         &router,
@@ -809,8 +860,12 @@ async fn a_pending_stop_is_visible_on_the_run() {
     // store typed it, and a client must not have to parse that back out of
     // prose.
     assert_eq!(
-        after["cancellation_requested_by"],
-        json!({ "actor": "bob", "basis": "authenticated" }),
+        after["stop"],
+        json!({
+            "requested_by": { "actor": "bob", "basis": "authenticated" },
+            "reason": "withdrawn",
+            "mode": "undo",
+        }),
         "an operator cannot see who asked for the stop, or on what basis: {after}"
     );
 }
@@ -1020,6 +1075,11 @@ async fn an_unauthenticated_request_is_refused_everywhere() {
             &json!({ "reason": "stop" }),
         ),
         post(
+            "/runs/run_01ARZ3NDEKTSV4RRFFQ69G5FAV/keep",
+            None,
+            &json!({ "reason": "stop" }),
+        ),
+        post(
             "/runs/run_01ARZ3NDEKTSV4RRFFQ69G5FAV/reopen",
             None,
             &json!({ "reason": "checked the provider" }),
@@ -1094,6 +1154,13 @@ fn every_declared_route() -> Vec<axum::http::Request<axum::body::Body>> {
         // the status view did not hand out.
         get("/runs/not-an-id/output", Some("bob")),
         get("/runs/not-an-id/assessments", Some("bob")),
+        get("/runs/not-an-id/messages", Some("bob")),
+        post(
+            "/runs/not-an-id/messages",
+            Some("bob"),
+            &json!({ "id": "m", "content": "hi" }),
+        ),
+        post("/runs/not-an-id/end", Some("bob"), &json!({})),
         get("/capabilities/demo.answer/track-record", Some("bob")),
         post(
             "/runs/not-an-id/assessments",
@@ -1102,6 +1169,11 @@ fn every_declared_route() -> Vec<axum::http::Request<axum::body::Body>> {
         ),
         post(
             "/runs/not-an-id/cancel",
+            Some("bob"),
+            &json!({ "reason": "stop" }),
+        ),
+        post(
+            "/runs/not-an-id/keep",
             Some("bob"),
             &json!({ "reason": "stop" }),
         ),
@@ -1207,7 +1279,13 @@ async fn a_denying_policy_stops_every_route_before_it_touches_anything() {
     let mut actions: Vec<String> = asked.iter().map(|(_, a, _)| a.clone()).collect();
     actions.sort_unstable();
     actions.dedup();
-    let mut declared: Vec<String> = action::ALL.iter().map(|s| (*s).to_owned()).collect();
+    // Starting an agent is asked only where one declares the event, and this
+    // plane has none: `the_event_door_answers_what_a_sender_can_act_on`.
+    let mut declared: Vec<String> = action::ALL
+        .iter()
+        .filter(|a| **a != action::EVENT_START)
+        .map(|s| (*s).to_owned())
+        .collect();
     declared.sort_unstable();
     assert_eq!(
         actions, declared,
@@ -1272,8 +1350,9 @@ fn every_route_is_walked_by_the_gate_tests() {
 fn example_body(operation: &str) -> Value {
     let case = "case_01ARZ3NDEKTSV4RRFFQ69G5FAV";
     match operation {
-        "cancel_run" => json!({ "reason": "stop" }),
+        "cancel_run" | "keep_run" => json!({ "reason": "stop" }),
         "assess_run" => json!({ "name": "helpful", "value": true }),
+        "say" => json!({ "id": "m", "content": "hi" }),
         "reopen_run" | "abandon_run" => json!({ "reason": "checked the provider" }),
         "reconcile_effect" => json!({
             "effect": "0".repeat(64),
@@ -2698,6 +2777,28 @@ impl EventStore for LeakyEvents {
         at: agentplane::core::Timestamp,
     ) -> Result<agentplane::case::TargetedDelivery, agentplane::core::StoreError> {
         self.0.deliver_to(run, event, at).await
+    }
+    async fn claim_start(
+        &self,
+        source: &str,
+        id: &str,
+        at: agentplane::core::Timestamp,
+    ) -> Result<bool, agentplane::core::StoreError> {
+        self.0.claim_start(source, id, at).await
+    }
+    async fn conclude_start(
+        &self,
+        source: &str,
+        id: &str,
+        run: Option<agentplane::core::RunId>,
+    ) -> Result<(), agentplane::core::StoreError> {
+        self.0.conclude_start(source, id, run).await
+    }
+    async fn pending_starts(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<agentplane::case::BufferedEvent>, agentplane::core::StoreError> {
+        self.0.pending_starts(limit).await
     }
     async fn unsubscribe(
         &self,
@@ -4998,4 +5099,94 @@ async fn a_lift_whose_removal_fails_names_the_record_it_wrote() {
         1,
         "the halt was removed"
     );
+}
+
+#[cfg(all(feature = "manifest", feature = "testkit"))]
+/// An agent that waits for the next message after each answer.
+const TALKER: &str = r#"
+apiVersion: agentplane.hupe1980.github.io/v1alpha1
+kind: Agent
+metadata: { name: helper, version: "1.0.0" }
+spec:
+  identity: { role: A helper. }
+  capabilities: { provides: [help] }
+  model: { provider: fake, model: m }
+  execution: { kind: completion }
+  conversation: { idle_seconds: 60, max_messages: 5 }
+  security: { max_sensitivity_egress: internal }
+  budgets: {}
+"#;
+
+/// **Another user's conversation does not exist**: reading, writing and ending
+/// it answer as for a run nobody started.
+#[cfg(all(feature = "manifest", feature = "testkit"))]
+#[tokio::test]
+async fn another_users_conversation_does_not_exist() {
+    let manifest = agentplane::manifest::Manifest::parse(TALKER).unwrap();
+    let store = Arc::new(RedbStore::open_in_memory().unwrap());
+    let fake = agentplane::testkit::FakeProvider::new();
+    fake.will_say("Hello.").will_say("Yes, C-7.");
+    let rt = Runtime::builder(store.clone() as Arc<dyn JournalStore>)
+        .cases(store.clone() as Arc<dyn CaseStore>)
+        .events(store.clone() as Arc<dyn EventStore>)
+        .timers(store.clone() as Arc<dyn agentplane::case::TimerStore>)
+        .policy(Arc::new(Recording::default()) as Arc<dyn PolicyEngine>)
+        .provider(
+            "fake",
+            fake.clone() as Arc<dyn agentplane::model::ModelProvider>,
+        )
+        .agent(agentplane::runtime::Agent::new(&manifest))
+        .build();
+    let run = rt
+        .start("help", Tainted::trusted(json!({ "text": "hi" })))
+        .terms(RunTerms::default().admitted_by("ann").conversing("m-0"))
+        .run()
+        .await
+        .unwrap()
+        .run_id
+        .to_string();
+    let router = Api::new(rt, Arc::new(HeaderAuth)).unwrap().router();
+
+    let nobodys = agentplane::core::RunId::generate().to_string();
+    let asks = |id: &str| {
+        let said = json!({ "id": "m-2", "content": "mine?" });
+        [
+            get(&format!("/runs/{id}/messages"), Some("eve")),
+            post(&format!("/runs/{id}/messages"), Some("eve"), &said),
+            post(&format!("/runs/{id}/end"), Some("eve"), &json!({})),
+        ]
+    };
+    for (theirs, unknown) in asks(&run).into_iter().zip(asks(&nobodys)) {
+        let what = theirs.uri().clone();
+        let (status, body) = send(&router, theirs).await;
+        let (other_status, other) = send(&router, unknown).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{what}: {body:#}");
+        assert_eq!(status, other_status, "{what}");
+        assert_eq!(
+            body.to_string().replace(&run, "ID"),
+            other.to_string().replace(&nobodys, "ID"),
+            "{what}: the refusal says which one exists"
+        );
+    }
+    assert_eq!(fake.calls(), 1);
+
+    let messages = format!("/runs/{run}/messages");
+    let said = json!({ "id": "m-3", "content": "C-7?" });
+    let (status, talk) = send(&router, post(&messages, Some("ann"), &said)).await;
+    assert_eq!(status, StatusCode::OK, "{talk:#}");
+    assert_eq!(talk["floor"], "person");
+    assert_eq!(talk["lines"].as_array().unwrap().len(), 4, "{talk:#}");
+    let (_, read) = send(&router, get(&messages, Some("ann"))).await;
+    assert_eq!(read, talk);
+
+    let (status, over) = send(
+        &router,
+        post(&format!("/runs/{run}/end"), Some("ann"), &json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{over:#}");
+    assert_eq!(over["floor"], "closed");
+    let late = json!({ "id": "m-4", "content": "still there?" });
+    let (status, body) = send(&router, post(&messages, Some("ann"), &late)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body:#}");
 }

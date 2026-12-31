@@ -1,11 +1,9 @@
 name: Pages
 
-# The docs site. One static binary builds it — no Node toolchain, no lockfile to
-# audit — which is the same argument the crate makes about itself.
 on:
   push:
     branches: [main]
-    paths: ["site/**", ".github/workflows/pages.yml"]
+    paths: ["site/**", "tools/check-site.py", ".github/workflows/pages.yml"]
   workflow_dispatch:
 
 permissions:
@@ -24,11 +22,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: taiki-e/install-action@v2
         with:
-          tool: zola@0.22.1
+          tool: zola@0.23.6
 
-      # `check` fails on a broken internal link or anchor — the check the
-      # prose most often gets wrong — and `build` is what actually ships.
       - run: cd site && zola check && zola build
+      - run: python3 tools/check-site.py
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site/public

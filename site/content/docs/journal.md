@@ -1,9 +1,10 @@
 +++
 title = "The journal"
-description = "Verify a hash-chained agent journal, bind signatures to a manifest and detect missing records with an independent checkpoint."
-weight = 10
+description = "Inspect a run’s history, verify signatures against a manifest and detect missing records with an independent checkpoint."
+weight = 15
 
 [extra]
+search_title = "Verify the journal of an AI agent run"
 group = "How it works"
 +++
 
@@ -293,22 +294,16 @@ Rust struct.
   `WitnessError::Inconsistent`, which names what is actually known: either the
   proof this log built is wrong, or its history moved.
 * **Cosignatures are verified, not counted.** `HttpWitness::new` takes the
-  `TrustedWitness` keys a deployment accepts and refuses to build without at
-  least one. Each signature line on a `200` is matched to a trusted key by
-  **name and four-byte note key id** — `signed-note`'s conjunction, because a
-  name is whatever the answering server typed — then checked as a C2SP
-  `cosignature/v1` statement: a big-endian timestamp leads the payload, and
-  the signature covers the `cosignature/v1` header, the `time` line, then the
-  note body that was submitted. The header is what separates a witness's
-  observation from a log's own note signature — same algorithm, same key
-  length, different claim. A zero timestamp is refused: the specification says
-  *the cosignature MUST NOT omit the timestamp*, and the observation instant is
-  what separates a witness that is watching from one that answered once and
-  stopped. The construction is pinned to the spec's published
-  example rather than to a round trip, since a signer and verifier written
-  from one misreading round-trip cleanly. A quorum is otherwise a count of
-  HTTP status codes, and every guarantee resting on *an independent party
-  observed this log* would be a guarantee about string formatting.
+  `TrustedWitness` keys a deployment accepts and refuses to build without one.
+  Each signature line on a `200` is matched to a trusted key by **name and
+  four-byte note key id**, because a name alone is whatever the server typed. It
+  is then checked as a C2SP `cosignature/v1` statement: a big-endian timestamp
+  leads the payload, and the signature covers the `cosignature/v1` header, the
+  `time` line and the submitted note body. The header separates a witness's
+  observation from a log's own note signature. A zero timestamp is refused,
+  because the observation instant separates a witness that is watching from one
+  that answered once and stopped. The construction is pinned to the
+  specification's published example.
 
 Both backends maintain the log. redb advances a counter row inside the sealing
 transaction. Postgres allocates the next position under a per-tenant
@@ -346,6 +341,6 @@ evolving without rewriting history:
 
 ## Verify one agent's journal {#verify-one-agents-journal}
 
-Use `signing_by_agent` on a redb or PostgreSQL store for a deployment of manifest-governed agents. Supply a map from the approved canonical manifest digest to a dedicated `Arc<dyn Signer>`. Keep signer material in the service. Missing registrations, blank key IDs and reused IDs fail closed. Provision distinct private keys independently. Standalone assessments and runs without a manifest require a separate store.
+Use `signing_by_agent` on a redb or PostgreSQL store for a deployment of manifest-governed agents. Supply the plane's own `Arc<dyn Signer>` and a map from each approved canonical manifest digest to a dedicated one. The plane's key signs what no agent did: a sweep, a lifted halt, a released hold, an assessment. Keep signer material in the service. Missing registrations, blank key IDs and reused IDs fail closed, and a run without a registered manifest is refused. Provision distinct private keys independently.
 
 The first record fixes the manifest for subsequent append transactions. Keep the corresponding key available through recovery. For independent verification, call `Record::verify_agent(&records, expected_digest, expected_key_id, &verifier)` starting at sequence one. Obtain both expectations from trusted deployment configuration. A valid signature from another trusted key is refused. Check the returned head against a witnessed checkpoint to detect a missing suffix. Plane signing and unsigned development stores do not provide this per-agent guarantee.

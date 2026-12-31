@@ -73,7 +73,7 @@ FRAMING_MEMBERS = {
     HEADER_KIND: {"kind", "version", "checkpoint", "canon"},
     PACKAGE_KIND: {"kind", "version", "checkpoint", "canon", "selection"},
     RUN_KIND: {"kind", "run", "index", "seal"},
-    CASE_KIND: {"kind", "case", "deadlines", "blobs", "hold", "erasure"},
+    CASE_KIND: {"kind", "case", "deadlines", "blobs", "hold", "erasure", "unnoted"},
     TRAILER_KIND: {
         "kind",
         "runs_requested",
@@ -460,7 +460,22 @@ def erasure_problem(block: dict) -> str | None:
         return "the erasure record is malformed: reason is a string and complete a boolean"
     if block.get("hold") is not None:
         return "the case is both erased and held, which no plane writes"
+    case = block.get("case")
+    if isinstance(case, dict) and case.get("status") != "closed":
+        return "the case is erased and not closed, which no plane writes"
     return None
+
+
+def operator_is_sound(by: object) -> bool:
+    """Whether `by` is an operator: exactly a non-empty actor and a known basis."""
+    return (
+        isinstance(by, dict)
+        and set(by) == {"actor", "basis"}
+        and isinstance(by["actor"], str)
+        and bool(by["actor"].strip())
+        and isinstance(by["basis"], str)
+        and by["basis"] in BASES
+    )
 
 
 def hold_problem(block: dict) -> str | None:
@@ -481,17 +496,120 @@ def hold_problem(block: dict) -> str | None:
         return "the legal hold is malformed: placed_at and reason are strings"
     if not is_rfc3339(hold["placed_at"]):
         return "the legal hold is malformed: placed_at is not an RFC 3339 instant"
-    by = hold["by"]
-    if (
-        not isinstance(by, dict)
-        or set(by) != {"actor", "basis"}
-        or not isinstance(by["actor"], str)
-        or not by["actor"].strip()
-        or not isinstance(by["basis"], str)
-        or by["basis"] not in BASES
-    ):
+    if not operator_is_sound(hold["by"]):
         return "the legal hold is malformed: by needs a non-empty actor and a known basis"
     return None
+
+
+ULID = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
+DIGEST_HEX = re.compile(r"[0-9a-fA-F]{64}")
+CASE_STATUSES = {"open", "awaiting_external", "awaiting_human", "escalated", "closed"}
+DEADLINE_STATES = {"pending", "warned", "met", "breached", "cancelled"}
+
+
+def spelled_id(value: object, prefix: str) -> str | None:
+    """The one spelling of an id, or None. A bare ULID names the same id."""
+    if not isinstance(value, str):
+        return None
+    bare = value.removeprefix(f"{prefix}_")
+    return f"{prefix}_{bare}" if ULID.fullmatch(bare) else None
+
+
+def is_key(key: object) -> bool:
+    return (
+        isinstance(key, dict)
+        and set(key) == {"namespace", "value"}
+        and all(isinstance(part, str) for part in key.values())
+    )
+
+
+def is_instant(value: object) -> bool:
+    return isinstance(value, str) and is_rfc3339(value)
+
+
+def obligation_problem(deadline: object, case: str) -> str | None:
+    """Why one entry of `deadlines` is no obligation of `case`, or None."""
+    required = {"case", "name", "resolved_at", "calendar_digest", "state"}
+    if (
+        not isinstance(deadline, dict)
+        or not required <= set(deadline) <= required | {"warn_at", "acknowledged"}
+        or not isinstance(deadline["name"], str)
+        or not is_instant(deadline["resolved_at"])
+        or not isinstance(deadline["calendar_digest"], str)
+        or DIGEST_HEX.fullmatch(deadline["calendar_digest"]) is None
+        or not isinstance(deadline["state"], str)
+        or deadline["state"] not in DEADLINE_STATES
+        or spelled_id(deadline["case"], "case") is None
+        or not (deadline.get("warn_at") is None or is_instant(deadline["warn_at"]))
+    ):
+        return "its deadlines are malformed"
+    account = deadline.get("acknowledged")
+    if account is not None and (
+        not isinstance(account, dict)
+        or set(account) != {"by", "note", "at"}
+        or not operator_is_sound(account["by"])
+        or not isinstance(account["note"], str)
+        or not is_instant(account["at"])
+    ):
+        return "its deadlines are malformed"
+    if spelled_id(deadline["case"], "case") != case:
+        return "its block carries another case's obligation"
+    return None
+
+
+def case_problems(block: dict) -> list[str]:
+    """Everything a case block claims that no plane writes, beside its hold and
+    its erasure. A block whose `case` is unreadable is judged no further."""
+    case = block.get("case")
+    members = {
+        "id", "kind", "status", "correlation", "state", "version", "opened_at", "runs",
+    }
+    if (
+        not isinstance(case, dict)
+        or set(case) != members
+        or spelled_id(case["id"], "case") is None
+        or not isinstance(case["kind"], str)
+        or not isinstance(case["status"], str)
+        or case["status"] not in CASE_STATUSES
+        or not isinstance(case["correlation"], list)
+        or not all(is_key(key) for key in case["correlation"])
+        or not is_integer(case["version"])
+        or not 0 <= case["version"] < 2**64
+        or not is_instant(case["opened_at"])
+        or not isinstance(case["runs"], list)
+        or not all(spelled_id(r, "run") for r in case["runs"])
+    ):
+        return ["the case is malformed"]
+    identifier = spelled_id(case["id"], "case")
+    problems: list[str] = []
+    deadlines = block.get("deadlines")
+    if not isinstance(deadlines, list):
+        problems.append("its deadlines are malformed")
+        deadlines = []
+    for problem in dict.fromkeys(obligation_problem(d, identifier) for d in deadlines):
+        if problem is not None:
+            problems.append(problem)
+    blobs = block.get("blobs")
+    if not isinstance(blobs, list) or not all(
+        isinstance(b, str) and DIGEST_HEX.fullmatch(b) for b in blobs
+    ):
+        problems.append("its blob digests are malformed")
+        blobs = []
+    if problems:
+        return problems
+    names = [d["name"] for d in deadlines]
+    keys = [(k["namespace"], k["value"]) for k in case["correlation"]]
+    runs = [spelled_id(r, "run") for r in case["runs"]]
+    digests = [b.lower() for b in blobs]
+    if any(len(set(items)) != len(items) for items in (runs, keys, names, digests)):
+        problems.append("its block names a run, correlation key, obligation or blob twice")
+    unnoted = block.get("unnoted", [])
+    breached = {d["name"] for d in deadlines if d["state"] == "breached"}
+    if not isinstance(unnoted, list) or not all(isinstance(n, str) for n in unnoted):
+        problems.append("its unnoted breaches are not a list of names")
+    elif not set(unnoted) <= breached:
+        problems.append("an unnoted breach names no breached obligation of the case")
+    return problems
 
 
 # ── Section 6: record signatures ───────────────────────────────────────────
@@ -799,6 +917,7 @@ def verify(
     paths: dict[str, object] = {}
     stamped: set[str] = set()
     carried: set[str] = set()
+    open_keys: dict[tuple[str, str], str] = {}
     # Each run's last conclusion outcome, for the package's placement rule.
     concluded: dict[str, object] = {}
     trailer: dict | None = None
@@ -853,13 +972,27 @@ def verify(
             report.cases += 1
             case = value.get("case")
             identifier = case.get("id") if isinstance(case, dict) else None
+            identifier = spelled_id(identifier, "case") or identifier
             if identifier is None:
                 report.note("a case block carries no identifier")
             else:
+                if str(identifier) in carried:
+                    report.note(f"case {identifier} is carried in two blocks")
                 carried.add(str(identifier))
-            for problem in (hold_problem(value), erasure_problem(value)):
+            problems = case_problems(value)
+            for problem in (*problems, hold_problem(value), erasure_problem(value)):
                 if problem is not None:
                     report.note(f"case {identifier}: {problem}")
+            # One open case per key is what routes a message to one matter.
+            if not problems and case["status"] != "closed":
+                for key in case["correlation"]:
+                    pair = (key["namespace"], key["value"])
+                    other = open_keys.setdefault(pair, identifier)
+                    if other != identifier:
+                        report.note(
+                            f"correlation key {pair[0]}={pair[1]} is claimed by open cases "
+                            f"{other} and {identifier}"
+                        )
             continue
 
         if kind == TRAILER_KIND:
@@ -1126,6 +1259,13 @@ def verify(
     # names and its case layer omits is the one omission the file can show.
     for case in sorted(set(map(str, selected_cases)) - carried):
         report.note(f"the package's selection names case {case}, which it does not carry")
+
+    if report.cases:
+        report.unchecked.append(
+            f"case blocks — {report.cases} case block(s) lie outside the hash chain and the "
+            "Merkle log, so no hash, signature or root covers them: an edited status, state, "
+            "deadline, hold or erasure record reads like an honest one here"
+        )
 
     # ── step 8: the trailer ───────────────────────────────────────────────
     if trailer is None:
@@ -1431,6 +1571,55 @@ def _damaged(lines: list[dict]) -> list[tuple[str, list[dict], str]]:
         if line.get("kind") == CASE_KIND:
             line["erasure"] = {"at": "last tuesday", "reason": "art-17", "complete": True}
     cases.append(("an erasure at no instant", misdated, "at is not an RFC 3339 instant"))
+
+    # What the two readers must refuse alike in a case block's own members.
+    def recased(name: str, expected: str, edit) -> None:
+        damaged = copy.deepcopy(lines)
+        for line in damaged:
+            if line.get("kind") == CASE_KIND:
+                edit(line)
+        cases.append((name, damaged, expected))
+
+    recased(
+        "a case both held and erased",
+        "both erased and held",
+        lambda b: b.update(
+            erasure={"at": "2024-01-01T00:00:00Z", "reason": "art-17", "complete": True}
+        ),
+    )
+    recased(
+        "an erased case left open",
+        "erased and not closed",
+        lambda b: b.update(
+            hold=None,
+            erasure={"at": "2024-01-01T00:00:00Z", "reason": "art-17", "complete": True},
+        ),
+    )
+    recased(
+        "a case at no known status",
+        "the case is malformed",
+        lambda b: b["case"].update(status="settled"),
+    )
+    recased(
+        "a deadline with no name",
+        "its deadlines are malformed",
+        lambda b: b["deadlines"][0].pop("name"),
+    )
+    recased(
+        "a blob digest cut short",
+        "its blob digests are malformed",
+        lambda b: b.update(blobs=["00"]),
+    )
+    recased(
+        "a breach noted of no obligation",
+        "names no breached obligation",
+        lambda b: b.update(unnoted=["nothing"]),
+    )
+    doubled = copy.deepcopy(lines)
+    at = next(i for i, l in enumerate(doubled) if l.get("kind") == CASE_KIND)
+    doubled.insert(at, copy.deepcopy(doubled[at]))
+    doubled[-1]["cases"] += 1
+    cases.append(("a case carried twice", doubled, "carried in two blocks"))
 
     cases.append(("a file cut short", copy.deepcopy(lines)[:-1], "this file is a prefix"))
 

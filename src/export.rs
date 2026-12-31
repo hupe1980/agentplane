@@ -312,6 +312,10 @@ pub struct CaseBlock {
     /// The erasure record on this matter: instant, reason, and whether it
     /// completed.
     pub erasure: Option<crate::case::Erasure>,
+    /// Breached obligations whose account the sweep had not yet written, by
+    /// name. Omitted when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unnoted: Vec<String>,
 }
 
 /// The last line of an export: what it contains, and what it does not.
@@ -657,11 +661,22 @@ async fn write_file<W: std::io::Write>(
     // drop the matter whose runs happened not to be asked for. A package is
     // the one file that is a subset on purpose, and says so in its header, so
     // it carries the cases it was asked for and every case its records name.
+    let mut unnoted = Unnoted::new();
+    for deadline in cases
+        .breaches_to_note(usize::MAX)
+        .await
+        .map_err(|e| as_io(&e))?
+    {
+        unnoted
+            .entry(deadline.case)
+            .or_default()
+            .push(deadline.name);
+    }
     let mut written_cases = Vec::new();
     if package.is_some() {
         for id in stamped {
             if let Some(case) = cases.case(id).await.map_err(|e| as_io(&e))? {
-                write_case(cases, case, &mut out).await?;
+                write_case(cases, case, &mut unnoted, &mut out).await?;
                 written_cases.push(id);
             }
         }
@@ -674,7 +689,7 @@ async fn write_file<W: std::io::Write>(
             let full = page.len() >= CASE_PAGE;
             for case in page {
                 written_cases.push(case.id);
-                write_case(cases, case, &mut out).await?;
+                write_case(cases, case, &mut unnoted, &mut out).await?;
             }
             if !full {
                 break;
@@ -717,17 +732,22 @@ fn carries_sealed(raw: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(raw).is_ok_and(|value| walk(&value))
 }
 
-/// One case block: the case, its deadlines, its blob digests, its hold and
-/// its erasure record.
+/// Per case, the breached obligations that still owe their account.
+type Unnoted = std::collections::BTreeMap<crate::core::CaseId, Vec<String>>;
+
+/// One case block: the case, its deadlines, its blob digests, its hold, its
+/// erasure record and the breaches still to be noted.
 async fn write_case<W: std::io::Write>(
     cases: &Arc<dyn crate::case::CaseStore>,
     case: crate::core::Case,
+    unnoted: &mut Unnoted,
     out: &mut W,
 ) -> Result<(), std::io::Error> {
     let deadlines = cases.deadlines(case.id).await.map_err(|e| as_io(&e))?;
     let blobs = cases.blobs_of(case.id).await.map_err(|e| as_io(&e))?;
     let hold = cases.hold(case.id).await.map_err(|e| as_io(&e))?;
     let erasure = cases.erasure(case.id).await.map_err(|e| as_io(&e))?;
+    let unnoted = unnoted.remove(&case.id).unwrap_or_default();
     writeln!(
         out,
         "{}",
@@ -738,6 +758,7 @@ async fn write_case<W: std::io::Write>(
             blobs,
             hold,
             erasure,
+            unnoted,
         })?
     )
 }
@@ -947,8 +968,7 @@ pub(crate) fn verify_observed<R: std::io::BufRead>(
     // arrive first in the file.
     let mut stamped: std::collections::BTreeSet<crate::core::CaseId> =
         std::collections::BTreeSet::new();
-    let mut carried: std::collections::BTreeSet<crate::core::CaseId> =
-        std::collections::BTreeSet::new();
+    let mut carried = CaseLayer::default();
     let mut blob_digests = 0usize;
     // Every run a block names and every position a block claims, so a run
     // carried twice or a position claimed twice is named, whatever the mode.
@@ -1052,7 +1072,7 @@ pub(crate) fn verify_observed<R: std::io::BufRead>(
         open_runs,
         &empty_blocks,
     );
-    settle_cases(&mut report, &stamped, &carried, blob_digests);
+    settle_cases(&mut report, &stamped, &carried.cases, blob_digests);
     Ok(report)
 }
 
@@ -1114,14 +1134,8 @@ struct TrailerClaims {
 /// collected here and compared in [`settle_trailer`], where the totals exist.
 fn read_trailer(value: &serde_json::Value, report: &mut VerifyReport, claims: &mut TrailerClaims) {
     report.complete = true;
-    if let Some(declared) = value.get("cases").and_then(serde_json::Value::as_u64)
-        && declared != report.cases as u64
-    {
-        report.findings.push(format!(
-            "the trailer says {declared} case(s) were exported and this file \
-             carries {} — the case layer was cut after the export was taken",
-            report.cases
-        ));
+    if let Err(e) = cases_as_declared(value, report.cases) {
+        report.findings.push(e);
     }
     claims.runs_requested = value
         .get("runs_requested")
@@ -1254,43 +1268,20 @@ fn settle_trailer(
 }
 
 /// Read one case block: count it, collect its id for the coverage settlement,
-/// and flag the malformations a reader would otherwise trip over silently.
+/// and flag what is wrong with it.
 fn read_case_block(
     value: &serde_json::Value,
     report: &mut VerifyReport,
-    carried: &mut std::collections::BTreeSet<crate::core::CaseId>,
+    carried: &mut CaseLayer,
     blob_digests: &mut usize,
 ) {
-    use serde_json::Value;
-
     report.cases += 1;
-    match serde_json::from_value::<crate::core::Case>(
-        value.get("case").cloned().unwrap_or(Value::Null),
-    ) {
-        Ok(case) => {
-            carried.insert(case.id);
-        }
-        Err(e) => report
-            .findings
-            .push(format!("a case block is malformed: {e}")),
-    }
-    if value
-        .get("deadlines")
-        .is_none_or(|d| serde_json::from_value::<Vec<crate::core::Deadline>>(d.clone()).is_err())
-    {
-        report
-            .findings
-            .push("a case block's deadlines are malformed".to_owned());
-    }
-    if let Err(e) = case_hold(value) {
-        report.findings.push(e);
-    }
-    if let Err(e) = case_erasure(value) {
-        report.findings.push(e);
+    if let Err(problems) = read_case(value, carried) {
+        report.findings.extend(problems);
     }
     *blob_digests += value
         .get("blobs")
-        .and_then(Value::as_array)
+        .and_then(serde_json::Value::as_array)
         .map_or(0, Vec::len);
 }
 
@@ -1376,9 +1367,17 @@ fn settle_cases(
             ));
         }
     }
-    if carried.is_empty() {
+    if report.cases == 0 {
         return;
     }
+    // Said whenever a case block is here. A clean report otherwise reads as
+    // covering every line of the file, and these are the lines nothing covers.
+    report.not_checked.push(format!(
+        "case blocks — {} case block(s) lie outside the hash chain and the Merkle log, so \
+         no hash, signature or root covers them: an edited status, state, deadline, hold or \
+         erasure record reads like an honest one here",
+        report.cases
+    ));
     if blob_digests > 0 {
         report.not_checked.push(format!(
             "blob bytes — the case layer references {blob_digests} blob digest(s) and this \
@@ -2049,7 +2048,15 @@ fn note_unknown_members(
         DISCLOSURE_KIND => &["kind", "version", "checkpoint", "canon", "selection"],
         "agentplane.export.run" if package => &["kind", "run", "index", "seal", "proof"],
         "agentplane.export.run" => &["kind", "run", "index", "seal"],
-        "agentplane.export.case" => &["kind", "case", "deadlines", "blobs", "hold"],
+        "agentplane.export.case" => &[
+            "kind",
+            "case",
+            "deadlines",
+            "blobs",
+            "hold",
+            "erasure",
+            "unnoted",
+        ],
         "agentplane.export.end" => &[
             "kind",
             "runs_requested",
@@ -2334,6 +2341,19 @@ fn losses(parsed: &Parsed) -> Vec<String> {
          cursors, governed memory, and the batch, quota and standing-authority ledgers — \
          none of these layers is in the export. A decision a run already consumed survives \
          because that run journaled it; one nobody had consumed does not"
+            .to_owned(),
+    );
+    out.push(
+        "standing halts and cancellations requested but not yet recorded — a tenant, agent or \
+         tool that was stopped is running again on the restored plane, and a run somebody \
+         asked to stop will continue. Throw each halt and request each cancellation again \
+         before the plane takes work"
+            .to_owned(),
+    );
+    out.push(
+        "the manifest registry and the disclosure register — published declarations have to \
+         be published again, and the restored plane names no earlier disclosure when it \
+         erases a matter"
             .to_owned(),
     );
 
@@ -2829,7 +2849,7 @@ async fn restore_parsed(
     cases: Option<&Arc<dyn crate::case::CaseStore>>,
     parsed: Parsed,
 ) -> Result<RestoreReport, StoreError> {
-    refuse_before_writing(store, &parsed).await?;
+    refuse_before_writing(store, cases, &parsed).await?;
 
     let mut records = 0usize;
     for run in &parsed.runs {
@@ -2888,7 +2908,7 @@ async fn restore_parsed(
         (Some(case_store), false) => {
             for block in &parsed.cases {
                 case_store
-                    .import_case(&block.case, &block.deadlines, &block.blobs)
+                    .import_case(&block.case, &block.deadlines, &block.blobs, &block.unnoted)
                     .await?;
                 if let Some(hold) = &block.hold {
                     case_store.place_hold(block.case.id, hold).await?;
@@ -2944,6 +2964,7 @@ async fn restore_parsed(
 /// leaves nothing to clean up.
 async fn refuse_before_writing(
     store: &Arc<dyn JournalStore>,
+    cases: Option<&Arc<dyn crate::case::CaseStore>>,
     parsed: &Parsed,
 ) -> Result<(), StoreError> {
     // A check `parse` leaves to its caller, because it is not about any one
@@ -3003,6 +3024,27 @@ async fn refuse_before_writing(
                  empty store, it does not merge one, so nothing was written",
                 run.run
             )));
+        }
+    }
+    // The cases as well, and the keys they would claim: the case layer is
+    // written last, so a refusal there would leave the whole journal behind.
+    if let Some(cases) = cases {
+        for block in &parsed.cases {
+            let id = block.case.id;
+            if cases.case(id).await?.is_some() {
+                return Err(StoreError::Backend(format!(
+                    "this store already holds case {id} — a restore rebuilds a case layer, it \
+                     does not merge one, so nothing was written"
+                )));
+            }
+            if !block.case.status.is_closed()
+                && let Some(holder) = cases.correlate(&block.case.correlation).await?
+            {
+                return Err(StoreError::Backend(format!(
+                    "a correlation key of case {id} is held by open case {holder} in this \
+                     store, so nothing was written"
+                )));
+            }
         }
     }
     Ok(())
@@ -3147,6 +3189,55 @@ struct RestoredCase {
     blobs: Vec<crate::core::Digest>,
     hold: Option<crate::core::LegalHold>,
     erasure: Option<crate::case::Erasure>,
+    unnoted: Vec<String>,
+}
+
+/// The case layer read so far, for what one block alone cannot show.
+#[derive(Default)]
+struct CaseLayer {
+    cases: std::collections::BTreeSet<crate::core::CaseId>,
+    open_keys: std::collections::BTreeMap<crate::core::CorrelationKey, crate::core::CaseId>,
+}
+
+impl CaseLayer {
+    /// Take one block in, naming what no plane writes: a case carried twice,
+    /// or one key claimed by two open cases.
+    fn admit(&mut self, case: &crate::core::Case) -> Vec<String> {
+        let mut problems = Vec::new();
+        if !self.cases.insert(case.id) {
+            problems.push(format!("case {} is carried in two blocks", case.id));
+        }
+        if !case.status.is_closed() {
+            for key in &case.correlation {
+                if let Some(other) = self.open_keys.insert(key.clone(), case.id)
+                    && other != case.id
+                {
+                    problems.push(format!(
+                        "correlation key {key} is claimed by open cases {other} and {}",
+                        case.id
+                    ));
+                }
+            }
+        }
+        problems
+    }
+}
+
+/// Hold the trailer's case count to the blocks read. Shared by the verifier
+/// and the restore.
+fn cases_as_declared(trailer: &serde_json::Value, carried: usize) -> Result<(), String> {
+    match trailer.get("cases").and_then(serde_json::Value::as_u64) {
+        Some(declared) if declared == carried as u64 => Ok(()),
+        Some(declared) => Err(format!(
+            "the trailer says {declared} case(s) were exported and this file carries \
+             {carried} — the case layer was cut or added to after the export was taken"
+        )),
+        None => Err(
+            "the trailer carries no `cases` count, which this format always writes, so the \
+             case layer cannot be held to it"
+                .to_owned(),
+        ),
+    }
 }
 
 /// Mark a restored case erased as its export says, with the original instant
@@ -3211,49 +3302,113 @@ fn case_hold(value: &serde_json::Value) -> Result<Option<crate::core::LegalHold>
         .map_err(|e| format!("a case block's legal hold is malformed: {e}"))
 }
 
-/// One case block as a restore replays it, or `None` for a malformed block.
+/// Whether an item occurs more than once.
+fn repeats<T: Ord>(items: impl Iterator<Item = T>) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    items.into_iter().any(|item| !seen.insert(item))
+}
+
+/// One case block, whole, or everything wrong with it.
 ///
-/// Malformed blocks are skipped and found by `verify`, per [`parse`]'s
-/// no-checking rule — except an unreadable hold, which refuses the file.
-fn restored_case(value: &serde_json::Value) -> Result<Option<RestoredCase>, std::io::Error> {
+/// The one reading of a case block: the verifier reports the problems as
+/// findings and the restore refuses the file on them, so no block passes one
+/// and stops the other.
+fn read_case(
+    value: &serde_json::Value,
+    layer: &mut CaseLayer,
+) -> Result<RestoredCase, Vec<String>> {
+    use crate::core::Digest;
     use serde_json::Value;
 
-    // A restore that refused the file would refuse the healthy cases too.
-    let (Ok(case), Some(deadlines), Some(blobs)) = (
-        serde_json::from_value::<crate::core::Case>(
-            value.get("case").cloned().unwrap_or(Value::Null),
-        ),
-        value
-            .get("deadlines")
-            .and_then(|d| serde_json::from_value::<Vec<crate::core::Deadline>>(d.clone()).ok()),
-        value
-            .get("blobs")
-            .and_then(|b| serde_json::from_value::<Vec<crate::core::Digest>>(b.clone()).ok()),
-    ) else {
-        return Ok(None);
+    let case = match serde_json::from_value::<crate::core::Case>(
+        value.get("case").cloned().unwrap_or(Value::Null),
+    ) {
+        Ok(case) => case,
+        Err(e) => return Err(vec![format!("a case block is malformed: {e}")]),
     };
-    // Refused before anything is written.
-    let hold = case_hold(value).map_err(|e| {
-        std::io::Error::other(format!(
-            "case {}: {e} — restoring the matter without it would let retention \
-                         erase it, so the file is refused",
-            case.id
-        ))
-    })?;
-    let erasure = case_erasure(value).map_err(|e| {
-        std::io::Error::other(format!(
-            "case {}: {e} — restoring the matter without it would bring an erased case \
-             back as an ordinary one, so the file is refused",
-            case.id
-        ))
-    })?;
-    Ok(Some(RestoredCase {
-        case,
-        deadlines,
-        blobs,
-        hold,
-        erasure,
-    }))
+    let id = case.id;
+    let mut problems = layer.admit(&case);
+    let deadlines = value
+        .get("deadlines")
+        .and_then(|d| serde_json::from_value::<Vec<crate::core::Deadline>>(d.clone()).ok())
+        .unwrap_or_else(|| {
+            problems.push(format!("case {id}: a case block's deadlines are malformed"));
+            Vec::new()
+        });
+    if deadlines.iter().any(|d| d.case != id) {
+        problems.push(format!(
+            "case {id}: its block carries another case's obligation"
+        ));
+    }
+    let blobs = value
+        .get("blobs")
+        .and_then(|b| serde_json::from_value::<Vec<Digest>>(b.clone()).ok())
+        .unwrap_or_else(|| {
+            problems.push(format!(
+                "case {id}: a case block's blob digests are malformed"
+            ));
+            Vec::new()
+        });
+    let hold = case_hold(value).unwrap_or_else(|e| {
+        problems.push(format!("case {id}: {e}"));
+        None
+    });
+    let erasure = case_erasure(value).unwrap_or_else(|e| {
+        problems.push(format!("case {id}: {e}"));
+        None
+    });
+    // Each is a key in a store, and one row can hold only one of them.
+    if repeats(case.runs.iter())
+        || repeats(case.correlation.iter())
+        || repeats(deadlines.iter().map(|d| &d.name))
+        || repeats(blobs.iter().map(Digest::as_bytes))
+    {
+        problems.push(format!(
+            "case {id}: its block names a run, correlation key, obligation or blob twice"
+        ));
+    }
+    if hold.is_some() && erasure.is_some() {
+        problems.push(format!(
+            "case {id}: it is both held and erased, which no plane writes"
+        ));
+    }
+    if erasure.is_some() && !case.status.is_closed() {
+        problems.push(format!(
+            "case {id}: it is erased and not closed, which no plane writes"
+        ));
+    }
+    let unnoted = match value.get("unnoted") {
+        None => Vec::new(),
+        Some(names) => serde_json::from_value::<Vec<String>>(names.clone()).unwrap_or_else(|_| {
+            problems.push(format!(
+                "case {id}: its unnoted breaches are not a list of names"
+            ));
+            Vec::new()
+        }),
+    };
+    for name in &unnoted {
+        if !deadlines
+            .iter()
+            .any(|d| d.name == *name && d.state == crate::core::DeadlineState::Breached)
+        {
+            problems.push(format!(
+                "case {id}: '{name}' is listed as an unnoted breach and is no breached \
+                 obligation of the case"
+            ));
+        }
+    }
+    if problems.is_empty() {
+        Ok(RestoredCase {
+            case,
+            deadlines,
+            blobs,
+            hold,
+            erasure,
+            unnoted,
+        })
+    } else {
+        Err(problems)
+    }
 }
 
 /// Read an export into the shape a restore replays.
@@ -3267,8 +3422,10 @@ fn restored_case(value: &serde_json::Value) -> Result<Option<RestoredCase>, std:
 /// What replay needs is every line: a line that is not JSON, of a kind this
 /// build does not know, a run block naming no run, or a record outside any
 /// block is refused rather than skipped, because skipping it restores a
-/// history with that line missing. The run and record counts are held to the
-/// trailer's, as [`verify`] holds them. And a record line must be *replayable
+/// history with that line missing. A malformed case block is refused on the
+/// same terms: skipping it drops a matter, and any legal hold on it, from a
+/// restore that then reports itself faithful. The run, record and case counts
+/// are held to the trailer's, as [`verify`] holds them. And a record line must be *replayable
 /// as written*: its wire bytes must be present and parse — the one available
 /// guess otherwise, the editable display copy, is exactly the value the
 /// wire-bytes rule exists to keep out of the rebuilt history — and they must be
@@ -3298,6 +3455,9 @@ fn parse<R: std::io::BufRead>(
     let mut declared: Option<(Option<u64>, Option<u64>)> = None;
     let mut records = 0u64;
     let mut run_blocks = 0u64;
+    let mut layer = CaseLayer::default();
+    // Judged once the file ends, as the other counts are.
+    let mut declared_cases = Ok(());
     for (number, line) in input.lines().enumerate() {
         let line = line?;
         if line.trim().is_empty() {
@@ -3344,12 +3504,13 @@ fn parse<R: std::io::BufRead>(
                 });
             }
             Line::Case => {
-                if let Some(case) = restored_case(&value)? {
-                    parsed.cases.push(case);
-                }
+                let block = read_case(&value, &mut layer)
+                    .map_err(|problems| refused(problems.join("; ")))?;
+                parsed.cases.push(block);
             }
             Line::End => {
                 parsed.complete = true;
+                declared_cases = cases_as_declared(&value, parsed.cases.len());
                 declared = Some((
                     value.get("runs_requested").and_then(Value::as_u64),
                     value.get("records").and_then(Value::as_u64),
@@ -3375,6 +3536,7 @@ fn parse<R: std::io::BufRead>(
     if let Some(counts) = declared {
         held_to_trailer(counts, run_blocks, records)?;
     }
+    declared_cases.map_err(refused)?;
     Ok(parsed)
 }
 

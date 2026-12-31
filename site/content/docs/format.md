@@ -1,19 +1,14 @@
 +++
 title = "Record format"
-description = "The normative wire specification for agentplane's journal records, hash chain, Merkle log and export file — enough to verify a history without this crate."
-weight = 14
+description = "Implement an independent verifier for journal records, hash chains, the Merkle log and JSON Lines exports."
+weight = 19
 
 [extra]
+search_title = "Journal record and export format specification"
 group = "Trust"
 +++
 
-This is the specification an independent implementation reads. Everything here
-is what a verifier must reproduce **byte for byte** to check a history it did
-not write; everything not here is implementation freedom.
-
-[Audit](@/docs/assurance.md) rests on the party under examination not being the
-only party able to examine, and an auditor who has to read someone's Rust to
-check their evidence has not escaped that dependency.
+Use this specification to verify an export independently of the Rust runtime. Start with the [canonical test vectors](#vectors) and compare the encoded bytes before checking a complete history. The [assurance guide](@/docs/assurance.md) describes the independent Python reader.
 
 **Scope.** Verification is *payload-agnostic*. A verifier recomputes digests
 over bytes and never interprets what a record says, so this document specifies
@@ -495,6 +490,7 @@ than trusting either alone.
 | `blobs` | digest hex strings |
 | `hold` | `null`, or the legal hold on the matter, with exactly these members: `placed_at` (an RFC 3339 instant), `reason`, and `by` — the operator who placed it, as `actor` and `basis` (`authenticated`, `asserted` or `connected`) |
 | `erasure` | `null`, or the erasure record on the matter, with exactly these members: `at` (an RFC 3339 instant), `reason`, and `complete` (a boolean: every tombstone and the key destruction landed) |
+| `unnoted` | optional: names of breached obligations of this case whose account the sweep had not yet written; omitted when there are none |
 
 `hold` is required. A restore places it again with its original instant, reason
 and operator; a reader that finds it missing or malformed reports a finding and a
@@ -505,7 +501,16 @@ next retention pass erases.
 with its original instant and reason, so the recovered plane refuses to reopen,
 write or hold it and its drill reads the destroyed key as erased by design. A
 case block carrying both a hold and an erasure is a finding: no plane writes
-one.
+one. So are an erased case that is not closed, an obligation of another case, a
+run, key, obligation or blob named twice, an `unnoted` name that is no breached
+obligation of the case, a case carried in two blocks, and one correlation key
+claimed by two open cases. `case` and each entry of `deadlines` have exactly the
+members listed. A restore refuses a file with any of these.
+
+**Case blocks are not authenticated.** They lie outside the hash chain and the
+Merkle log, so an edited status, state, deadline, hold or erasure record reads
+like an honest one. A reader that meets a case block says so among the things it
+did not check.
 
 `case.id` is `case_<ulid>` — the same spelling a record body's `case` member
 carries, which is what makes the cross-layer check a string comparison.
@@ -544,11 +549,13 @@ unchecked.
 them, because the run that fails to read is not a random one.
 
 A restore holds the file to these counts before it writes anything: run
-blocks to `runs_requested` and record lines to `records`. It also refuses a
+blocks to `runs_requested`, record lines to `records` and case blocks to
+`cases`, which must be present. It also refuses a
 line that is not JSON, a line of a `kind` it does not know, a run block naming
 no run and a record line before any run block — each is a line it would
 otherwise have to skip, and every other line of such a file is valid on its
-own.
+own. A malformed case block is refused for the same reason: skipping it would
+drop a matter, and any legal hold on it.
 
 **The trailer's absence is the signal that matters.** An export cut short by a
 crash, a full disk or a killed pipe ends without one, so a reader tells a
@@ -1025,7 +1032,8 @@ chain.
 cases the earlier record stays in the chain and the later one says it was
 overturned. A `RunCancelled` is likewise run-level when a step boundary wrote
 it and keyed when a hop about to dispatch did; a keyed one is the last forward
-record of its step, and nothing supersedes it. An `AuthorityWithheld` is run-level when a step boundary wrote it,
+record of its step, and nothing supersedes it. Its `mode` is `undo` or `keep`:
+whether the run then took its finished work back or left it standing. An `AuthorityWithheld` is run-level when a step boundary wrote it,
 and carries an effect key when a hop about to present a credential did; that
 hop's later `EffectStarted` at the same key supersedes it. A reader
 reconstructing a run's state takes the **last word** — a

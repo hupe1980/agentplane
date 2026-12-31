@@ -127,10 +127,7 @@ pub enum EffectReplay {
     ///
     /// Distinct from `Withheld`: a stop ends the run, so nothing supersedes
     /// it and every pass re-raises it here.
-    Cancelled {
-        actor: crate::core::Operator,
-        reason: String,
-    },
+    Cancelled(super::Cancellation),
     /// It started and we do not know whether it landed.
     ///
     /// The recorded [`Recovery`] is what decides whether re-performing it is
@@ -485,13 +482,18 @@ impl StepCursor {
             } => self.withheld(key, seq, subject, reason),
             // A stop found at a hop: the hop announced nothing, and the run
             // ended there, so it is the last word at this key.
-            RecordKind::RunCancelled { actor, reason } => self.unannounced(
+            RecordKind::RunCancelled {
+                actor,
+                reason,
+                mode,
+            } => self.unannounced(
                 key,
                 seq,
-                EffectReplay::Cancelled {
+                EffectReplay::Cancelled(super::Cancellation {
                     actor: actor.clone(),
                     reason: reason.clone(),
-                },
+                    mode: *mode,
+                }),
             ),
             RecordKind::PolicyDenied {
                 reason,
@@ -1085,12 +1087,13 @@ mod tests {
             RecordKind::RunCancelled {
                 actor: crate::core::Operator::asserted("ops").unwrap(),
                 reason: "pressed stop".into(),
+                mode: crate::core::StopMode::Undo,
             },
         )]);
         let mut slice = ReplayCursor::from_records(&stopped).take(S0, Phase::Forward);
         assert!(matches!(
             slice.next(key(1), &desc(), 1).unwrap(),
-            Some(EffectReplay::Cancelled { ref reason, .. }) if reason == "pressed stop"
+            Some(EffectReplay::Cancelled(ref stop)) if stop.reason == "pressed stop"
         ));
         assert!(slice.exhausted());
     }

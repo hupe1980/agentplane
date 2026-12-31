@@ -9,6 +9,7 @@ import re
 import subprocess
 import tempfile
 import textwrap
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -29,7 +30,9 @@ class ReleaseTests(unittest.TestCase):
         image = workflow.split("- variant: full", 1)[1].splitlines()[1].strip()
         configured = (ROOT / "justfile").read_text().split('FULL_FEATURES := "', 1)[1].split('"', 1)[0]
         self.assertEqual(image, f"features: {configured}")
-        self.assertTrue({"a2a", "a2a-server", "mcp-stdio", "mcp-http", "mcp-server-http"} <= set(configured.split(",")))
+        manifest = tomllib.loads((ROOT / "Cargo.toml").read_text())
+        surfaces = set(manifest["features"][configured])
+        self.assertTrue({"a2a", "a2a-server", "mcp-stdio", "mcp-http", "mcp-server-http"} <= surfaces)
 
     def test_exact_registry_observation(self):
         item = ("itoa", [("1.0", "checksum")])

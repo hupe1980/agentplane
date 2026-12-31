@@ -272,6 +272,26 @@ pub fn classify_intake(
     }
 }
 
+/// Classify a stream event that is not one unambiguous JSON object.
+///
+/// The provider answered, so the call landed. It is metered by what the stream
+/// had reported and [`Unaccounted`](ModelError::Unaccounted) where that is
+/// nothing: the unreadable event may be the one that carried the cost.
+pub fn unreadable_event(model: &ModelId, reported: Option<crate::model::Usage>) -> ModelError {
+    let detail = "malformed or ambiguous JSON stream event".to_owned();
+    match reported {
+        Some(usage) => ModelError::Unusable {
+            model: model.clone(),
+            usage,
+            detail,
+        },
+        None => ModelError::Unaccounted {
+            model: model.clone(),
+            detail,
+        },
+    }
+}
+
 /// Classify a transport failure.
 ///
 /// The distinction that matters is whether anything was written. A connection

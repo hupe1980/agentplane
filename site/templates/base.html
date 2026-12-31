@@ -3,137 +3,83 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-
-{#- 404.html renders with neither `page` nor `section` in context, so every
-    lookup below starts from a map that is always defined. -#}
-{%- set this = page | default(value=section | default(value=config)) -%}
-{%- set page_title = this.title | default(value=config.title) -%}
-{%- set page_desc = this.description | default(value=config.description) -%}
-{%- set page_url = this.permalink | default(value=config.base_url) -%}
-
-{#- The homepage carries the keyword-bearing title; inner pages lead with their
-    own name so a search result reads "Security model · agentplane". -#}
-{%- if this.extra.home | default(value=false) -%}
-  {%- set head_title = "agentplane — Durable AI agent runtime for Rust and Python" -%}
-{%- elif page_title == config.title -%}
-  {%- set head_title = config.title -%}
-{%- else -%}
-  {%- set head_title = page_title ~ " · " ~ config.title -%}
-{%- endif %}
-<title>{{ head_title }}</title>
-<meta name="description" content="{{ page_desc }}">
-<link rel="canonical" href="{{ page_url }}">
-
+{% set item = page | default(value=section | default(value=config)) %}
+{% set home = item.extra.home | default(value=false) %}
+{% set docs_url = get_url(path="@/docs/_index.md") %}
+{% set root = get_url(path="@/_index.md") %}
+{% set name = item.extra.search_title | default(value=item.title) %}
+{% if home %}{% set title = "agentplane — Durable AI agent runtime for Rust and Python" %}
+{% elif page or section %}{% set title = name ~ " · " ~ config.title %}
+{% else %}{% set title = "Page not found · " ~ config.title %}{% endif %}
+<title>{{ title }}</title>
+{% if page or section %}
+<meta name="description" content="{{ item.description }}">
+<link rel="canonical" href="{{ item.permalink }}">
 <meta property="og:type" content="{% if page %}article{% else %}website{% endif %}">
 <meta property="og:site_name" content="{{ config.title }}">
-<meta property="og:title" content="{{ head_title }}">
-<meta property="og:description" content="{{ page_desc }}">
-<meta property="og:url" content="{{ page_url }}">
+<meta property="og:title" content="{{ title }}">
+<meta property="og:description" content="{{ item.description }}">
+<meta property="og:url" content="{{ item.permalink }}">
 <meta property="og:image" content="{{ get_url(path='og.png') }}">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="agentplane — the journal is the plan of record. A durable, replayable, policy-governed agent runtime in Rust.">
-<meta property="og:locale" content="en">
+<meta property="og:image:alt" content="agentplane — Durable runtime for AI agents in Rust and Python">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:image" content="{{ get_url(path='og.png') }}">
-<meta name="twitter:image:alt" content="agentplane — the journal is the plan of record. A durable, replayable, policy-governed agent runtime in Rust.">
-<meta name="twitter:title" content="{{ head_title }}">
-<meta name="twitter:description" content="{{ page_desc }}">
-
+<meta name="twitter:image:alt" content="agentplane — Durable runtime for AI agents in Rust and Python">
+<meta name="twitter:title" content="{{ title }}">
+<meta name="twitter:description" content="{{ item.description }}">
+{% include "structured-data.html" %}
+{% else %}
+<meta name="robots" content="noindex">
+{% endif %}
+<link rel="preload" href="{{ get_url(path='fonts/geist.woff2') }}" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="{{ get_url(path='main.css') }}">
+{% if page %}
 <link rel="stylesheet" href="{{ get_url(path='giallo-light.css') }}" media="(prefers-color-scheme: light)">
 <link rel="stylesheet" href="{{ get_url(path='giallo-dark.css') }}" media="(prefers-color-scheme: dark)">
+{% endif %}
+<link rel="alternate" type="text/plain" href="{{ get_url(path='llms.txt') }}" title="Documentation index">
 <link rel="icon" href="{{ get_url(path='favicon.svg') }}" type="image/svg+xml">
-{#- Both schemes: a single dark value paints the browser chrome black around a
-    light page on every phone that honours it. -#}
 <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)">
-
-<script type="application/ld+json">
-{
-  "@context": "https://schema.org",
-  "@type": "SoftwareSourceCode",
-  "name": "agentplane",
-  "description": {{ config.description | json_encode | safe }},
-  "url": {{ config.base_url | json_encode | safe }},
-  "codeRepository": {{ config.extra.repo | json_encode | safe }},
-  "programmingLanguage": ["Rust", "Python"],
-  "license": ["https://spdx.org/licenses/MIT.html", "https://spdx.org/licenses/Apache-2.0.html"],
-  "keywords": ["AI agent runtime", "Model Context Protocol (MCP)", "A2A", "Ollama", "durable execution", "offline replay"]
-}
-</script>
-{%- if page %}
-{%- set docs_url = config.base_url ~ "/docs/" %}
-{#- Deliberately no `WebSite` + `SearchAction`: the search here is client-side
-    and there is no URL that takes a query, so declaring one would advertise an
-    endpoint that does not exist. -#}
-<script type="application/ld+json">
-{
-  "@context": "https://schema.org",
-  "@type": "TechArticle",
-  "headline": {{ page.title | json_encode | safe }},
-  "description": {{ page.description | json_encode | safe }},
-  "url": {{ page.permalink | json_encode | safe }},
-  "inLanguage": "en",
-  "isPartOf": {"@type": "WebSite", "name": "agentplane", "url": {{ config.base_url | json_encode | safe }}},
-  "about": {"@type": "SoftwareSourceCode", "name": "agentplane", "url": {{ config.base_url | json_encode | safe }}, "programmingLanguage": ["Rust", "Python"]}
-}
-</script>
-<script type="application/ld+json">
-{
-  "@context": "https://schema.org",
-  "@type": "BreadcrumbList",
-  "itemListElement": [
-    {"@type": "ListItem", "position": 1, "name": "agentplane", "item": {{ config.base_url | json_encode | safe }}},
-    {"@type": "ListItem", "position": 2, "name": "Documentation", "item": {{ docs_url | json_encode | safe }}},
-    {"@type": "ListItem", "position": 3, "name": {{ page.title | json_encode | safe }}, "item": {{ page.permalink | json_encode | safe }}}
-  ]
-}
-</script>
-{%- endif %}
-{% block head %}{% endblock head %}
+<meta name="theme-color" content="#101119" media="(prefers-color-scheme: dark)">
 </head>
 <body>
+{% include "icons.html" %}
 <a class="skip" href="#main">Skip to content</a>
-
 <header class="topbar">
-  <a class="brand" href="{{ config.base_url }}/">
-    <span class="mark" aria-hidden="true"></span> agentplane
-  </a>
-  {#- Works with no JavaScript at all: it submits to the repository's own search.
-      search.js upgrades it in place to instant local results. -#}
-  <form id="search-form" class="search" role="search"
-        action="{{ config.extra.repo }}/search" method="get"
-        data-base="{{ config.base_url }}">
-    <label class="vh" for="search-input">Search the documentation</label>
-    <input id="search-input" name="q" type="search" placeholder="Search  /"
-           autocomplete="off" role="combobox" aria-expanded="false"
-           aria-controls="search-results" aria-autocomplete="list">
-    <div id="search-results" class="results" hidden role="listbox"
-         aria-label="Search results"></div>
-  </form>
-
-  <nav aria-label="Main">
-    <a href="{{ get_url(path='@/docs/_index.md') }}">Docs</a>
-    <a href="{{ get_url(path='@/docs/architecture.md') }}">Architecture</a>
-    <a href="{{ get_url(path='@/docs/status.md') }}">Status</a>
-    <a href="{{ config.extra.docsrs }}">API</a>
-    <a class="gh" href="{{ config.extra.repo }}">GitHub</a>
-  </nav>
+  <div class="wrap bar">
+    <a class="brand" href="{{ root }}"><img src="{{ get_url(path='favicon.svg') }}" alt="" width="32" height="32">agentplane</a>
+    <nav aria-label="Main">
+      <a href="{{ docs_url }}"{% if section and not home %} aria-current="page"{% endif %}>Documentation</a>
+      <a href="{{ get_url(path='@/docs/cookbook.md') }}">Cookbook</a>
+      <a href="{{ config.extra.docsrs }}">API reference <svg class="icon" aria-hidden="true"><use href="#i-external"/></svg></a>
+    </nav>
+    <form id="search-form" class="search" role="search" action="{{ config.extra.repo }}/search" method="get" data-base="{{ config.base_url }}">
+      <label class="vh" for="search-input">Search documentation</label>
+      <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+      <input id="search-input" name="q" type="search" placeholder="Search docs" autocomplete="off" aria-controls="search-results">
+      <kbd aria-hidden="true">/</kbd>
+      <div id="search-results" class="results" hidden></div>
+      <span class="vh" role="status" id="search-status"></span>
+    </form>
+    <a class="github" href="{{ config.extra.repo }}" aria-label="agentplane on GitHub"><svg class="icon" aria-hidden="true"><use href="#i-github"/></svg></a>
+  </div>
 </header>
-
 <main id="main">{% block content %}{% endblock content %}</main>
-
 <footer class="foot">
-  <p>
-    <a href="{{ config.extra.repo }}">Source</a> ·
-    <a href="{{ config.extra.crate }}">crates.io</a> ·
-    <a href="{{ config.extra.docsrs }}">API docs</a> ·
-    <a href="{{ get_url(path='@/docs/status.md') }}">Compatibility</a>
-  </p>
-  <p class="fine">Pre-alpha · MIT OR Apache-2.0 ·
-    <a href="{{ get_url(path='@/docs/regulation.md') }}">Regulatory scope</a></p>
+  <div class="wrap">
+    <div><strong>agentplane</strong> · <a href="{{ get_url(path='@/docs/status.md') }}">Pre-alpha</a> · MIT or Apache-2.0</div>
+    <nav aria-label="Resources">
+      <a href="{{ config.extra.repo }}">GitHub</a>
+      <a href="{{ config.extra.crate }}">crates.io</a>
+      <a href="https://pypi.org/project/pyagentplane/">PyPI</a>
+      <a href="{{ config.extra.repo }}/blob/main/CHANGELOG.md">Changelog</a>
+      <a href="{{ get_url(path='@/docs/regulation.md') }}">Regulatory scope</a>
+    </nav>
+  </div>
 </footer>
 <script src="{{ get_url(path='search.js') }}" defer></script>
+<script src="{{ get_url(path='site.js') }}" defer></script>
 </body>
 </html>

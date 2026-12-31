@@ -1,12 +1,8 @@
-//! Domain-agnostic types and traits. **No I/O lives here.**
+//! Shared types and traits for skills, plans, effects and run state.
 //!
-//! This module's only dependencies are `serde`, `thiserror`, `async-trait`, and
-//! the hashing primitives. That is enforced by a test in `tests/guards/layering.rs`
-//! which fails the build if `core` gains an edge to any I/O-bearing module.
-//!
-//! The discipline matters more than it looks: it keeps the type layer
-//! reviewable, lets the whole runtime be swapped under a simulator, and makes an
-//! eventual crate split mechanical rather than archaeological.
+//! Keep I/O in adapters so the simulator and live runtime can use the same
+//! contracts. The dependency checks in `tests/guards/layering.rs` enforce this
+//! boundary.
 
 mod assessment;
 pub(crate) mod b64;
@@ -16,11 +12,12 @@ pub mod canon;
 mod case;
 mod cloudevent;
 mod content;
+pub(crate) mod conversation;
 pub use content::{ContentRefusal, ContentVerdict, joined as content_joined};
 mod doubt;
 mod effect;
 pub(crate) mod error;
-mod event;
+pub(crate) mod event;
 mod id;
 mod identity;
 mod label;
@@ -34,6 +31,7 @@ mod retry;
 pub(crate) mod secret;
 mod signature;
 mod skill;
+mod stop;
 mod task;
 mod tenant;
 mod track_record;
@@ -64,12 +62,13 @@ pub use case::{
     BreachNote, Case, CaseStatus, CaseVersion, CorrelationKey, Deadline, DeadlineSpec,
     DeadlineState, LegalHold, SweptAction,
 };
-pub use doubt::{Assertion, Doubt, QuarantineDecision, Undecided};
+pub use conversation::{CONVERSATION_MESSAGE, Message};
+pub use doubt::{Assertion, Doubt, QuarantineDecision, Standing, Undecided};
 pub use effect::{
     AnyEffect, CredentialBinding, DeclaredOutput, Effect, EffectDescriptor, GenAiRequest,
     GenAiResponse, GroupOutcome, Reconciliation, Recovery,
 };
-#[cfg(any(feature = "a2a-server", feature = "mcp-server"))]
+#[cfg(any(feature = "a2a-server", feature = "ag-ui", feature = "mcp-server"))]
 pub(crate) use error::withheld_fault;
 pub use error::{
     Disposition, EffectError, PolicyError, REFUSED, RuntimeError, SkillError, StepError, StoreError,
@@ -99,6 +98,7 @@ pub use policy::{
 pub use retry::{RetryPolicy, retry_after_seconds};
 pub use secret::Secret;
 pub use skill::{Capability, Compensation, Outcome, Skill, SkillDescriptor};
+pub use stop::StopMode;
 pub(crate) use task::TASK_DECIDED;
 pub use task::{
     Ask, ClaimError, Decided, Decision, DeclaredReach, Expiry, Justification, MixedScript,

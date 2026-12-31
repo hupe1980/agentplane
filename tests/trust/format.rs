@@ -103,6 +103,7 @@ fn admission_and_plan() -> Vec<RecordKind> {
             admitted_by: None,
             served_unchained: false,
             plane_chain: false,
+            conversation: None,
         },
         RecordKind::QuotaPassStarted {
             period: Some("2026-09".into()),
@@ -312,6 +313,7 @@ fn endings() -> Vec<RecordKind> {
         RecordKind::RunCancelled {
             actor: operator("ada"),
             reason: "the counterparty withdrew".into(),
+            mode: agentplane::core::StopMode::Keep,
         },
         RecordKind::RunConcluded {
             output: Some(agentplane::journal::RecordedOutput::Returned(
@@ -1078,6 +1080,7 @@ async fn seal_bare(store: &std::sync::Arc<dyn agentplane::journal::JournalStore>
                     admitted_by: None,
                     served_unchained: false,
                     plane_chain: false,
+                    conversation: None,
                 },
             )],
         )
@@ -1154,6 +1157,7 @@ fn golden_file_of(
                     acknowledged: None,
                 }],
                 &[Digest::of(b"golden-artifact")],
+                &[],
             )
             .await
             .expect("import the case");
@@ -1200,6 +1204,7 @@ fn golden_file_of(
                             admitted_by: None,
                             served_unchained: false,
                             plane_chain: false,
+                            conversation: None,
                         },
                     ),
                     // Stamped with the case, so the file exercises the
@@ -2266,6 +2271,7 @@ async fn a_step_this_build_writes(
                         admitted_by: None,
                         served_unchained: false,
                         plane_chain: false,
+                        conversation: None,
                     },
                 ),
                 Append::new(

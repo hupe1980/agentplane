@@ -282,6 +282,35 @@ impl Schedule {
 /// Reads are never faulted. A read that fails is a retry and nothing more; the
 /// asymmetry is the point, because only a write can leave the world and the
 /// caller disagreeing about what happened.
+///
+/// # Wiring it into a plane
+///
+/// It faults the journal and is only a [`JournalStore`], so
+/// [`builder_on`](crate::runtime::Runtime::builder_on) does not take it. Build
+/// the wiring from the real backend and replace the one seam:
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use std::sync::Arc;
+/// use agentplane::runtime::{Runtime, Stores};
+/// use agentplane::store::RedbStore;
+/// use agentplane::testkit::{Faulty, Schedule};
+///
+/// let backend = Arc::new(RedbStore::open_in_memory()?);
+/// let mut stores = Stores::on(backend.clone());
+/// let journal = Arc::new(Faulty::new(backend, Schedule::healthy()));
+/// stores.journal = journal.clone();
+/// let plane = Runtime::builder_with(stores).build();
+/// # let _ = plane;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # What a run does when its journal fails
+///
+/// The pass ends with [`RuntimeError::Store`](crate::core::RuntimeError::Store)
+/// and the run stays as the journal last had it. Nothing is concluded and
+/// nothing is compensated: resume it on a working store.
 #[derive(Debug)]
 pub struct Faulty {
     inner: Arc<dyn JournalStore>,
@@ -629,10 +658,9 @@ impl JournalStore for Faulty {
     async fn request_cancel(
         &self,
         run: RunId,
-        actor: &crate::core::Operator,
-        reason: &str,
+        stop: &crate::journal::Cancellation,
     ) -> Result<bool, StoreError> {
-        self.inner.request_cancel(run, actor, reason).await
+        self.inner.request_cancel(run, stop).await
     }
 
     async fn cancellation(
@@ -822,8 +850,7 @@ mod tests {
         async fn request_cancel(
             &self,
             _: RunId,
-            _: &crate::core::Operator,
-            _: &str,
+            _: &crate::journal::Cancellation,
         ) -> Result<bool, StoreError> {
             unreachable!("the test reads capabilities only")
         }

@@ -1,78 +1,94 @@
 {% extends "base.html" %}
 {% block content %}
-
-<section class="hero">
-  <h1>Govern tool calls. <em>Replay the run.</em></h1>
-  <p class="lede">
-    agentplane is a durable AI agent runtime for Rust and Python.
-    Control MCP tool access, resume interrupted runs and replay recorded calls offline.
-  </p>
-  <p class="cta">
-    <a class="btn primary" href="{{ get_url(path='@/docs/getting-started.md') }}#zero-to-governed">Try a governed call</a>
-    <a class="btn" href="{{ get_url(path='@/docs/python.md') }}">Run from Python</a>
-  </p>
-  <p><a href="{{ get_url(path='@/docs/cookbook.md') }}#run-a-hugging-face-model-locally">Run a local model with Ollama</a></p>
-  <p class="fine">Pre-alpha · Rust 1.94.1+ · <code>#![forbid(unsafe_code)]</code> · MIT OR Apache-2.0</p>
+{% set start = get_url(path="@/docs/getting-started.md") %}
+<section class="hero wrap">
+  <div class="intro">
+    <a class="release" href="{{ get_url(path='@/docs/status.md') }}"><span></span> Open source <b>·</b> Pre-alpha <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
+    <h1>Durable runtime<br>for <em>AI agents.</em></h1>
+    <p>Build agents in Rust or Python. Control which tools they can call, resume interrupted runs and replay recorded calls offline.</p>
+    <div class="actions">
+      <a class="btn primary" href="{{ start }}">Get started <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
+      <a class="btn" href="{{ docs_url }}"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg> Documentation</a>
+    </div>
+    <div class="install"><span aria-hidden="true">$</span> <code>brew install hupe1980/tap/agentplane</code></div>
+  </div>
+  <div class="diagram-wrap">
+    <img src="{{ get_url(path='runtime.svg') }}" width="620" height="500" alt="The agent submits tool calls to a policy check. The journal stores the execution history.">
+  </div>
 </section>
-
-<section class="pillars">
-  <h2>Follow a tool call</h2>
-  <div class="grid">
+<section class="capabilities">
+  <div class="wrap features">
+    <h2 class="vh">How agentplane works</h2>
     <article>
-      <h3>Before dispatch</h3>
-      <p>Grant tools in a manifest. Check the owner and revision of every record the backend resolves before it acts.</p>
-      <a href="{{ get_url(path='@/docs/security.md') }}#governing-a-tool-call">Protect a tool call</a>
+      <svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg>
+      <h3>Control tool access</h3>
+      <p>Grant specific MCP tools in YAML. Limit arguments or require a person to approve a call before it runs.</p>
+      <a href="{{ start }}#zero-to-governed">Try a policy check <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
     </article>
     <article>
-      <h3>After interruption</h3>
-      <p>The journal distinguishes a completed call from one whose outcome is
-        uncertain. Recovery follows the tool’s declared policy. Strict replay
-        reads recorded results without contacting the tool.</p>
-      <a href="{{ get_url(path='@/docs/effects.md') }}">Understand recovery</a>
+      <svg class="icon" aria-hidden="true"><use href="#i-resume"/></svg>
+      <h3>Resume after a crash</h3>
+      <p>Reuse completed calls from the journal. If a call’s outcome is unknown, the tool’s recovery policy decides what happens next.</p>
+      <a href="{{ get_url(path='@/docs/effects.md') }}">Explore recovery <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
     </article>
     <article>
-      <h3>During review</h3>
-      <p>Verify each journal entry against the admitted agent’s signing key. Compare the final hash with an independent checkpoint to detect missing entries.</p>
-      <a href="{{ get_url(path='@/docs/journal.md') }}#verify-one-agents-journal">Verify an agent’s journal</a>
+      <svg class="icon" aria-hidden="true"><use href="#i-journal"/></svg>
+      <h3>Replay offline</h3>
+      <p>Test new code against recorded results. Find the first change in an agent’s answer without calling a model or tool again.</p>
+      <a href="{{ get_url(path='@/docs/testing.md') }}">Verify a run <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
     </article>
   </div>
 </section>
+<section class="wrap block demo">
+  <div>
+    <p class="eyebrow">Run the example</p>
+    <h2>Three calls. Two runs through the code.</h2>
+    <p>In the Rust example, a counter tracks every external call. The first run uses three. Strict replay reads all three results from the journal, so the counter stays at three.</p>
+    <a href="{{ start }}#see-it-work-first">Run it locally <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
+  </div>
+  <div class="terminal">
+    <div><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg> Terminal</div>
+    <pre><code>cargo run --example durable_pipeline</code></pre>
+    <samp><span>1. live run      → <strong>Succeeded</strong></span>
+   external calls: 3
 
-<section class="proof">
-  <h2>What the tests cover</h2>
+<span>2. strict replay → <strong>Succeeded</strong></span>
+   external calls: 3 (unchanged: true)</samp>
+  </div>
+</section>
+<section class="wrap block proof">
+  <h2>What the project tests</h2>
   <dl class="stats">
-    <div><dt>14</dt><dd>TLA+ specifications checked by the release suite</dd></div>
-    <div><dt>78</dt><dd>deliberately broken specs, each with a named check</dd></div>
-    <div><dt>1728</dt><dd>code mutations, each naming the one test that must fail</dd></div>
-    <div><dt>0</dt><dd>unsafe blocks — <code>forbid(unsafe_code)</code></dd></div>
+    <div><dt>14</dt><dd>TLA+ specifications</dd></div>
+    <div><dt>78</dt><dd>deliberately broken specs</dd></div>
+    <div><dt>1838</dt><dd>code mutations</dd></div>
+    <div><dt>0</dt><dd>unsafe blocks in the crate</dd></div>
   </dl>
-  <p class="fine"><a href="{{ get_url(path='@/docs/assurance.md') }}">Read the assurance methods and their limits</a>.</p>
+  <a href="{{ get_url(path='@/docs/assurance.md') }}">Test methods and limits <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
 </section>
-
-<section class="quickstart">
-  <h2>Run and replay</h2>
-
-  <pre class="code"><code>cargo add agentplane                   <span class="c"># the library</span>
-brew install hupe1980/tap/agentplane   <span class="c"># the CLI</span></code></pre>
-
-  <pre class="code"><code>let store: Arc&lt;dyn JournalStore&gt; = Arc::new(RedbStore::open_in_memory()?);
-
-let runtime = Runtime::builder(Arc::clone(&amp;store)).skill(Triage).build();
-
-let input = Tainted::trusted(json!({ "text": "printer on fire" }));
-let out = runtime.start("ticket.triage", input).run().await?;
-
-<span class="c">// Replay reads recorded effects without calling the tool again.</span>
-let replayed = runtime.replay(out.run_id, Mode::Strict).await?;
-assert_eq!(out.output, replayed.output);</code></pre>
-
-  <p class="cta">
-    <a class="btn primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Read the guide</a>
-    <a class="btn" href="{{ get_url(path='@/docs/cookbook.md') }}">Cookbook</a>
-  </p>
+<section class="wrap block faq">
+  <h2>Common questions</h2>
+  <div>
+    <details open>
+      <summary>What is agentplane?</summary>
+      <p>agentplane is an open-source runtime for AI agents. It records model and tool calls in a journal so you can recover interrupted work and check past decisions. Run a YAML manifest with the CLI, embed the Rust library, or use <a href="{{ get_url(path='@/docs/python.md') }}">pyagentplane</a>.</p>
+    </details>
+    <details>
+      <summary>Can I try it without an API key?</summary>
+      <p>Yes. The <a href="{{ get_url(path='@/docs/first-agent.md') }}">first agent tutorial</a> uses a deterministic model. For live inference on your machine, <a href="{{ get_url(path='@/docs/cookbook.md') }}#run-a-hugging-face-model-locally">connect Ollama</a>.</p>
+    </details>
+    <details>
+      <summary>What’s the difference between recovery and replay?</summary>
+      <p>Recovery continues unfinished work from a persistent journal and can make new calls. Strict replay only uses recorded results. If the code asks for a different call, replay reports a divergence. <a href="{{ get_url(path='@/docs/architecture.md') }}">How replay works</a></p>
+    </details>
+    <details>
+      <summary>Which models and protocols can I use?</summary>
+      <p>Connect Anthropic, OpenAI, Gemini, Amazon Bedrock or a compatible Chat Completions endpoint. Use <a href="{{ get_url(path='@/docs/interop.md') }}">MCP for tools and A2A for peers</a>, <a href="{{ get_url(path='@/docs/web-chat.md') }}">AG-UI for browser chat</a> or <a href="{{ get_url(path='@/docs/events.md') }}">webhooks for events</a>.</p>
+    </details>
+    <details>
+      <summary>Is the storage format stable?</summary>
+      <p>agentplane is in pre-alpha. The Rust API, journal format and store schema can change between builds. Pin your build and keep its verifier with any exports. <a href="{{ get_url(path='@/docs/upgrading.md') }}">Upgrade procedure</a></p>
+    </details>
+  </div>
 </section>
-
-<p class="fine"><a href="{{ get_url(path='@/docs/status.md') }}">Pre-alpha compatibility</a>
-  · <a href="{{ get_url(path='@/docs/erasure.md') }}">Payload storage and erasure</a></p>
-
 {% endblock content %}

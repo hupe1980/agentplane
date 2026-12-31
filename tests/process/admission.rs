@@ -876,10 +876,9 @@ impl JournalStore for BlindToKeys {
     async fn request_cancel(
         &self,
         run: agentplane::RunId,
-        actor: &agentplane::core::Operator,
-        reason: &str,
+        stop: &agentplane::journal::Cancellation,
     ) -> Result<bool, agentplane::core::StoreError> {
-        self.0.request_cancel(run, actor, reason).await
+        self.0.request_cancel(run, stop).await
     }
     async fn cancellation(
         &self,

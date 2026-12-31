@@ -82,6 +82,9 @@ pub struct RunTerms {
     /// Data subjects the embedder names for this run, beside any its
     /// declaration binds.
     subjects: Vec<String>,
+    /// The caller can send this run a second message, and this is its id for
+    /// the first.
+    conversing: Option<String>,
 }
 
 /// On whose authority a run acts.
@@ -151,7 +154,23 @@ impl RunTerms {
         self
     }
 
-    /// Join or open a case by business key before running.
+    /// Join the open case **any one** of these keys names, or open a case of
+    /// `kind` if none does. The case learns the rest: a key of this message no
+    /// open case holds is claimed for it, so a later message carrying only that
+    /// key joins the same case.
+    ///
+    /// **Every key must identify the matter on its own.** `[agent, case]` as
+    /// two keys files every call of that agent under its first case, and gives
+    /// that case each further case number as well. An identity only its parts
+    /// together name belongs in one key:
+    /// [`CorrelationKey::composed`]`("agent-case", [agent, case])`.
+    ///
+    /// Admission refuses, with nothing written, when the keys name two open
+    /// cases ([`StoreError::CorrelationConflict`]) or a case of another kind
+    /// ([`StoreError::CaseKindMismatch`]). Order and repetition mean nothing.
+    ///
+    /// [`StoreError::CorrelationConflict`]: crate::core::StoreError::CorrelationConflict
+    /// [`StoreError::CaseKindMismatch`]: crate::core::StoreError::CaseKindMismatch
     #[must_use]
     pub fn correlated(mut self, kind: &str, keys: &[CorrelationKey]) -> Self {
         self.case = Some(CaseBinding::Correlate {
@@ -235,6 +254,24 @@ impl RunTerms {
     #[must_use]
     pub const fn expect_declaration(mut self, digest: Digest) -> Self {
         self.expected_declaration = Some(digest);
+        self
+    }
+
+    /// Hold a conversation: where the agent declares `spec.conversation`, the
+    /// run waits for the caller's next message after each answer instead of
+    /// ending. [`Runtime::say`] sends one.
+    ///
+    /// Asked for by the door, because only the door knows whether its caller
+    /// can come back. Without it the agent answers once. The caller must be
+    /// named with [`admitted_by`](Self::admitted_by), since nobody else may
+    /// continue the run.
+    ///
+    /// `opening` is the caller's id for the message the run starts with, in
+    /// the same series as [`Message::id`](crate::core::Message::id): sent
+    /// again, it is the message already taken.
+    #[must_use]
+    pub fn conversing(mut self, opening: impl Into<String>) -> Self {
+        self.conversing = Some(opening.into());
         self
     }
 
@@ -774,9 +811,16 @@ impl std::fmt::Display for RunFailure {
                 "it is a session this plane observed rather than executed, so it \
                  neither succeeded nor failed"
             ),
-            RunStatus::Cancelled { actor, reason } => {
-                write!(f, "{actor} cancelled it — {reason}")
-            }
+            RunStatus::Cancelled {
+                actor,
+                reason,
+                mode: crate::core::StopMode::Undo,
+            } => write!(f, "{actor} cancelled it — {reason}"),
+            RunStatus::Cancelled {
+                actor,
+                reason,
+                mode: crate::core::StopMode::Keep,
+            } => write!(f, "{actor} cancelled it and kept its work — {reason}"),
             RunStatus::Swept => write!(f, "the plane recorded a pass over its own state"),
             RunStatus::BrokeGlass { actor, reason } => {
                 write!(f, "{actor} crossed into this tenant — {reason}")
@@ -834,12 +878,15 @@ pub enum RunStatus {
     /// intended — and an operator scanning for failures should not have to
     /// mentally subtract their own interventions.
     ///
-    /// Completed steps are unwound exactly as they are for a failure: stopping a
-    /// run that has moved money and leaving the movement in place is not
-    /// stopping it.
+    /// `mode` says what became of the finished work. Under
+    /// [`Undo`](crate::core::StopMode::Undo) completed steps are unwound exactly
+    /// as they are for a failure; under [`Keep`](crate::core::StopMode::Keep)
+    /// they stand, and [`standing_effects`](crate::journal::standing_effects)
+    /// lists them.
     Cancelled {
         actor: crate::core::Operator,
         reason: String,
+        mode: crate::core::StopMode,
     },
     /// An operator closed a run whose outcome could never be established.
     ///
@@ -934,6 +981,25 @@ pub enum RunStatus {
     /// being taught what an observation is. Never resumable: there is nothing
     /// to resume onto, because nothing here was executing.
     Observed,
+}
+
+impl From<crate::journal::Cancellation> for RunStatus {
+    fn from(stop: crate::journal::Cancellation) -> Self {
+        Self::Cancelled {
+            actor: stop.actor,
+            reason: stop.reason,
+            mode: stop.mode,
+        }
+    }
+}
+
+/// What asking a run to stop recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StopReceipt {
+    /// Whether this call recorded the stop. `false` when one already stood.
+    pub recorded: bool,
+    /// The stop that stands: the caller's own, or the one that came first.
+    pub standing: crate::journal::Cancellation,
 }
 
 impl RunStatus {
@@ -1458,6 +1524,7 @@ pub struct Runtime {
     #[cfg(feature = "manifest")]
     checkers: crate::content::Checkers,
     /// Where live model output is forwarded, when anything listens.
+    #[cfg(feature = "manifest")]
     streams: Option<Arc<dyn RunStreamObserver>>,
     /// How this plane attributes its metrics.
     meter: super::metrics::Meter,
@@ -1467,6 +1534,9 @@ pub struct Runtime {
     /// that counts them. `None` when no grant declares one.
     #[cfg(feature = "manifest")]
     rates: Option<Arc<super::ctx::Rates>>,
+    /// Which agent an event starts when nobody waits for it.
+    #[cfg(feature = "manifest")]
+    triggers: Vec<Started>,
     quota: crate::quota::TenantQuota,
     budget: Budget,
     /// Whether every plan this runtime admits must carry a verifier.
@@ -1492,7 +1562,7 @@ pub struct Runtime {
     #[cfg(feature = "keyring")]
     keyring: Option<Arc<dyn crate::keyring::KeyRing>>,
     batches: Option<Arc<dyn crate::batch::BatchStore>>,
-    policy: Option<Arc<dyn crate::core::PolicyEngine>>,
+    policy: Option<super::guard::PolicyGuard>,
     identity: Option<crate::core::Delegation>,
     replanner: Option<Arc<dyn crate::plan::Replanner>>,
     calendar: Arc<dyn Calendar>,
@@ -1676,6 +1746,7 @@ impl Runtime {
             egress: None,
             #[cfg(feature = "manifest")]
             checkers: crate::content::Checkers::default(),
+            #[cfg(feature = "manifest")]
             streams: None,
             tenant: crate::core::TenantId::default(),
             batches: None,
@@ -1687,6 +1758,10 @@ impl Runtime {
             toolbox: None,
             #[cfg(feature = "manifest")]
             tool_servers: Vec::new(),
+            #[cfg(feature = "manifest")]
+            tool_listings: BTreeMap::new(),
+            #[cfg(feature = "manifest")]
+            never_dispatches: false,
             #[cfg(feature = "manifest")]
             agents: Vec::new(),
             #[cfg(feature = "manifest")]
@@ -1961,9 +2036,15 @@ impl Runtime {
     ///   request is recorded and not driven, and the plane that holds the run's
     ///   agent observes it on its next resume.
     ///
-    /// Returns whether *this* call recorded the request. A second caller gets
-    /// `false`: the first asker stays on the record, because "who intervened"
-    /// must not be rewritten by a retry.
+    /// A run this one commissioned that has not ended is stopped with it, so
+    /// stopping a parent leaves nothing working on its behalf.
+    ///
+    /// The finished work is undone. [`request_keep`](Self::request_keep) stops
+    /// the run and leaves it standing.
+    ///
+    /// The first asker stays on the record, because "who intervened" must not
+    /// be rewritten by a retry: a second caller is answered with the stop that
+    /// stands — whose it is, and whether it keeps or undoes.
     ///
     /// # Errors
     ///
@@ -1977,10 +2058,57 @@ impl Runtime {
         run: RunId,
         actor: &crate::core::Operator,
         reason: &str,
-    ) -> Result<bool, RuntimeError> {
+    ) -> Result<StopReceipt, RuntimeError> {
+        self.request_stop(
+            run,
+            crate::journal::Cancellation {
+                actor: actor.clone(),
+                reason: reason.to_owned(),
+                mode: crate::core::StopMode::Undo,
+            },
+        )
+        .await
+    }
+
+    /// Stop a run and keep the work it finished.
+    ///
+    /// [`request_cancel`](Self::request_cancel) in every respect but one: no
+    /// further call is sent and **nothing is reversed**. The run ends as
+    /// [`Cancelled`](RunStatus::Cancelled) where it stands, and
+    /// [`standing_effects`](crate::journal::standing_effects) lists what it
+    /// left behind.
+    ///
+    /// Doubt is not kept. A run holding a call whose outcome is unknown, or a
+    /// group only some of whose members landed, is quarantined instead.
+    ///
+    /// # Errors
+    ///
+    /// As [`request_cancel`](Self::request_cancel).
+    pub async fn request_keep(
+        &self,
+        run: RunId,
+        actor: &crate::core::Operator,
+        reason: &str,
+    ) -> Result<StopReceipt, RuntimeError> {
+        self.request_stop(
+            run,
+            crate::journal::Cancellation {
+                actor: actor.clone(),
+                reason: reason.to_owned(),
+                mode: crate::core::StopMode::Keep,
+            },
+        )
+        .await
+    }
+
+    async fn request_stop(
+        &self,
+        run: RunId,
+        stop: crate::journal::Cancellation,
+    ) -> Result<StopReceipt, RuntimeError> {
         // An intervention with no stated reason documents nobody's judgement,
         // and it is the one field of the record the requester writes.
-        if reason.trim().is_empty() {
+        if stop.reason.trim().is_empty() {
             return Err(RuntimeError::PlanContract(
                 "stopping a run needs a reason — what the person stopping it saw".to_owned(),
             ));
@@ -2025,8 +2153,11 @@ impl Runtime {
         // rather than an error, so a second asker is told the intervention of
         // record is somebody else's.
         if let Some(status) = resume_is_closed(&records) {
-            if self.cancellation(run).await?.is_some() {
-                return Ok(false);
+            if let Some(standing) = self.cancellation(run).await? {
+                return Ok(StopReceipt {
+                    recorded: false,
+                    standing,
+                });
             }
             return Err(RuntimeError::AlreadyConcluded {
                 run: run.to_string(),
@@ -2037,9 +2168,18 @@ impl Runtime {
 
         let fresh = self
             .store
-            .request_cancel(run, actor, reason)
+            .request_cancel(run, &stop)
             .await
             .map_err(RuntimeError::from_store)?;
+        let standing = if fresh {
+            stop
+        } else {
+            self.cancellation(run).await?.unwrap_or(stop)
+        };
+
+        // Before the run itself is driven: a run waiting on one it commissioned
+        // reads its own stop only once that one answers.
+        self.stop_commissions(run, &standing).await?;
 
         // Drive it. A suspended run has no thread to notice anything, so an
         // operator's stop would sit unobserved until the deadline swept it —
@@ -2064,19 +2204,24 @@ impl Runtime {
         // operator's terminal, a library plane — records the request and
         // leaves the driving to the plane that does: that plane's next resume
         // finds the request standing.
-        if fresh {
-            match self.replay(run, Mode::Resume).await {
-                Ok(_)
-                | Err(
-                    RuntimeError::LeaseHeld { .. }
-                    | RuntimeError::NoProvider { .. }
-                    | RuntimeError::NoCaseStore { .. }
-                    | RuntimeError::PayloadsSealed { .. },
-                ) => {}
-                Err(e) => return Err(e),
-            }
+        //
+        // Asked again by a second caller too: the first drive may have met a
+        // store that did not answer, and a stop somebody repeats is a stop
+        // that has not happened yet.
+        match self.replay(run, Mode::Resume).await {
+            Ok(_)
+            | Err(
+                RuntimeError::LeaseHeld { .. }
+                | RuntimeError::NoProvider { .. }
+                | RuntimeError::NoCaseStore { .. }
+                | RuntimeError::PayloadsSealed { .. },
+            ) => {}
+            Err(e) => return Err(e),
         }
-        Ok(fresh)
+        Ok(StopReceipt {
+            recorded: fresh,
+            standing,
+        })
     }
 
     /// Answer a quarantine, and let the runtime decide the run again.
@@ -3131,7 +3276,7 @@ impl Runtime {
     /// a hole, and the HTTP surface refuses to start without one.
     #[must_use]
     pub fn policy(&self) -> Option<&Arc<dyn crate::core::PolicyEngine>> {
-        self.policy.as_ref()
+        self.policy.as_ref().map(super::guard::PolicyGuard::engine)
     }
 
     /// Which tenant this plane runs as.
@@ -3148,10 +3293,14 @@ impl Runtime {
     /// surface adds the one the build cannot know about — a caller acting
     /// under no chain on a plane that has one — so every surface that admits
     /// work for a stranger asks this before it starts.
-    #[cfg(any(feature = "a2a-server", feature = "mcp-server"))]
+    #[cfg(any(
+        feature = "ag-ui",
+        feature = "mcp-server",
+        all(feature = "http", feature = "push")
+    ))]
     pub(crate) fn served_policy_problems(&self) -> Vec<String> {
         match (&self.policy, &self.identity) {
-            (Some(engine), Some(_)) => runtime_policy_problems(engine.as_ref(), None),
+            (Some(guard), Some(_)) => runtime_policy_problems(guard.engine().as_ref(), None),
             _ => Vec::new(),
         }
     }
@@ -3427,6 +3576,21 @@ impl Runtime {
         _payload: &serde_json::Value,
     ) -> Option<crate::core::ContentVerdict> {
         None
+    }
+
+    /// Whether the agent answering `capability` declares a conversation.
+    #[cfg(feature = "manifest")]
+    fn converses(&self, capability: &str) -> bool {
+        self.resolve(capability)
+            .ok()
+            .and_then(|skill| self.governing(skill.as_ref()))
+            .is_some_and(|m| m.spec.conversation.is_some())
+    }
+
+    #[cfg(not(feature = "manifest"))]
+    #[allow(clippy::unused_self)]
+    const fn converses(&self, _capability: &str) -> bool {
+        false
     }
 
     /// The declaration governing a skill, if its agent has one.
@@ -4534,7 +4698,6 @@ impl Runtime {
         self.cases.as_ref().map(|cases| CaseContext {
             cases: Arc::clone(cases),
             tasks: self.tasks.clone(),
-            events: self.events.clone(),
             calendar: Arc::clone(&self.calendar),
             case_id,
             correlation,
@@ -4772,7 +4935,7 @@ impl Runtime {
         // widened vocabulary creates for free unless the permit is the arm that
         // has to be named.
         let principal = request.principal.clone();
-        let decision = super::guard::evaluate(engine, request).await;
+        let decision = engine.evaluate(request).await;
         let malformed = decision.is_malformed();
         let Some(reason) = decision.reason().map(ToOwned::to_owned) else {
             return Ok(());
@@ -4801,6 +4964,7 @@ impl Runtime {
     /// Its own function because the label matters: journaled rather than
     /// recomputed, so a replay reaches the same verdict at every taint gate as
     /// the run it reproduces.
+    #[allow(clippy::too_many_arguments)]
     fn admission(
         &self,
         capability: &str,
@@ -4809,6 +4973,7 @@ impl Runtime {
         idempotency_key: Option<String>,
         admitted_by: Option<String>,
         acting_as: &Acting,
+        conversation: Option<String>,
     ) -> RecordKind {
         RecordKind::RunAdmitted {
             capability: capability.to_owned(),
@@ -4819,7 +4984,7 @@ impl Runtime {
                 .field_labels()
                 .map(|(path, label)| (path.to_owned(), label.clone()))
                 .collect(),
-            policy_bundle: self.policy.as_ref().map(|p| Box::new(p.bundle())),
+            policy_bundle: self.policy.as_ref().map(|p| Box::new(p.engine().bundle())),
             canon: crate::core::canon::VERSION,
             idempotency_key,
             admitted_by,
@@ -4829,6 +4994,7 @@ impl Runtime {
                 Acting::PlaneDelegate(_) => true,
                 Acting::Caller(_) | Acting::Nobody => false,
             },
+            conversation,
         }
     }
 
@@ -4995,8 +5161,17 @@ impl Runtime {
             admitted_by,
             expected_declaration: _,
             subjects,
+            conversing,
         } = terms;
         let chain = acting_as.resolve(self.identity.as_ref());
+        let conversation = conversing.filter(|_| self.converses(agent));
+        if conversation.is_some() && admitted_by.is_none() {
+            return Err(RuntimeError::PlanContract(
+                "a conversation is continued only by the caller who started it, and this run \
+                 names none — add `RunTerms::admitted_by`"
+                    .into(),
+            ));
+        }
         let mut records = vec![
             Append::new(
                 run,
@@ -5007,6 +5182,7 @@ impl Runtime {
                     idempotency_key,
                     admitted_by,
                     &acting_as,
+                    conversation,
                 ),
             ),
             // From here the plan is an authorization graph: compiled from
@@ -5060,12 +5236,11 @@ impl Runtime {
                     .await
                     .map_err(RuntimeError::from_store)?;
                 let case_id = correlation.case_id();
-                // The case's own keys, not the ones this message carried. A run
-                // that *joined* an existing case may have been admitted with one
-                // key while the case holds three, and a binding naming any of
-                // them must resolve — which is the difference between "the keys
-                // in this request" and "the business facts this matter is
-                // identified by".
+                // The case's own keys as the binding left them, those it just
+                // learned included, not only the ones this message carried. A
+                // run that *joined* a case may have been admitted with one key
+                // while the case holds three, and a binding naming any of them
+                // must resolve.
                 let bound_keys = case_correlation(cases.as_ref(), case_id, &keys).await?;
                 // Stamp the case on the records already queued as well: every
                 // record of a case-bound run carries its case, which is what
@@ -5087,7 +5262,6 @@ impl Runtime {
                 Some(CaseContext {
                     cases: Arc::clone(cases),
                     tasks: self.tasks.clone(),
-                    events: self.events.clone(),
                     calendar: Arc::clone(&self.calendar),
                     case_id,
                     correlation: bound_keys,
@@ -5123,7 +5297,6 @@ impl Runtime {
                 Some(CaseContext {
                     cases: Arc::clone(cases),
                     tasks: self.tasks.clone(),
-                    events: self.events.clone(),
                     calendar: Arc::clone(&self.calendar),
                     case_id,
                     correlation: existing.correlation,
@@ -5381,7 +5554,7 @@ impl Runtime {
             .ok_or_else(|| {
                 RuntimeError::PlanContract("journal has no RunAdmitted record".into())
             })?;
-        let configured = self.policy.as_ref().map(|policy| policy.bundle());
+        let configured = self.policy.as_ref().map(|p| p.engine().bundle());
         if recorded != configured {
             return Ok(Some(RuntimeError::PolicyBundleChanged {
                 recorded: recorded.as_ref().map(PolicyBundleIdentity::digest),
@@ -5475,22 +5648,12 @@ impl Runtime {
     /// * [`Mode::Resume`] recovers a crashed run: history is replayed, then
     ///   execution continues live from wherever the record ends.
     ///
-    /// Either way no external effect is performed for anything already in the
-    /// journal. That is the whole point — a resumed run does not re-issue the
-    /// invoice it already issued.
+    /// Both modes reuse completed results. An announcement with no recorded
+    /// outcome requires a recovery decision before live execution can continue.
     pub async fn replay(&self, run: RunId, mode: Mode) -> Result<RunOutcome, RuntimeError> {
         let mode = Pass::from(mode);
-        // ── Ownership before observation ───────────────────────────────────
-        //
-        // Resume writes, so it takes the lease *before* it reads. The old
-        // order — snapshot the records, then acquire — left a window in which
-        // a live owner could append past the snapshot; the resume then
-        // replayed a prefix of the true history and continued live from a
-        // frontier that was not the frontier, re-deriving keys the owner had
-        // already written. Claiming first means the snapshot below is taken
-        // under this instance's own fence. Strict verifies and never writes,
-        // so it needs no lease — and must not take one, or every regression
-        // check would fence a run somebody may be legitimately running.
+        // Acquire the lease before reading so a previous owner cannot extend
+        // the history after our snapshot. Strict replay must not fence a writer.
         let lease = if mode == Pass::Resume {
             Some(
                 self.store
@@ -5506,21 +5669,13 @@ impl Runtime {
             .await
     }
 
-    /// Replay a recorded run strictly and say what it found.
+    /// Compare a recorded run with the current build without taking a lease,
+    /// writing records or dispatching effects.
     ///
-    /// [`replay`](Self::replay) with [`Mode::Strict`], answered as a
-    /// [`Verdict`](super::Verdict) rather than a status: *verified* when every
-    /// recorded effect was asked for again and replay reproduced the recorded
-    /// ending and returned output, whatever that ending was; *diverged* at the first effect this
-    /// build asked for differently; *cannot replay* when the run cannot be
-    /// re-derived here, for a reason that is not the declaration. Both
-    /// revisions are named on every answer — the one the run was admitted
-    /// under and the one this plane holds by that name.
-    ///
-    /// Writes nothing, takes no lease and dispatches nothing, as a strict
-    /// replay never does. It is the question an author asks of an edited
-    /// manifest: replayed under the edit, this run's history either reaches
-    /// nothing it changed or names the first effect it did.
+    /// The [`Verdict`](super::Verdict) identifies the recorded and candidate
+    /// revisions. Verification checks the effects, ending and returned output.
+    /// A mismatch reports divergence. Missing prerequisites can instead make
+    /// the run impossible to replay here.
     ///
     /// # Errors
     ///
@@ -5878,10 +6033,22 @@ impl Runtime {
 
         // A resume executes the run, so it registers it first: what it adds is
         // whatever an admission that failed or died partway never wrote.
-        if mode == Pass::Resume {
-            self.register(run, recorded_case_id(records))
-                .await
-                .map_err(RuntimeError::from_store)?;
+        // A matter settled before that write takes no run, on any later pass
+        // either, so the refusal is a quarantine like the one above.
+        if mode == Pass::Resume
+            && let Err(refusal) = self.register(run, recorded_case_id(records)).await
+        {
+            let settled = matches!(
+                refusal,
+                crate::core::StoreError::CaseClosed { .. }
+                    | crate::core::StoreError::CaseErased { .. }
+            );
+            let refusal = RuntimeError::from_store(refusal);
+            if !settled {
+                return Err(refusal);
+            }
+            let lease = lease.expect("resume holds a lease");
+            return self.quarantine_refused(run, records, lease, &refusal).await;
         }
 
         *dispatched = true;
@@ -6136,38 +6303,26 @@ impl Runtime {
                     .await
                     .map_err(RuntimeError::from_store)?
             {
-                let status = RunStatus::Cancelled {
-                    actor: c.actor.clone(),
-                    reason: c.reason.clone(),
-                };
+                let keep = c.mode == crate::core::StopMode::Keep;
                 // Journaled *before* unwinding, so the reason the run stopped is
                 // in the chain even if compensation then fails and quarantines
                 // it. An operator reading a half-unwound run must be able to see
                 // that somebody asked for this.
-                self.store
-                    .append(
-                        epoch,
-                        vec![stamp(Append::new(
-                            run,
-                            RecordKind::RunCancelled {
-                                actor: c.actor,
-                                reason: c.reason,
-                            },
-                        ))],
-                    )
-                    .await
-                    .map_err(RuntimeError::from_store)?;
+                self.record_stop(run, epoch, &stamp, &c).await?;
+                let status = RunStatus::from(c);
                 // A step that paused with its group open holds work only that
                 // step can take back: its reversals are built from the members'
                 // outputs as the step runs. Re-run it once to abandon the group
                 // — members read back, the pause aborts instead of waiting —
-                // and only then unwind the steps before it.
+                // and only then unwind the steps before it. A stop that keeps
+                // the run's work reverses nothing, this group included.
                 let abandon: Vec<StepId> = ready
                     .iter()
                     .copied()
+                    .filter(|_| !keep)
                     .filter(|&s| {
                         recorded_groups.iter().any(|((step, phase, _), g)| {
-                            *step == s && *phase == Phase::Forward && g.opened > g.settled
+                            *step == s && *phase == Phase::Forward && g.opened > g.settled.len()
                         })
                     })
                     .collect();
@@ -6630,7 +6785,7 @@ impl Runtime {
                             .recorded_groups
                             .iter()
                             .filter(|((s, p, _), _)| *s == step && *p == Phase::Forward)
-                            .map(|((_, _, name), n)| (name.clone(), *n))
+                            .map(|((_, _, name), n)| (name.clone(), n.clone()))
                             .collect(),
                         abandoning: batch.abandoning,
                     },
@@ -7017,6 +7172,11 @@ impl Runtime {
     ) -> Result<RunOutcome, RuntimeError> {
         let (run, epoch, writing, ir) = (cx.run, cx.epoch, cx.writing, cx.ir);
         let output = run_output(ir, outputs);
+        let status = if writing {
+            self.answer_stop(&cx, status).await?
+        } else {
+            status
+        };
         // Cloned before `maybe_unwind` consumes `cx`; read *after* it, because an
         // item's cost is what the whole attempt consumed, compensation included.
         let ledger = cx.ledger.clone();
@@ -7083,6 +7243,188 @@ impl Runtime {
         .await
     }
 
+    /// Settle what a stop decides before anything is unwound.
+    ///
+    /// A step that failed while a stop stood ends as the stop: its failure may
+    /// be the stop itself — a consulted run that was stopped gives no answer —
+    /// and unwinding it as a failure would reverse work somebody asked to keep.
+    ///
+    /// Every run this one commissioned is stopped too, under the same mode. A
+    /// run about to be undone waits for them to rest first, so nothing is
+    /// reversed under a run that is still building on it.
+    async fn answer_stop(
+        &self,
+        cx: &Unwind<'_>,
+        status: RunStatus,
+    ) -> Result<RunStatus, RuntimeError> {
+        let stop = match status {
+            RunStatus::Failed(_) => match self.cancellation(cx.run).await? {
+                Some(stop) => {
+                    self.record_stop(cx.run, cx.epoch, cx.stamp, &stop).await?;
+                    stop
+                }
+                None => return Ok(status),
+            },
+            RunStatus::Cancelled {
+                actor,
+                reason,
+                mode,
+            } => crate::journal::Cancellation {
+                actor,
+                reason,
+                mode,
+            },
+            other => return Ok(other),
+        };
+        let children = self.stop_commissions(cx.run, &stop).await?;
+        if stop.mode == crate::core::StopMode::Undo {
+            for child in children {
+                // A child this plane cannot drive has the stop standing against
+                // it: whoever drives it next sends nothing more.
+                match Box::pin(self.settled(child)).await {
+                    Err(e @ RuntimeError::Store(_)) => return Err(e),
+                    Err(e) => {
+                        tracing::warn!(run = %child, error = %e, "a commissioned run could not be settled");
+                    }
+                    Ok(_) => {}
+                }
+            }
+        }
+        Ok(RunStatus::from(stop))
+    }
+
+    /// Put a stop on the chain, once.
+    async fn record_stop(
+        &self,
+        run: RunId,
+        epoch: u64,
+        stamp: &(dyn Fn(Append) -> Append + Send + Sync),
+        stop: &crate::journal::Cancellation,
+    ) -> Result<(), RuntimeError> {
+        let records = self
+            .store
+            .read(run, 1)
+            .await
+            .map_err(RuntimeError::from_store)?;
+        if recorded_cancellation(&records).is_some() {
+            return Ok(());
+        }
+        self.store
+            .append(
+                epoch,
+                vec![stamp(Append::new(
+                    run,
+                    RecordKind::RunCancelled {
+                        actor: stop.actor.clone(),
+                        reason: stop.reason.clone(),
+                        mode: stop.mode,
+                    },
+                ))],
+            )
+            .await
+            .map_err(RuntimeError::from_store)?;
+        Ok(())
+    }
+
+    /// Ask every run `parent` commissioned that has not ended to stop too, and
+    /// answer which those are.
+    ///
+    /// Read from the parent's journal, so it reaches a commission nobody
+    /// awaited and one another instance is executing. A start whose answer was
+    /// lost in a crash is found by the key it was admitted under. Each request
+    /// is idempotent, so a crash between two of them repeats safely.
+    fn stop_commissions<'a>(
+        &'a self,
+        parent: RunId,
+        stop: &'a crate::journal::Cancellation,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Vec<RunId>, RuntimeError>> + Send + 'a>> {
+        Box::pin(async move {
+            let records = self
+                .store
+                .read(parent, 1)
+                .await
+                .map_err(RuntimeError::from_store)?;
+            let (mut runs, unanswered) = commissioned(&records);
+            for dispatch in unanswered {
+                if let Some(run) = self
+                    .holder_of(&super::ctx::commission_key(parent, dispatch))
+                    .await?
+                {
+                    runs.insert(run);
+                }
+            }
+            let stop = crate::journal::Cancellation {
+                reason: format!(
+                    "{parent}, which commissioned this run, was stopped: {}",
+                    stop.reason
+                ),
+                ..stop.clone()
+            };
+            let mut reached = Vec::new();
+            for run in runs {
+                let records = self
+                    .store
+                    .read(run, 1)
+                    .await
+                    .map_err(RuntimeError::from_store)?;
+                if records.is_empty()
+                    || recorded_conclusion(&records).is_some_and(|o| outcome_ends_task(&o))
+                {
+                    continue;
+                }
+                match self.request_stop(run, stop.clone()).await {
+                    Ok(_) => reached.push(run),
+                    // It ended between the read and the request.
+                    Err(
+                        RuntimeError::AlreadyConcluded { .. } | RuntimeError::CannotUnwind { .. },
+                    ) => {}
+                    Err(e @ RuntimeError::Store(_)) => return Err(e),
+                    // The request stands and could not be driven from here.
+                    Err(e) => {
+                        tracing::warn!(%run, error = %e, "a commissioned run was asked to stop and could not be driven");
+                        reached.push(run);
+                    }
+                }
+            }
+            Ok(reached)
+        })
+    }
+
+    /// End a stopped run where it stands, or quarantine it.
+    ///
+    /// Nothing is sent and nothing is reversed. What cannot be called finished
+    /// work is not kept: a call whose outcome is unknown, a group whose members
+    /// were promised together, and a run already partly unwound.
+    async fn keep(&self, run: RunId, status: RunStatus) -> Result<RunStatus, RuntimeError> {
+        let records = self
+            .store
+            .read(run, 1)
+            .await
+            .map_err(RuntimeError::from_store)?;
+        let refused = if let Some(doubt) = crate::journal::undecided_effects(&records).first() {
+            Some(format!(
+                "step {} holds a mutating effect whose outcome is unknown, so there is no \
+                 finished work to keep there — reconcile it and reopen the run, or abandon it",
+                doubt.step
+            ))
+        } else if let Some((step, name)) = open_group(&records) {
+            Some(format!(
+                "step {step} holds group '{name}' open: its members were promised together and \
+                 only some landed, so they are not finished work to keep — abandon the run to \
+                 leave them standing"
+            ))
+        } else if records.iter().any(|r| !r.body.phase.is_forward()) {
+            Some(
+                "the run was already being unwound when it was stopped, so keeping its work would \
+                 keep part of it — abandon the run to leave the rest standing"
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        Ok(refused.map_or(status, RunStatus::Quarantined))
+    }
+
     /// Undo the completed steps, if the way the run stopped calls for it.
     ///
     /// # When a run does *not* unwind
@@ -7136,11 +7478,13 @@ impl Runtime {
         cursor: &mut ReplayCursor,
     ) -> Result<RunStatus, RuntimeError> {
         match status {
-            // A cancelled run unwinds exactly as a failed one does. Stopping a
-            // run that has already moved money and leaving the movement in
-            // place is not stopping it — and the operator who asked is entitled
-            // to assume "stop" means the world is put back, not that the
-            // process merely exited.
+            // Somebody chose to keep the finished work, and said so by name.
+            RunStatus::Cancelled {
+                mode: crate::core::StopMode::Keep,
+                ..
+            } => return self.keep(cx.run, status).await,
+            // A run stopped with `Undo` unwinds exactly as a failed one does:
+            // the world is put back, the process has not merely exited.
             //
             // **Exhausted is deliberately not here.** Exhaustion is a pause,
             // not a fault: the run did what it was told, and what it was told
@@ -7205,10 +7549,10 @@ impl Runtime {
                     recorded_groups
                         .iter()
                         .filter(|((s, p, _), _)| *s == step && *p == Phase::Compensating)
-                        .map(|((_, _, name), n)| (name.clone(), *n))
+                        .map(|((_, _, name), n)| (name.clone(), n.clone()))
                         .collect(),
                 )
-                .await;
+                .await?;
 
             // A compensation may legitimately need to wait — a refund that needs
             // four eyes is still a refund. Suspension is not failure: the run is
@@ -7223,7 +7567,7 @@ impl Runtime {
             }
 
             let outcome = match &result {
-                Ok(()) => "compensated".to_owned(),
+                Ok(()) => crate::journal::COMPENSATED.to_owned(),
                 Err(e) => e.to_string(),
             };
 
@@ -7236,23 +7580,8 @@ impl Runtime {
                 self.meter.count(metrics::COMPENSATIONS, "done");
             }
             if cx.writing && !already_undone.contains(&step) {
-                self.store
-                    .append(
-                        cx.epoch,
-                        vec![(cx.stamp)(
-                            Append::new(
-                                cx.run,
-                                RecordKind::StepCompensated {
-                                    compensation: declared,
-                                    outcome: outcome.clone(),
-                                },
-                            )
-                            .step(step)
-                            .phase(Phase::Compensating),
-                        )],
-                    )
-                    .await
-                    .map_err(RuntimeError::from_store)?;
+                self.record_compensated(&cx, step, declared, &outcome)
+                    .await?;
             }
 
             if let Err(fault) = &result {
@@ -7278,6 +7607,29 @@ impl Runtime {
         Ok(status)
     }
 
+    async fn record_compensated(
+        &self,
+        cx: &Unwind<'_>,
+        step: StepId,
+        compensation: crate::core::Compensation,
+        outcome: &str,
+    ) -> Result<(), RuntimeError> {
+        let record = Append::new(
+            cx.run,
+            RecordKind::StepCompensated {
+                compensation,
+                outcome: outcome.to_owned(),
+            },
+        )
+        .step(step)
+        .phase(Phase::Compensating);
+        self.store
+            .append(cx.epoch, vec![(cx.stamp)(record)])
+            .await
+            .map_err(RuntimeError::from_store)?;
+        Ok(())
+    }
+
     /// Whether `run`'s journal holds a landed mutation no compensation undid.
     ///
     /// The attention roll-up's question about a failed run: `failed` alone may
@@ -7295,21 +7647,8 @@ impl Runtime {
     /// same thing on replay, and nothing has to be threaded through the executor
     /// to keep a parallel copy honest.
     ///
-    /// **A mutating effect that provably did not happen does not mark its
-    /// step.** The announcement alone is not the evidence: an effect whose
-    /// terminal record classifies it `DidNotHappen` — a peer that refused
-    /// before acting, a call that never left — changed nothing, and
-    /// compensating it is a refund for money nobody took. Everything else
-    /// counts, and the defaults lean that way: an announcement with no
-    /// terminal record is an orphan and therefore in doubt, and each new
-    /// attempt starts from doubt again, so a retry that lands after a refusal
-    /// is still evidence the step touched the world.
-    ///
-    /// **Nor does a member of a group that settled `Aborted`.** That settlement
-    /// is written only once every landed member was reversed, so the group's
-    /// effects — members and reversals alike — left nothing standing, and
-    /// counting them marked a cleanly aborted step as mutated: a quarantine for
-    /// a step declaring no compensation, a second undo for one that did.
+    /// A step counts as having changed something when one of its mutating
+    /// effects may have landed — see `journal::touches`.
     ///
     /// What this does **not** establish is that a `DidNotHappen` classification
     /// is true — that is the driver's claim, and a driver that mislabels a
@@ -7321,63 +7660,24 @@ impl Runtime {
             .await
             .map_err(RuntimeError::from_store)?;
 
-        // Per mutating forward effect: the step it belongs to, and whether the
-        // record leaves it capable of having touched the world.
-        let mut touching: BTreeMap<crate::core::EffectKey, (StepId, bool)> = BTreeMap::new();
-        // The mutating effects of the group each step has open. A step holds
-        // at most one open group, so the step is the key.
-        let mut grouped: BTreeMap<StepId, Vec<crate::core::EffectKey>> = BTreeMap::new();
-        let mut undone = BTreeSet::new();
         let mut failed = BTreeSet::new();
         for r in &records {
-            let Some(step) = r.body.step else { continue };
-            let key = r.effect_key();
-            match r.kind() {
-                RecordKind::StepFinished { outcome } if r.body.phase.is_forward() => {
-                    if outcome == RunStatus::Succeeded.as_str() {
-                        failed.remove(&step);
-                    } else {
-                        failed.insert(step);
-                    }
+            if let (Some(step), RecordKind::StepFinished { outcome }) = (r.body.step, r.kind())
+                && r.body.phase.is_forward()
+            {
+                if outcome == RunStatus::Succeeded.as_str() {
+                    failed.remove(&step);
+                } else {
+                    failed.insert(step);
                 }
-                RecordKind::EffectStarted { mutates: true, .. } if r.body.phase.is_forward() => {
-                    if let Some(key) = key {
-                        // A fresh attempt is undecided until its own terminal
-                        // record says otherwise, so it supersedes whatever the
-                        // previous attempt concluded.
-                        touching.insert(key, (step, true));
-                        if let Some(members) = grouped.get_mut(&step) {
-                            members.push(key);
-                        }
-                    }
-                }
-                RecordKind::GroupOpened { .. } if r.body.phase.is_forward() => {
-                    grouped.insert(step, Vec::new());
-                }
-                RecordKind::GroupSettled { outcome, .. } if r.body.phase.is_forward() => {
-                    let members = grouped.remove(&step).unwrap_or_default();
-                    if *outcome == crate::core::GroupOutcome::Aborted {
-                        for member in members {
-                            touching.remove(&member);
-                        }
-                    }
-                }
-                RecordKind::EffectFailed { disposition, .. }
-                | RecordKind::EffectReconciled { disposition, .. } => {
-                    if let Some(entry) = key.and_then(|k| touching.get_mut(&k)) {
-                        entry.1 = *disposition != crate::core::Disposition::DidNotHappen;
-                    }
-                }
-                RecordKind::StepCompensated { .. } => {
-                    undone.insert(step);
-                }
-                _ => {}
             }
         }
-        let mutated = touching
+        let mutated = crate::journal::touches(&records)
             .into_values()
-            .filter_map(|(step, touched)| touched.then_some(step))
+            .filter(crate::journal::Touch::may_have_landed)
+            .map(|t| t.step)
             .collect();
+        let undone = crate::journal::undone_steps(&records);
         Ok(UnwindEvidence {
             mutated,
             started: started_skills(&records),
@@ -7417,6 +7717,7 @@ impl Runtime {
             mode,
             case,
             timers: self.timers.clone(),
+            events: self.events.clone(),
             blobs: self.blobs.clone(),
             memories: self.memories.clone(),
             semantic: self.semantic.clone(),
@@ -7429,6 +7730,7 @@ impl Runtime {
             egress: self.egress.clone(),
             #[cfg(feature = "manifest")]
             checkers: self.checkers.clone(),
+            #[cfg(feature = "manifest")]
             streams: self.streams.clone(),
             #[cfg(feature = "manifest")]
             rates: self.rates.clone(),
@@ -7465,7 +7767,7 @@ impl Runtime {
         outputs: &BTreeMap<StepId, Tainted<Value>>,
         cursor: &mut ReplayCursor,
         recorded_groups: BTreeMap<String, super::ctx::RecordedGroup>,
-    ) -> Result<(), crate::core::SkillError> {
+    ) -> Result<Result<(), crate::core::SkillError>, RuntimeError> {
         // A step with no recorded output still gets compensated: the absence of
         // a result says nothing about whether it changed anything, and the
         // compensation is what knows.
@@ -7495,6 +7797,12 @@ impl Runtime {
         );
 
         let result = skill.compensate(&mut ctx, &output).await;
+        // An undo the plane could not announce is not an undo that failed.
+        if let Some(detail) = ctx.outage() {
+            return Err(RuntimeError::Store(crate::core::StoreError::Backend(
+                detail.to_owned(),
+            )));
+        }
         let result = moved_blob_wins(&ctx, result);
         let mut slice = ctx.into_cursor();
         if let Err(crate::core::SkillError::Step(error)) = &result
@@ -7504,7 +7812,7 @@ impl Runtime {
             slice.note_divergence(divergence);
         }
         cursor.restore(step, Phase::Compensating, slice);
-        result
+        Ok(result)
     }
 
     /// What the unwind walks, gated — or the quarantine that replaces it.
@@ -7815,6 +8123,14 @@ impl Runtime {
             Err(e) => Err(crate::core::SkillError::Step(e)),
         };
         let result = settle_abandoned_group(&mut cx, result).await;
+        let result = found_stop_wins(&cx, result);
+        // Before the step is given an ending: this one is the plane's, so the
+        // pass stops where a crash would and the next resume picks it up.
+        if let Some(detail) = cx.outage() {
+            return Err(RuntimeError::Store(crate::core::StoreError::Backend(
+                detail.to_owned(),
+            )));
+        }
         let result = moved_blob_wins(&cx, result);
         let wrote = cx.wrote_records();
         let mut cursor = cx.into_cursor();
@@ -7890,6 +8206,77 @@ impl Runtime {
         ))
     }
 
+    /// Write how the pass ended, and answer the chain's new head.
+    async fn append_conclusion(
+        &self,
+        run: RunId,
+        epoch: u64,
+        status: &RunStatus,
+        output: Option<&Tainted<Value>>,
+        case: Option<crate::core::CaseId>,
+        live_spend: Spend,
+    ) -> Result<Digest, RuntimeError> {
+        // The conclusion goes *in* the chain — before the chain is closed
+        // over it, where the conclusion is one that closes it. Two things
+        // follow, and both were missing while the outcome lived only in a
+        // side table: tamper detection covers how the run ended, and a
+        // resumed run can read that fact from the same history it verifies
+        // rather than inferring it from the last step that happened to
+        // finish. The stores also derive the outcome index from this
+        // record, last conclusion wins — which is what keeps a
+        // failed-then-resumed-then-succeeded run from being listed as
+        // failed forever.
+        let before = self
+            .store
+            .head(run)
+            .await
+            .map_err(RuntimeError::from_store)?;
+        // A resume that did nothing new reaches the same open conclusion
+        // the record already carries, and appending it again would grow
+        // the journal by one identical conclusion per resume. The chain's
+        // own last record is the authority: only when it already *is*
+        // this conclusion is the append skipped. A resume that worked and then concluded the same way
+        // has its work between the two conclusions, so both are kept.
+        // Scoped to open conclusions, because a sealing one is
+        // unreachable twice: the seal refuses further appends and a
+        // sealed run's replay is a no-op long before here.
+        let repeated = !status.seals()
+            && self
+                .last_is_conclusion(run, before.seq, status, output)
+                .await?;
+        if repeated {
+            Ok(before.hash)
+        } else {
+            let baseline = output.map_or(RecordedOutput::Absent, |v| {
+                RecordedOutput::Returned(v.peek().clone())
+            });
+            let mut sealed = Append::new(
+                run,
+                RecordKind::RunConcluded {
+                    output: Some(baseline),
+                    outcome: status.as_str().to_owned(),
+                    reason: status.own_account().map(std::borrow::Cow::into_owned),
+                    exhaustion: match status {
+                        RunStatus::Exhausted(limit) => Some(limit.clone()),
+                        _ => None,
+                    },
+                    live_spend,
+                    chain_head: before.hash,
+                },
+            );
+            if let Some(c) = case {
+                sealed = sealed.case(c);
+            }
+            let concluded = self
+                .store
+                .append(epoch, vec![sealed])
+                .await
+                .map_err(RuntimeError::from_store)?;
+
+            Ok(concluded.last().map_or(before.hash, |r| r.hash))
+        }
+    }
+
     /// Seal the run and report.
     /// Eight arguments, and each is a distinct fact about how the run ended
     /// that the caller already holds. Bundling them into a struct would move the
@@ -7923,65 +8310,8 @@ impl Runtime {
         // A suspended run is not sealed: its chain is going to be extended the
         // moment whatever it waits for arrives.
         let chain_head = if writing && !status.is_suspended() {
-            // The conclusion goes *in* the chain — before the chain is closed
-            // over it, where the conclusion is one that closes it. Two things
-            // follow, and both were missing while the outcome lived only in a
-            // side table: tamper detection covers how the run ended, and a
-            // resumed run can read that fact from the same history it verifies
-            // rather than inferring it from the last step that happened to
-            // finish. The stores also derive the outcome index from this
-            // record, last conclusion wins — which is what keeps a
-            // failed-then-resumed-then-succeeded run from being listed as
-            // failed forever.
-            let before = self
-                .store
-                .head(run)
-                .await
-                .map_err(RuntimeError::from_store)?;
-            // A resume that did nothing new reaches the same open conclusion
-            // the record already carries, and appending it again would grow
-            // the journal by one identical conclusion per resume. The chain's
-            // own last record is the authority: only when it already *is*
-            // this conclusion is the append skipped. A resume that worked and then concluded the same way
-            // has its work between the two conclusions, so both are kept.
-            // Scoped to open conclusions, because a sealing one is
-            // unreachable twice: the seal refuses further appends and a
-            // sealed run's replay is a no-op long before here.
-            let repeated = !status.seals()
-                && self
-                    .last_is_conclusion(run, before.seq, &status, output.as_ref())
-                    .await?;
-            if repeated {
-                before.hash
-            } else {
-                let baseline = output.as_ref().map_or(RecordedOutput::Absent, |v| {
-                    RecordedOutput::Returned(v.peek().clone())
-                });
-                let mut sealed = Append::new(
-                    run,
-                    RecordKind::RunConcluded {
-                        output: Some(baseline),
-                        outcome: status.as_str().to_owned(),
-                        reason: status.own_account().map(std::borrow::Cow::into_owned),
-                        exhaustion: match &status {
-                            RunStatus::Exhausted(limit) => Some(limit.clone()),
-                            _ => None,
-                        },
-                        live_spend,
-                        chain_head: before.hash,
-                    },
-                );
-                if let Some(c) = case {
-                    sealed = sealed.case(c);
-                }
-                let concluded = self
-                    .store
-                    .append(epoch, vec![sealed])
-                    .await
-                    .map_err(RuntimeError::from_store)?;
-
-                concluded.last().map_or(before.hash, |r| r.hash)
-            }
+            self.append_conclusion(run, epoch, &status, output.as_ref(), case, live_spend)
+                .await?
         } else {
             self.store
                 .head(run)
@@ -8047,6 +8377,13 @@ impl Runtime {
 
             announce(&self.meter, run, &status);
 
+            if !status.seals()
+                && !matches!(status, RunStatus::Quarantined(_))
+                && let Some(stopped) = self.drive_late_stop(run).await
+            {
+                return Ok(stopped);
+            }
+
             return Ok(RunOutcome {
                 failed_effect: self.failed_effect(run, &status).await?,
                 run_id: run,
@@ -8066,6 +8403,47 @@ impl Runtime {
             // The caller is outside the lattice, so the label is dropped at the
             // boundary rather than inside the graph.
             output,
+        })
+    }
+}
+
+impl Runtime {
+    /// Act on a stop this pass was asked for and never reached.
+    ///
+    /// The executor reads a stop before each dispatch, so one pressed during a
+    /// pass's last call is read by nobody — and the caller who pressed it found
+    /// the lease held and left the run to its owner. Asked after the lease is
+    /// released, so whichever of the two comes second finds the run idle.
+    ///
+    /// Only a stop the journal does not hold: one it does was acted on, and
+    /// the run rests here because its unwind is waiting for something.
+    ///
+    /// Boxed because it re-enters the executor. A drive that fails leaves the
+    /// request standing for the next resume, and the pass's own outcome is
+    /// still the true one.
+    fn drive_late_stop(
+        &self,
+        run: RunId,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Option<RunOutcome>> + Send + '_>> {
+        Box::pin(async move {
+            let driven = async {
+                if self.cancellation(run).await?.is_none() {
+                    return Ok(None);
+                }
+                let records = self
+                    .store
+                    .read(run, 1)
+                    .await
+                    .map_err(RuntimeError::from_store)?;
+                if recorded_cancellation(&records).is_some() {
+                    return Ok(None);
+                }
+                self.replay(run, Mode::Resume).await.map(Some)
+            };
+            driven.await.unwrap_or_else(|e: RuntimeError| {
+                tracing::warn!(%run, error = %e, "a stop was asked for and could not be driven yet");
+                None
+            })
         })
     }
 }
@@ -8665,19 +9043,18 @@ fn recorded_groups(
     let mut recorded: BTreeMap<(StepId, Phase, String), super::ctx::RecordedGroup> =
         BTreeMap::new();
     for r in records {
-        let (group, opened) = match r.kind() {
-            RecordKind::GroupOpened { group, .. } => (group, true),
-            RecordKind::GroupSettled { group, .. } => (group, false),
+        let (group, settled) = match r.kind() {
+            RecordKind::GroupOpened { group, .. } => (group, None),
+            RecordKind::GroupSettled { group, outcome, .. } => (group, Some(*outcome)),
             _ => continue,
         };
         let Some(step) = r.body.step else { continue };
         let entry = recorded
             .entry((step, r.body.phase, group.clone()))
             .or_default();
-        if opened {
-            entry.opened += 1;
-        } else {
-            entry.settled += 1;
+        match settled {
+            None => entry.opened += 1,
+            Some(outcome) => entry.settled.push_back(outcome),
         }
     }
     recorded
@@ -9179,6 +9556,30 @@ fn moved_blob_wins<T>(
     }
 }
 
+/// A step that ran into a stop ends with it, whatever the skill returned: a
+/// skill that swallowed the refusal, or answered with an error of its own,
+/// would otherwise conclude a stopped run as something else.
+///
+/// Only doubt outranks it. A reversal that failed or a call nobody can account
+/// for needs a person whoever asked for the stop.
+fn found_stop_wins<T>(
+    cx: &StepCtx<'_>,
+    result: Result<T, crate::core::SkillError>,
+) -> Result<T, crate::core::SkillError> {
+    use crate::core::{SkillError, StepError};
+    match (cx.stopped(), &result) {
+        (None, _) => result,
+        (Some(_), Err(SkillError::Step(e)))
+            if matches!(e, StepError::GroupUnsettled { .. })
+                || super::group::may_have_externalised(e)
+                || super::group::is_divergence(e) =>
+        {
+            result
+        }
+        (Some(stop), _) => Err(SkillError::Step(super::ctx::stopped_by(stop))),
+    }
+}
+
 /// Settle a group the skill left open, because `Drop` cannot.
 ///
 /// A skill that fails with `?` never reaches `commit` or `abort`, so the handle
@@ -9187,8 +9588,10 @@ fn moved_blob_wins<T>(
 /// the handle abandoned — the same relationship the executor already has with a
 /// step's compensation.
 ///
-/// Three situations, and they are not the same:
+/// Four situations, and they are not the same:
 ///
+/// * **stopped, keeping its work** — nothing may be reversed and an unfinished
+///   group is not finished work, so it stays open and the run is quarantined.
 /// * **suspended** — the step has not ended. Its frame is persisted and it will
 ///   re-run from the top, rebuilding the group from the journal as it replays
 ///   the members. Reversing here would undo a run that is merely waiting.
@@ -9207,6 +9610,10 @@ async fn settle_abandoned_group(
     let Some(name) = cx.open_group().map(|g| g.name.clone()) else {
         return result;
     };
+    // Nothing can be settled while the journal does not answer.
+    if cx.outage().is_some() {
+        return result;
+    }
     // A pause leaves the group open for the resumed step to settle — unless
     // the run was cancelled while paused and this pass exists to abandon it.
     if !cx.abandoning
@@ -9219,7 +9626,10 @@ async fn settle_abandoned_group(
     // Reversing around a call that may have — or did — happen leaves the world
     // holding a write no `Aborted` settlement can honestly claim to have undone.
     let doubt = match &result {
-        Err(SkillError::Step(e)) => crate::runtime::group::may_have_externalised(e),
+        Err(SkillError::Step(e)) => {
+            crate::runtime::group::may_have_externalised(e)
+                || crate::runtime::group::is_divergence(e)
+        }
         _ => false,
     };
     if doubt {
@@ -9305,9 +9715,18 @@ fn classify(
         }
         // A stop found at a hop is the boundary's stop, reached mid-step: the
         // hop recorded who asked before refusing.
-        Err(SkillError::Step(StepError::Cancelled { actor, reason })) => {
-            (RunStatus::Cancelled { actor, reason }, None)
-        }
+        Err(SkillError::Step(StepError::Cancelled {
+            actor,
+            reason,
+            mode,
+        })) => (
+            RunStatus::Cancelled {
+                actor,
+                reason,
+                mode,
+            },
+            None,
+        ),
         Err(e) => {
             let msg = e.to_string();
             // Matched structurally, never on the message: a match on the word
@@ -9516,7 +9935,7 @@ pub(crate) fn resume_is_closed(records: &[Record]) -> Option<RunStatus> {
         // and the intervention would look, from the journal, like it worked.
         "cancelled" => Some(recorded_cancellation(records).map_or_else(
             || RunStatus::Quarantined(UNATTRIBUTED.to_owned()),
-            |(actor, reason)| RunStatus::Cancelled { actor, reason },
+            RunStatus::from,
         )),
         // The two conclusions that deliberately do not close a run: a failed
         // run resumes with its completed effects read back from history, and an
@@ -9669,6 +10088,37 @@ fn parse_holder(run: &str) -> Result<RunId, RuntimeError> {
     })
 }
 
+/// A run's history as the caller who asked for it may watch it: everything up
+/// to and including its first ending.
+///
+/// A2A and MCP Tasks both promise that a terminal task never changes, and a
+/// client acts on that promise: it stops polling, closes its stream and drops
+/// its webhook. A failed, exhausted or quarantined run can still be resumed by
+/// this plane's operator, and what happens then is the operator's to report —
+/// it is not a second life for a task its caller was already told is over.
+///
+/// A withheld run has not ended: it continues when its authority is restored,
+/// with nobody asking again.
+#[cfg(any(feature = "a2a-server", feature = "mcp-server"))]
+pub(crate) fn until_first_ending(mut records: Vec<Record>) -> Vec<Record> {
+    if let Some(end) = records.iter().position(ends_for_its_caller) {
+        records.truncate(end + 1);
+    }
+    records
+}
+
+/// Whether this record ends the task its caller is watching.
+#[cfg(any(feature = "a2a-server", feature = "mcp-server"))]
+pub(crate) fn ends_for_its_caller(record: &Record) -> bool {
+    matches!(record.kind(), RecordKind::RunConcluded { outcome, .. } if outcome_ends_task(outcome))
+}
+
+/// Whether a run in this outcome is over for whoever asked for it: every
+/// conclusion but the two pauses, which continue with nobody asking again.
+pub(crate) fn outcome_ends_task(outcome: &str) -> bool {
+    !matches!(outcome, WITHHELD_OUTCOME | "suspended")
+}
+
 /// What a run's history says its state is, if it says anything.
 ///
 /// **One reader, for every surface that answers the question.** Idempotent
@@ -9735,7 +10185,7 @@ fn recorded_status(
         "quarantined" => RunStatus::Quarantined(said()),
         "cancelled" => recorded_cancellation(records).map_or_else(
             || RunStatus::Quarantined(UNATTRIBUTED.to_owned()),
-            |(actor, reason)| RunStatus::Cancelled { actor, reason },
+            RunStatus::from,
         ),
         "abandoned" => recorded_abandonment(records).map_or_else(
             || RunStatus::Quarantined(UNATTRIBUTED.to_owned()),
@@ -9909,11 +10359,92 @@ fn payloads_erased(records: &[Record]) -> bool {
 /// **Both halves, from the one record that holds them.** The conclusion does
 /// not repeat the reason — see [`RecordKind::RunConcluded`]'s `reason` for why
 /// a second copy of it would be the worse copy.
-fn recorded_cancellation(records: &[Record]) -> Option<(crate::core::Operator, String)> {
+fn recorded_cancellation(records: &[Record]) -> Option<crate::journal::Cancellation> {
     records.iter().rev().find_map(|r| match r.kind() {
-        RecordKind::RunCancelled { actor, reason } => Some((actor.clone(), reason.clone())),
+        RecordKind::RunCancelled {
+            actor,
+            reason,
+            mode,
+        } => Some(crate::journal::Cancellation {
+            actor: actor.clone(),
+            reason: reason.clone(),
+            mode: *mode,
+        }),
         _ => None,
     })
+}
+
+/// The sub-runs this history commissioned: the ones it names, and the dispatch
+/// of every start whose answer never reached the journal.
+fn commissioned(records: &[Record]) -> (BTreeSet<RunId>, BTreeSet<crate::core::EffectKey>) {
+    let mut unanswered = BTreeMap::new();
+    let mut runs = BTreeSet::new();
+    for r in records {
+        let Some(key) = r.effect_key() else { continue };
+        match r.kind() {
+            RecordKind::EffectStarted { descriptor, .. }
+                if descriptor.kind == super::ctx::COMMISSION =>
+            {
+                unanswered.insert(key, r);
+            }
+            RecordKind::EffectDone { output, .. } if unanswered.contains_key(&key) => {
+                if let Some(run) = output
+                    .get("run")
+                    .and_then(Value::as_str)
+                    .and_then(|run| RunId::parse(run).ok())
+                {
+                    unanswered.remove(&key);
+                    runs.insert(run);
+                }
+            }
+            _ => {}
+        }
+    }
+    let starts = unanswered
+        .into_values()
+        .filter_map(|started| dispatch_of(started, records.len()))
+        .collect();
+    (runs, starts)
+}
+
+/// The identity an announced effect's dispatch has across its attempts, which
+/// is what a commission admits its sub-run under.
+///
+/// The announcement holds everything the key was derived from except where in
+/// the step it stood, so that is found by deriving the key again. A step
+/// dispatches no more effects than the run has records.
+fn dispatch_of(started: &Record, records: usize) -> Option<crate::core::EffectKey> {
+    let RecordKind::EffectStarted {
+        descriptor,
+        attempt,
+        ..
+    } = started.kind()
+    else {
+        return None;
+    };
+    let (key, step) = (started.effect_key()?, started.body.step?);
+    let args = crate::core::canon::value_bytes(&descriptor.args);
+    let derive = |ordinal, attempt| {
+        crate::core::EffectKey::derive(
+            step,
+            started.body.phase,
+            ordinal,
+            attempt,
+            &descriptor.kind,
+            &args,
+        )
+    };
+    (0..u32::try_from(records).unwrap_or(u32::MAX))
+        .find(|&ordinal| derive(ordinal, *attempt) == key)
+        .map(|ordinal| derive(ordinal, super::ctx::DISPATCH))
+}
+
+/// A forward group this history opened and never settled, by step and name.
+fn open_group(records: &[Record]) -> Option<(StepId, String)> {
+    recorded_groups(records)
+        .into_iter()
+        .find(|((_, phase, _), g)| *phase == Phase::Forward && g.opened > g.settled.len())
+        .map(|((step, _, name), _)| (step, name))
 }
 
 /// Who answered the quarantine and what they said, read back from the chain.
@@ -10138,11 +10669,14 @@ impl Agent {
     }
 }
 
-/// Receives every model call's live output, with the run it belongs to.
+/// Receives the live output of the calls that write a run's answer.
 ///
 /// What [`ModelStreamObserver`](crate::model::ModelStreamObserver) receives for
-/// one call, for every call a plane makes — so a surface can show a run's model
-/// writing while the journal holds only the finished answer.
+/// one call, with the run it belongs to — so a surface can show an agent
+/// writing while the journal holds only the finished answer. A plan, a
+/// quarantined extraction, a compaction and memory formation are not the agent
+/// speaking and are not forwarded.
+#[cfg(feature = "manifest")]
 pub trait RunStreamObserver: Send + Sync + std::fmt::Debug {
     /// Delivery is advisory and must not block the call.
     fn event(&self, run: RunId, event: Tainted<crate::model::ModelStreamEvent>);
@@ -10169,6 +10703,7 @@ pub struct RuntimeBuilder {
     egress: Option<Arc<crate::core::Egress>>,
     #[cfg(feature = "manifest")]
     checkers: crate::content::Checkers,
+    #[cfg(feature = "manifest")]
     streams: Option<Arc<dyn RunStreamObserver>>,
     journal_ceiling: Option<crate::core::Sensitivity>,
     tenant: crate::core::TenantId,
@@ -10189,6 +10724,12 @@ pub struct RuntimeBuilder {
     /// Tool servers reached by some transport other than the box, by name.
     #[cfg(feature = "manifest")]
     tool_servers: Vec<(String, Arc<dyn crate::tools::ToolClient>)>,
+    /// What each server listed, for the grants that pin `reviewed_authority`.
+    #[cfg(feature = "manifest")]
+    tool_listings: BTreeMap<String, Vec<crate::tools::Discovered>>,
+    /// Every transport refuses, so there is no server whose level to verify.
+    #[cfg(feature = "manifest")]
+    never_dispatches: bool,
     /// Agents registered on this plane, each with its own declaration.
     #[cfg(feature = "manifest")]
     agents: Vec<Agent>,
@@ -10665,6 +11206,70 @@ impl RuntimeBuilder {
         self
     }
 
+    /// What the server wired as `name` lists, from
+    /// `McpClient::discover`.
+    ///
+    /// Required when an agent's grant on that server pins `reviewed_authority`:
+    /// the build compares the two and refuses a level that moved, a tool the
+    /// listing omits or repeats, and a listing nobody supplied. It grants
+    /// nothing.
+    #[cfg(feature = "manifest")]
+    #[must_use]
+    pub fn tool_listing(
+        mut self,
+        name: impl Into<String>,
+        listing: Vec<crate::tools::Discovered>,
+    ) -> Self {
+        self.tool_listings.insert(name.into(), listing);
+        self
+    }
+
+    /// Say that every transport on this plane refuses every call.
+    #[cfg(feature = "manifest")]
+    pub(super) const fn never_dispatches(mut self) -> Self {
+        self.never_dispatches = true;
+        self
+    }
+
+    /// The first pinned authority level no supplied listing verifies.
+    #[cfg(feature = "manifest")]
+    fn unverified_authority(&self) -> Option<BuildError> {
+        use crate::tools::{ReviewProblem, ToolId, review::GrantReview};
+
+        if self.never_dispatches {
+            return None;
+        }
+        self.agents
+            .iter()
+            .filter_map(|agent| agent.manifest.as_ref())
+            .flat_map(|m| m.spec.tools.iter().map(move |grant| (m, grant)))
+            .find_map(|(m, grant)| {
+                let server = ToolId::parse(&grant.reference)?.server;
+                let unlisted = server == crate::tools::AGENT_SERVER
+                    || self.peers.as_ref().is_some_and(|wiring| {
+                        wiring
+                            .registry
+                            .grant(&crate::peers::PeerId::new(&server))
+                            .is_some()
+                    });
+                let listing = if unlisted {
+                    Err(ReviewProblem::NoListingExists)
+                } else {
+                    self.tool_listings
+                        .get(&server)
+                        .map(Vec::as_slice)
+                        .ok_or(ReviewProblem::ListingNotSupplied)
+                };
+                let problem =
+                    GrantReview::of(&m.metadata.name, grant, listing).unverified_authority()?;
+                Some(BuildError::AuthorityUnverified {
+                    agent: m.metadata.name.clone(),
+                    tool: grant.reference.clone(),
+                    problem,
+                })
+            })
+    }
+
     /// Where this plane's **tool transports** may connect.
     ///
     /// A `ToolClient` is the embedder's code, and the split is the one every
@@ -10698,11 +11303,12 @@ impl RuntimeBuilder {
         self
     }
 
-    /// Forward every model call's live output, with the run it belongs to.
+    /// Forward the live output of the calls that write a run's answer.
     ///
     /// Advisory and live-only: the journal's completion stays the canonical
     /// answer, a replay performs no call and so streams nothing, and an
     /// observer that drops events changes nothing a run does.
+    #[cfg(feature = "manifest")]
     #[must_use]
     pub fn observe_model_streams(mut self, observer: Arc<dyn RunStreamObserver>) -> Self {
         self.streams = Some(observer);
@@ -11483,6 +12089,10 @@ impl RuntimeBuilder {
         self.seal_stores();
         #[cfg(feature = "manifest")]
         self.settle_tools()?;
+        // Read before the agents are consumed and reported after them: a grant
+        // nothing reaches is the more useful refusal.
+        #[cfg(feature = "manifest")]
+        let unverified = self.unverified_authority();
 
         let mut skills = HashMap::new();
         let mut by_capability = HashMap::new();
@@ -11636,6 +12246,25 @@ impl RuntimeBuilder {
                     }
                 }
 
+                // Known here, and otherwise met by the first person who sends
+                // a second message.
+                if m.spec.conversation.is_some() {
+                    let absent = if self.events.is_none() {
+                        Some(("event store", "events"))
+                    } else if self.timers.is_none() {
+                        Some(("timer store", "timers"))
+                    } else {
+                        None
+                    };
+                    if let Some((store, remedy)) = absent {
+                        return Err(BuildError::ConversationUnreachable {
+                            agent: m.metadata.name.clone(),
+                            missing: store,
+                            remedy,
+                        });
+                    }
+                }
+
                 // A recall reads before the first model call and formation
                 // writes after the answer, so a missing store costs a run its
                 // first effect or its whole budget depending on which half was
@@ -11685,6 +12314,10 @@ impl RuntimeBuilder {
             }
 
             check_declaration_matches_skills(&m, &mine)?;
+        }
+        #[cfg(feature = "manifest")]
+        if let Some(refusal) = unverified {
+            return Err(refusal);
         }
 
         // Agent grants are validated against the finished plane, because the
@@ -11750,6 +12383,16 @@ impl RuntimeBuilder {
                 }
             }
         }
+
+        #[cfg(feature = "manifest")]
+        let triggers = {
+            let stores = [
+                (self.events.is_none(), "event store", "events"),
+                (self.cases.is_none(), "case store", "cases"),
+                (self.quotas.is_none(), "quota store", "quota"),
+            ];
+            declared_triggers(governed_by.values(), &stores)?
+        };
 
         // Every ceiling any declaration on this plane states, by tool: the
         // count is per tool, so the tightest binds every agent calling it.
@@ -11836,10 +12479,13 @@ impl RuntimeBuilder {
             egress: self.egress,
             #[cfg(feature = "manifest")]
             checkers: self.checkers,
+            #[cfg(feature = "manifest")]
             streams: self.streams,
             quotas: self.quotas,
             #[cfg(feature = "manifest")]
             rates,
+            #[cfg(feature = "manifest")]
+            triggers,
             quota: self.quota,
             budget: self.budget,
             require_verifier: self.require_verifier,
@@ -11852,7 +12498,7 @@ impl RuntimeBuilder {
             #[cfg(feature = "keyring")]
             keyring: self.keyring,
             batches: self.batches,
-            policy: self.policy,
+            policy: self.policy.map(super::guard::PolicyGuard::new),
             identity: self.identity,
             replanner: self.replanner,
             calendar: self.calendar.unwrap_or_else(|| Arc::new(WallClock)),
@@ -11864,6 +12510,56 @@ impl RuntimeBuilder {
             governed_by,
         }))
     }
+}
+
+/// One declared trigger and the agent it starts.
+#[cfg(feature = "manifest")]
+#[derive(Debug, Clone)]
+struct Started {
+    agent: String,
+    capability: String,
+    on: crate::manifest::Trigger,
+}
+
+/// Every trigger on the plane, or the first that could not do what it says.
+#[cfg(feature = "manifest")]
+fn declared_triggers<'a>(
+    manifests: impl Iterator<Item = &'a Arc<crate::manifest::Manifest>>,
+    stores: &[(bool, &'static str, &'static str)],
+) -> Result<Vec<Started>, BuildError> {
+    // By name, so a plane refuses with the same pair every time.
+    let manifests: BTreeMap<&str, _> = manifests.map(|m| (m.metadata.name.as_str(), m)).collect();
+    let mut table: Vec<Started> = Vec::new();
+    for (agent, m) in manifests {
+        for on in &m.spec.triggers {
+            if let Some((_, missing, remedy)) = stores.iter().find(|(absent, ..)| *absent) {
+                return Err(BuildError::TriggerUnreachable {
+                    agent: agent.to_owned(),
+                    missing,
+                    remedy,
+                });
+            }
+            if let Some(other) = table.iter().find(|other| other.on.overlaps(on)) {
+                return Err(BuildError::TriggerOverlap {
+                    first: other.agent.clone(),
+                    second: agent.to_owned(),
+                    event: on.event.clone(),
+                });
+            }
+            table.push(Started {
+                agent: agent.to_owned(),
+                capability: m
+                    .spec
+                    .capabilities
+                    .provides
+                    .first()
+                    .cloned()
+                    .unwrap_or_default(),
+                on: on.clone(),
+            });
+        }
+    }
+    Ok(table)
 }
 
 /// Ask the policy set the questions this plane will ask, before it asks them
@@ -12078,7 +12774,13 @@ fn refuse_reserved_kind(event: &InboundEvent) -> Result<(), RuntimeError> {
 
 /// Inbound event delivery.
 impl Runtime {
-    /// Deliver an inbound event, resuming whichever run was waiting for it.
+    /// Deliver an inbound event: resume the run that waits for it, or start
+    /// the agent that declares it.
+    ///
+    /// The waiting run comes first. With none, an agent whose `spec.triggers`
+    /// names the event starts once, and the call returns when its run is
+    /// admitted. Called here, an event may start any agent; the served doors
+    /// ask the policy first.
     ///
     /// # Ordering
     ///
@@ -12099,8 +12801,199 @@ impl Runtime {
     /// namespace, which only this plane mints; [`RuntimeError`] for a store
     /// failure or a refused resume.
     pub async fn deliver(&self, event: &InboundEvent) -> Result<Delivery, RuntimeError> {
+        self.deliver_from_outside(event, true).await
+    }
+
+    /// [`deliver`](Self::deliver) for a sender that may start nothing unless
+    /// `may_start`. Without it the event waits for a run that wants it.
+    pub(crate) async fn deliver_from_outside(
+        &self,
+        event: &InboundEvent,
+        may_start: bool,
+    ) -> Result<Delivery, RuntimeError> {
         refuse_reserved_kind(event)?;
-        self.deliver_buffered(event, true).await
+        let delivery = self.deliver_buffered(event, true).await?;
+        #[cfg(feature = "manifest")]
+        if may_start
+            && let fresh @ (Delivery::Buffered | Delivery::Duplicate) = &delivery
+            && let Some(declared) = self.trigger_for(event)
+            && let Some(run) = self
+                .start_declared(event, declared, matches!(fresh, Delivery::Buffered))
+                .await?
+        {
+            return Ok(Delivery::Started { run });
+        }
+        #[cfg(not(feature = "manifest"))]
+        let _ = may_start;
+        Ok(delivery)
+    }
+
+    /// The agent this event starts when no run is waiting for it.
+    #[must_use]
+    pub fn starts(&self, event: &InboundEvent) -> Option<&str> {
+        #[cfg(feature = "manifest")]
+        return self
+            .trigger_for(event)
+            .map(|declared| declared.agent.as_str());
+        #[cfg(not(feature = "manifest"))]
+        {
+            let _ = event;
+            None
+        }
+    }
+
+    #[cfg(feature = "manifest")]
+    fn trigger_for(&self, event: &InboundEvent) -> Option<&Started> {
+        self.triggers.iter().find(|declared| {
+            declared.on.event == event.kind
+                && declared
+                    .on
+                    .from
+                    .as_ref()
+                    .is_none_or(|from| crate::core::event::peer_source(from) == event.source)
+        })
+    }
+
+    /// Start the agent that declares `event`, once however often it is
+    /// delivered. `None` when a run already holds the event.
+    ///
+    /// The event is claimed before the run is admitted, so a wait that
+    /// registers in between does not get it too. The admission key is the
+    /// event's own, so whoever finishes a start that died in between — the
+    /// sender's retry, or the sweep — finds the run if there is one.
+    #[cfg(feature = "manifest")]
+    async fn start_declared(
+        &self,
+        event: &InboundEvent,
+        declared: &Started,
+        fresh: bool,
+    ) -> Result<Option<RunId>, RuntimeError> {
+        let Some(events) = self.events.as_ref() else {
+            return Ok(None);
+        };
+        let key = crate::core::origin_key(&format!("event/{}", event.source), &event.id);
+        let mut run = None;
+        if !fresh {
+            run = self.holder_of(&key).await?;
+        }
+        if run.is_none() {
+            let claimed = events
+                .claim_start(&event.source, &event.id, now_for_admission())
+                .await
+                .map_err(RuntimeError::from_store)?;
+            if !claimed {
+                return Ok(None);
+            }
+            match self.admit_declared(event, declared, &key).await {
+                Ok(started) => run = Some(started),
+                // Whether the admission landed is not known. The claim stands,
+                // and the next one to look finishes it under the same key.
+                Err(error @ RuntimeError::Store(_)) => return Err(error),
+                Err(error) => {
+                    // Refused here, and admitted by a delivery at the same time.
+                    let admitted = self.holder_of(&key).await?;
+                    events
+                        .conclude_start(&event.source, &event.id, admitted)
+                        .await
+                        .map_err(RuntimeError::from_store)?;
+                    if admitted.is_some() {
+                        return Ok(admitted);
+                    }
+                    // A wait may have registered and found the event claimed.
+                    self.offer_released(events, event).await;
+                    return Err(error);
+                }
+            }
+        }
+        if let Err(error) = events.conclude_start(&event.source, &event.id, run).await {
+            tracing::warn!(event = %event.id, %error, "an event's start is not concluded; the sweep repeats it");
+        }
+        Ok(run)
+    }
+
+    #[cfg(feature = "manifest")]
+    async fn admit_declared(
+        &self,
+        event: &InboundEvent,
+        declared: &Started,
+        key: &str,
+    ) -> Result<RunId, RuntimeError> {
+        let input = match &declared.on.input {
+            None => event.payload.clone(),
+            Some(pointer) => event.payload.pointer(pointer).cloned().ok_or_else(|| {
+                RuntimeError::EventInputMissing {
+                    agent: declared.agent.clone(),
+                    pointer: pointer.clone(),
+                }
+            })?,
+        };
+        if let Some(quotas) = &self.quotas {
+            let limit = crate::quota::RateReservation {
+                grant: format!("event:{}/{}", declared.agent, event.source),
+                run: RunId(ulid::Ulid::nil()),
+                dispatch: crate::core::EffectKey::derive(
+                    StepId(0),
+                    crate::core::Phase::Forward,
+                    0,
+                    1,
+                    "event.start",
+                    key.as_bytes(),
+                ),
+                ceilings: vec![declared.on.rate_limit.into()],
+                at: now_for_admission(),
+                exempt: false,
+            };
+            quotas.reserve_rate(&limit).await?;
+        }
+        let sender = event.source.strip_prefix("peer:").unwrap_or(&event.source);
+        let started = self
+            .start(
+                &declared.capability,
+                Tainted::from_source(input, crate::core::SourceId::new(&event.source)),
+            )
+            // Under no chain, whoever delivers it: the sweep finishes a start
+            // and holds no credential, so one here would depend on the crash.
+            .terms(RunTerms::served(None).admitted_by(sender).correlated(
+                "event.start",
+                &[crate::core::CorrelationKey::new("event", key)],
+            ))
+            .once(key)
+            .spawn()
+            .await?;
+        Ok(started.run)
+    }
+
+    /// Finish starts that died between the claim and the admission.
+    #[cfg(feature = "manifest")]
+    async fn finish_starts(
+        &self,
+        events: &Arc<dyn crate::case::EventStore>,
+        limit: usize,
+    ) -> Result<crate::runtime::Redelivered, RuntimeError> {
+        let pending = events
+            .pending_starts(limit)
+            .await
+            .map_err(RuntimeError::from_store)?;
+        let examined = pending.len();
+        let mut finished = 0;
+        for crate::case::BufferedEvent { event, .. } in pending {
+            let outcome = match self.trigger_for(&event) {
+                Some(declared) => self.start_declared(&event, declared, false).await,
+                // Declared no more. The event waits for a run like any other.
+                None => events
+                    .conclude_start(&event.source, &event.id, None)
+                    .await
+                    .map(|()| None)
+                    .map_err(RuntimeError::from_store),
+            };
+            match outcome {
+                Ok(run) => finished += usize::from(run.is_some()),
+                Err(error) => {
+                    tracing::error!(event = %event.id, %error, "an event's start could not be finished");
+                }
+            }
+        }
+        Ok(crate::runtime::Redelivered { finished, examined })
     }
 
     /// Deliver an event this plane minted itself — a worklist decision.
@@ -12183,6 +13076,15 @@ impl Runtime {
         event: &InboundEvent,
     ) -> Result<Delivery, RuntimeError> {
         refuse_reserved_kind(event)?;
+        self.deliver_addressed(run, event).await
+    }
+
+    /// [`deliver_to`](Self::deliver_to), for an event this plane minted too.
+    async fn deliver_addressed(
+        &self,
+        run: RunId,
+        event: &InboundEvent,
+    ) -> Result<Delivery, RuntimeError> {
         let events = self.events.as_ref().ok_or_else(|| {
             RuntimeError::PlanContract(
                 "this runtime has no event store — build it with `.events(store)`".into(),
@@ -12203,6 +13105,141 @@ impl Runtime {
         }
     }
 
+    /// Send the next message to a run that is a conversation, and drive it to
+    /// its next stopping point.
+    ///
+    /// The answer is [`Conversation::answer`] of what comes back, or the floor
+    /// is still the agent's when a person must approve it first.
+    ///
+    /// **Only the caller who started the run is heard.** Anybody else is told
+    /// what an unknown run is told, because whether it exists is not theirs to
+    /// learn. A message id already heard changes nothing and answers with the
+    /// conversation, so a client whose reply was lost sends it again.
+    ///
+    /// [`Conversation::answer`]: crate::journal::Conversation::answer
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`](crate::core::StoreError::NotFound) for a run
+    /// that is not this caller's conversation,
+    /// [`RuntimeError::ConversationBusy`] while the agent works on the last
+    /// message, [`RuntimeError::ConversationOver`] once it takes no more, and
+    /// whatever running the turn returns.
+    pub async fn say(
+        &self,
+        run: RunId,
+        message: &crate::core::Message,
+    ) -> Result<crate::journal::Conversation, RuntimeError> {
+        self.speak(run, &message.from, Some(message)).await
+    }
+
+    /// End a conversation. The run succeeds with its last answer.
+    ///
+    /// `from` must be the caller who started it. Ending one that is over
+    /// changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`say`](Self::say), except that an ended conversation is no error.
+    pub async fn end_conversation(
+        &self,
+        run: RunId,
+        from: &str,
+    ) -> Result<crate::journal::Conversation, RuntimeError> {
+        self.speak(run, from, None).await
+    }
+
+    async fn speak(
+        &self,
+        run: RunId,
+        from: &str,
+        message: Option<&crate::core::Message>,
+    ) -> Result<crate::journal::Conversation, RuntimeError> {
+        use crate::journal::Floor;
+
+        let before = self.conversation_of(run, from).await?;
+        if message.is_some_and(|m| before.heard(&m.id)) {
+            return Ok(before);
+        }
+        match before.floor {
+            Floor::Closed(_) if message.is_none() => return Ok(before),
+            Floor::Closed(why) => return Err(RuntimeError::ConversationOver { run, why }),
+            Floor::Agent => return Err(RuntimeError::ConversationBusy { run }),
+            Floor::Person { .. } => {}
+        }
+        let event = InboundEvent::new(
+            crate::core::event::peer_source(from),
+            // The store deduplicates per sender, and a client numbers its
+            // messages per conversation. No message id can spell the end.
+            message.map_or_else(|| format!("{run}/end"), |m| format!("{run}/say/{}", m.id)),
+            crate::core::CONVERSATION_MESSAGE,
+            serde_json::to_value(crate::core::conversation::Spoken {
+                id: message.map_or_else(String::new, |m| m.id.clone()),
+                content: message.map(|m| m.content.clone()),
+            })?,
+        )
+        .correlate(super::ctx::conversation_key(run));
+        match self.deliver_addressed(run, &event).await {
+            Ok(_) => {}
+            Err(RuntimeError::PlanContract(_)) => {
+                return Err(RuntimeError::ConversationBusy { run });
+            }
+            Err(error) => return Err(error),
+        }
+        // Read back rather than assumed: the idle timer may have answered the
+        // wait first, and a message nobody read must not look delivered.
+        let after = self.conversation_of(run, from).await?;
+        match after.floor {
+            _ if message.is_none_or(|m| after.heard(&m.id)) => Ok(after),
+            Floor::Closed(why) => Err(RuntimeError::ConversationOver { run, why }),
+            _ => Err(RuntimeError::ConversationBusy { run }),
+        }
+    }
+
+    /// What was said in `run` and whose turn it is. `None` for a run that is
+    /// not a conversation.
+    ///
+    /// # Errors
+    ///
+    /// If the journal cannot be read.
+    pub async fn conversation(
+        &self,
+        run: RunId,
+    ) -> Result<Option<crate::journal::Conversation>, RuntimeError> {
+        let records = self
+            .store
+            .read(run, 1)
+            .await
+            .map_err(RuntimeError::from_store)?;
+        Ok(crate::journal::conversation(&records))
+    }
+
+    /// The conversation `from` started as `run`. Anybody else's is not found.
+    pub(crate) async fn conversation_of(
+        &self,
+        run: RunId,
+        from: &str,
+    ) -> Result<crate::journal::Conversation, RuntimeError> {
+        let records = self
+            .store
+            .read(run, 1)
+            .await
+            .map_err(RuntimeError::from_store)?;
+        let started_by = records.first().and_then(Record::admitted_by);
+        let theirs = crate::journal::conversation(&records)
+            .filter(|_| started_by == Some(from))
+            .ok_or_else(|| {
+                RuntimeError::Store(crate::core::StoreError::NotFound(run.to_string()))
+            })?;
+        if payloads_erased(&records) {
+            return Err(RuntimeError::PayloadsErased {
+                run: run.to_string(),
+            });
+        }
+        Ok(theirs)
+    }
+
+    #[allow(clippy::too_many_lines)]
     async fn resume_subscription(
         &self,
         events: &Arc<dyn crate::case::EventStore>,
@@ -12329,6 +13366,15 @@ impl Runtime {
                 .unsubscribe(sub.run, sub.effect)
                 .await
                 .map_err(RuntimeError::from_store)?;
+            // A conversation's wait has a clock beside it, and the message won.
+            if event.kind == crate::core::CONVERSATION_MESSAGE
+                && let Some(timers) = &self.timers
+            {
+                timers
+                    .disarm(sub.run, sub.effect)
+                    .await
+                    .map_err(RuntimeError::from_store)?;
+            }
         }
 
         // The event is recorded as the awaited effect's result, and the resume
@@ -12476,12 +13522,16 @@ impl Runtime {
         let Some(events) = self.events.as_ref() else {
             return Ok(crate::runtime::Redelivered::default());
         };
+        #[cfg(feature = "manifest")]
+        let starts = self.finish_starts(events, limit).await?;
+        #[cfg(not(feature = "manifest"))]
+        let starts = crate::runtime::Redelivered::default();
         let parked = events
             .parked_waits(limit)
             .await
             .map_err(RuntimeError::from_store)?;
-        let examined = parked.len();
-        let mut delivered = 0usize;
+        let examined = parked.len().max(starts.examined);
+        let mut delivered = starts.finished;
         for sub in parked {
             let Some(buffered) = events
                 .claim_for(&sub, now_for_admission())
@@ -12594,6 +13644,7 @@ pub(crate) fn every_status() -> Vec<RunStatus> {
         RunStatus::Cancelled {
             actor: crate::core::Operator::asserted("ops").expect("a name"),
             reason: "stop".into(),
+            mode: crate::core::StopMode::Undo,
         },
         RunStatus::Abandoned {
             actor: crate::core::Operator::asserted("ops").expect("a name"),
@@ -12881,6 +13932,7 @@ mod resume_agreement_tests {
             "cancelled" => vec![RecordKind::RunCancelled {
                 actor: who(),
                 reason: "stop".into(),
+                mode: crate::core::StopMode::Undo,
             }],
             "abandoned" => vec![RecordKind::QuarantineDecided {
                 decider: who(),

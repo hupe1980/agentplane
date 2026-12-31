@@ -1,186 +1,83 @@
 +++
 title = "Operations"
-description = "Deploying, high availability, retention, observability, and a runbook for every state a run can get stuck in."
-weight = 18
+description = "Deploy with Docker or Helm, configure PostgreSQL, monitor runs and recover from failures."
+weight = 22
 
 [extra]
+search_title = "Deploy AI agents with Docker or Helm"
 group = "Operate"
 +++
 
-Running this for real: topologies, the store contract, the background sweep,
-and what it reports about itself.
+Choose a deployment based on how many processes need to write to the same store. Use redb for one process and PostgreSQL for multiple workers. Keep the operator listener private.
 
----
+- [Deploy a plane](#deploying) and [drain it before shutdown](#stopping-an-instance).
+- [Inspect an endpoint](#what-the-endpoints-are-for) or [diagnose a stopped run](#runbook).
+- [Plan retention](#retention-and-erasure) and [rehearse disaster recovery](#disaster-recovery).
 
 ## Ownership and fencing
 
-Plane instances are stateless. Each run has at most one owner, held as a lease
-with an **epoch**.
+Workers share durable state through the store. A run has at most one owner at a time. Its lease carries an **epoch**, a number that changes when ownership transfers.
 
-Every append carries the writer's epoch, and the store compares it *inside the
-same transaction that writes*. There is no window between "am I still the
-owner?" and the write for a paused instance to slip through, because there is no
-gap to slip into.
-
-Two failure modes, deliberately distinct because they need opposite responses:
+The store checks the epoch in the same transaction that appends the journal record. A worker that resumes after losing its lease cannot write under the old epoch.
 
 | Error | Meaning | Response |
 |---|---|---|
-| `LeaseHeld` | Someone else owns it and is alive | Wait |
-| `Fenced` | Your epoch is stale; you were taken over | **Drop the run.** Never retry |
+| `LeaseHeld` | The run has an unexpired lease | Wait for release or expiry |
+| `Fenced` | Another worker acquired a newer epoch | Stop processing the run. Discard local state. |
 
-Failover is not a special code path — it is the crash-recovery path. Lease
-expires, another instance claims at `epoch + 1`, resumes via replay. That is the
-payoff of building on replay: HA costs one lease table and an epoch column.
+### How renewal and takeover work {#a-live-run-renews-only-a-dead-owner-s-lease-expires}
 
-The claim is **initiated by the sweep**. A run crashed mid-step with no message,
-timer or operator pending has no other driver and appears in no backlog. An
-expired lease that still names an owner means "an instance died holding this
-run", because every clean exit — sealed, failed, suspended — releases. See
-[the sweeper](#the-sweeper).
+A worker renews its lease every third of the time to live (TTL). With the default 30-second TTL, that means a renewal every 10 seconds. A long model call can span many renewals. The worker logs a failed renewal and retries at the next interval unless the store reports that ownership is lost.
 
-### A live run renews; only a dead owner's lease expires
+If the worker crashes or cannot reach the store for long enough, its lease can expire. The [recovery sweep](#the-sweeper) can claim the run at the next epoch and resume it from the journal. Allow for both lease expiry and sweep scheduling when estimating recovery time.
 
-Expiry answers *is this owner dead?* Without renewal it also answers a question
-nobody asked — a healthy run that outlives its TTL looks exactly like a crashed
-one, and agent runs routinely outlive a lease because one model call can. The
-run would be taken over and the original fenced mid-flight, having already done
-real work.
+Set the TTL with `RuntimeBuilder::lease_ttl`. Both stores track expiry in whole seconds, so the minimum is two seconds.
 
-So the runtime renews while a run executes, at a third of the TTL, and stops the
-moment execution returns. A renewal the store fails to answer is logged and
-retried at the next period; renewal stops only when the lease is gone. Set the TTL with `RuntimeBuilder::lease_ttl`: it bounds
-how long a **crashed** owner strands its runs, not how long a run may take.
+### Identify the worker holding a lease {#the-owner-string-identifies-a-process-not-an-agent}
 
-Anything under two seconds is refused at build. Both stores keep expiry in whole
-seconds and lapse on `expires_at <= now`, so a one-second lease is expired for
-part of every second it exists and no renewal frequency saves it — a plane
-configured that way would lose runs under load and nowhere else.
-
-### The owner string identifies a *process*, not an agent
-
-Fencing rests on the epoch, not the owner: `acquire` refuses every live lease,
-the caller's own included, and `renew` names the exact epoch it holds. What the
-owner answers is *which process holds this run* — the question an operator asks
-of a stuck one, and what `LeaseHeld` reports. Two processes sharing a string
-still cannot both write; an operator just cannot tell which one holds the run.
-
-`Runtime::owner_id()` therefore defaults to a value that is unique per process
-and per runtime instance. Override it with a real instance identity — a pod name
-— never with the agent's name:
+`Runtime::owner_id()` defaults to a unique runtime instance ID. If you override it, choose a value that distinguishes workers running the same agent, such as a pod name. Operators see this value in `LeaseHeld` errors. The owner ID lives in the lease table and has no effect on replay.
 
 ```rust
 Runtime::builder(store).owner(std::env::var("POD_NAME")?).build()
 ```
 
-Several instances of one agent are the normal way to run one, so the agent's
-name is exactly the wrong choice. The agent is named by its manifest; the
-process is named here, and the two are different questions.
+### Release and restart {#releasing-frees-the-lease-without-forgetting-the-epoch}
 
-The owner lives in the lease table and never in the chain, so changing it has no
-bearing on replay.
+When a run finishes, fails or suspends cleanly, the store expires its lease and keeps the epoch. The next worker can acquire the lease immediately. Keeping the epoch prevents an old writer from regaining access when a lease is reused.
 
-### Releasing frees the lease without forgetting the epoch
+When a redb store reopens, it expires the former process’s leases because only one process can open the file. A shared PostgreSQL store waits for the lease TTL.
 
-Every clean exit — sealed, failed, suspended — hands its lease back, so the next
-instance need not wait out the TTL. What a release must **not** do is delete the
-row: the epoch lives there, and without it `append` has nothing to fence against
-while the next `acquire` starts again at 1 — so a writer already fenced at 2
-outranks the new owner and the mechanism inverts. Releasing marks the row expired
-instead, and the next takeover advances the epoch as any takeover does.
-
-A crash releases nothing, so the embedded store lapses every live lease when it
-opens: its file admits one opener, so such a lease belongs to a process that is
-gone. A restarted process resumes its runs at once. The shared store cannot know
-that, and waits out the TTL.
-
-**Releasing is something a run does, never something a shutdown does.** A
-release says *takeover is safe now*; for a run still inside a tool call it is
-not, because the next owner would perform the call a second time while the
-first is in flight — the epoch stops the second **append**, not the second
-**send**. An instance on its way out finishes what it can and leaves the rest
-to expire, which the recovery sweep reads as *an instance died holding this
-run*.
+Release a lease only when takeover is safe. Fencing prevents stale journal appends but cannot stop a request already in flight. A draining instance finishes what it can and lets unfinished leases expire.
 
 ## Stopping an instance {#stopping-an-instance}
 
-A process killed mid-step leaves an announced effect with no terminal record,
-and nothing in the journal can say whether that call reached the world. The
-effect's declared recovery then decides — perform it again, or wait for a
-person — which is the right answer to an accident and an expensive one to
-schedule on every deploy. Draining is the difference between a stop somebody
-chose and a crash. Moving a plane to a new build starts with one →
-[upgrading](@/docs/upgrading.md#procedure).
+Drain the instance before a planned shutdown. A process killed mid-call can leave an announcement without a result. The [recovery policy](@/docs/effects.md#the-effect-protocol) then determines whether another worker can retry, reconcile or must wait for an operator. See the [upgrade procedure](@/docs/upgrading.md#procedure) before switching builds.
 
-`agentplane serve` drains on `SIGTERM` and `SIGINT`. The signal does two things
-at once and then waits for four:
+On `SIGTERM` or `SIGINT`, `agentplane serve` stops accepting connections and closes admission for new runs. Open subscriptions end. Active requests, background runs and periodic work share a single grace period. A running agent can still resume work or call another agent as part of the current run.
 
-| On the signal | Waited for, under one grace period |
-| --- | --- |
-| Every listener stops accepting | Requests already being served, including the runs a blocking `message/send` is awaiting |
-| **Admission closes** — `Runtime::drain` | Runs this process put on a background task of its own |
-| | The sweep, the drill and push delivery, each finishing the tick it is in |
-| | Open subscriptions, which end at once rather than being waited out |
+Set the supervisor’s shutdown timeout longer than `--drain-secs` (default 25). The generated Compose file allows 35 seconds. The Helm chart adds 10 seconds to `drainSeconds`. When the drain times out, the server reports unfinished background run IDs on stderr and at log level `warn`. Check the recovery sweep for those IDs.
 
-Closing admission *with* the listeners rather than after them is the part worth
-stating. A request that arrives on an already-open connection after the signal is
-answered `DRAINING` and retries elsewhere, which is what that refusal is for — and
-it is what lets an open subscription end. A stream is a long poll over the
-journal, so a subscription to a run that sleeps for five working days would
-otherwise hold the graceful shutdown open for five working days.
+If you embed the runtime, run `Runtime::drain(grace)` concurrently with your HTTP server’s graceful shutdown, for example with `tokio::join!`. Otherwise an open subscription can keep the server waiting for the drain to begin. Inspect `DrainReport::unfinished` after both return.
 
-`--drain-secs` (default 25) has to fit inside the supervisor's own grace period,
-which is what sends `SIGKILL` afterwards — 30 seconds on Kubernetes and Docker
-unless raised. Runs still executing when it ends are **named on stderr and at
-`warn`**, and left to the recovery sweep on the path a crash takes.
+### How clients should handle a draining worker {#what-a-caller-is-told-while-an-instance-drains}
 
-In the published image the binary is the entrypoint, so it runs as **PID 1**.
-That is the right shape — the signal reaches the process that has to act on it,
-with no shell in between — and it is also why the handler is not optional: PID 1
-has no default signal dispositions, so a `SIGTERM` with no handler registered is
-discarded and `docker stop` falls through to `SIGKILL`.
+A request on an existing connection can reach a draining instance. Admission returns `RuntimeError::Draining` before taking a lease, reserving quota or appending a record. A2A clients receive error `-32031` with reason `DRAINING`. Retry on another worker. A quota refusal or operator halt requires a different response.
 
-Two things a drain deliberately does not do. It does not gate **resumes**: a
-resume continues work this plane already owns, and refusing one would turn a
-shutting-down instance into a source of failed wakes for work the next instance
-is about to take. And it does not gate an agent **commissioning** another one —
-that is a step of a run the drain is itself waiting for.
+### Allow time for endpoint removal {#the-endpoint-race-is-the-deployment-s-to-close}
 
-An embedder driving its own server runs `Runtime::drain(grace)` **beside** their
-own graceful shutdown rather than after it — `tokio::join!` of the two — and
-reads `DrainReport::unfinished`. Serialising them either way deadlocks one on the
-other: a run awaited inside a request handler is finished by the server's
-shutdown, and a subscription is ended by the drain.
-
-### What a caller is told while an instance drains
-
-Admission answers `RuntimeError::Draining` — before the lease, the quota slot and
-the first append, so nothing is half-written. On the A2A surface that is
-`-32031` with the `ErrorInfo` reason `DRAINING`, which is its own code beside
-`QUOTA_EXHAUSTED` and `HALTED` because it asks something neither of them does: a
-ceiling clears when a run finishes on this plane, a halt clears when a person
-lifts it, and this one clears the moment the caller reaches a different process.
-There is no window to wait out, so a compliant peer retries immediately.
-
-### The endpoint race is the deployment's to close
-
-Endpoint removal and `SIGTERM` are not sequenced against each other: a pod can
-receive the signal while requests are still being routed to it. No shutdown
-handler can serve a request that arrives after its listener is closed, so the
-fix is a `preStop` sleep covering the propagation delay, and a
-`terminationGracePeriodSeconds` large enough to hold the sleep *and*
-`--drain-secs`:
+During a rollout, traffic may still reach a pod while its endpoint is being removed. If you observe failed connections, allow time for routing changes using a [Kubernetes preStop hook](https://kubernetes.io/docs/concepts/containers/container-lifecycle-hooks/). Include the hook and drain time in the pod’s grace period. This pod spec fragment allows 15 seconds for routing and 25 for draining, with 20 seconds to spare.
 
 ```yaml
-terminationGracePeriodSeconds: 60
-lifecycle:
-  preStop:
-    exec: { command: ["sleep", "15"] }
+spec:
+  terminationGracePeriodSeconds: 60
+  containers:
+    - name: agentplane
+      lifecycle:
+        preStop:
+          sleep: { seconds: 15 }
 ```
 
-There is no readiness route to flip, for the reason there is no `/health` at
-all — see [the operator surface](#the-operator-surface). A draining instance
-closes its listeners, so any probe that connects already fails.
+The native sleep handler runs in the kubelet. The published image has no shell or `sleep` executable. See [the operator API](#the-operator-surface) for monitoring.
 
 ## Deploying a plane {#deploying}
 
@@ -188,40 +85,41 @@ Two artifacts run the same plane; both start from the files
 `agentplane init --serve` writes ([getting started](@/docs/getting-started.md#zero-to-governed)).
 
 **Compose** (`compose.yaml`, written beside the others) runs the `:full` image
-of the version that wrote it against Postgres. The plane starts once Postgres
-answers its health check, as the user that owns the 0600 token file — never
-root, which `init --serve` refuses — with a read-only root filesystem; the
-manifest and policy are mounted read-only and the token file as a compose
-secret, never an environment variable. Every port is published on the host's
-loopback only: A2A on `127.0.0.1:8080`, MCP on `127.0.0.1:8081`, the operator
-API on `127.0.0.1:9090`. To serve other machines, publish `8080` and `8081` on
-an address they reach, set `--url` to the public A2A endpoint, and add a
-`--mcp-allowed-host` line for every name callers use to reach the MCP port.
-Postgres requires a password `init --serve` generated (`postgres.password`,
-0600, read through `POSTGRES_PASSWORD_FILE`); the plane reads its connection
-string from `store.env` (0600) as `AGENTPLANE_STORE`, so no secret is on a
-command line. The network Postgres sits on is internal, but on Linux the host
-has an address on every bridge network, so the password — not the network — is
-what keeps a local process out.
+of the version that wrote it against Postgres.
+
+- The plane starts once Postgres answers its health check, as the user that owns
+  the 0600 token file — never root, which `init --serve` refuses — with a
+  read-only root filesystem. The manifest and policy are mounted read-only and
+  the token file as a compose secret.
+- Every port is published on the host's loopback only: A2A on `127.0.0.1:8080`,
+  MCP on `127.0.0.1:8081`, the operator API on `127.0.0.1:9090`. To serve other
+  machines, publish `8080` and `8081` on an address they reach, set `--url` to
+  the public A2A endpoint, and add a `--mcp-allowed-host` line for every name
+  callers use to reach the MCP port.
+- Postgres requires a password `init --serve` generated (`postgres.password`,
+  0600, read through `POSTGRES_PASSWORD_FILE`). The plane reads its connection
+  string from `store.env` (0600) as `AGENTPLANE_STORE`, so no secret is on a
+  command line. On Linux the host has an address on every bridge network, so the
+  password — not the network — keeps a local process out.
 
 **The Helm chart** (`deploy/helm/agentplane/`, not published to a chart
-repository) takes the manifest and policy as `--set-file` values, the token file
-only as an existing Secret, and a Postgres connection string as an existing
-Secret too (`storeSecret.existingSecret`), read into the pod's environment
-rather than its args; a `store` value holding a password is refused. The pod
-runs non-root and read-only with every capability dropped; A2A and MCP share one
-Service and the operator listener has its own `ClusterIP` Service. Rendering
-fails for more than one replica without a Postgres store, since a redb file
-admits one writer, and the grace period is the drain plus ten seconds. With more
-than one replica the shared Service sets `sessionAffinity: ClientIP`, because a
-`2025-11-25` MCP session lives in the memory of the pod that opened it and any
-other pod answers it `404`; behind an ingress that hides client addresses,
-route on the `Mcp-Session-Id` header instead. A changed manifest or policy rolls
-the Deployment: the chart reconciles nothing, because an upgrade is a rollout.
-`serve` reads the token file and the store once, at start, and never reloads
-them: a rotated Secret rolls the pod on the next `helm upgrade` (the chart
-hashes both Secrets as the cluster holds them), and otherwise needs
-`kubectl rollout restart`.
+repository) takes the manifest and policy as `--set-file` values.
+
+- **Secrets.** The token file and the Postgres connection string
+  (`storeSecret.existingSecret`) come only from existing Secrets. The string is
+  read into the pod's environment, and a `store` value holding a password is
+  refused.
+- **The pod** runs non-root and read-only with every capability dropped. A2A and
+  MCP share one Service and the operator listener has its own `ClusterIP`
+  Service. The grace period is the drain plus ten seconds.
+- **Replicas.** Rendering fails for more than one without a Postgres store. With
+  more than one, the shared Service sets `sessionAffinity: ClientIP`, because a
+  `2025-11-25` MCP session lives in the memory of the pod that opened it and any
+  other answers `404`. Behind an ingress that hides client addresses, route on
+  the `Mcp-Session-Id` header instead.
+- **Changes.** `serve` reads the manifest, policy, token file and store once, at
+  start. A changed manifest or policy rolls the Deployment, and a rotated Secret
+  does on the next `helm upgrade`; otherwise run `kubectl rollout restart`.
 
 ## Two backends, one contract
 
@@ -425,31 +323,29 @@ the sweeper testable at all, and lets a simulation drive a year of obligations
 through in milliseconds.
 
 Not every field of `SweepReport` is an alarm, and not all of them are numbers.
-`timers_fired` is the system working — its own documentation says not to alert
-on it — and `runs_recovered` is routine healing whose real message is that an
-instance died. `saturated` is a set of flags saying which passes came back full
-and so may not have seen everything that was waiting; `record` names the sealed
-run holding the tick's own evidence, when the tick did anything. Two fields sit
-apart from the counters. `evidence_lost` is the most serious thing the report
-can carry: the tick decided something — obligations breached, cases escalated —
-and the durable, tamper-evident account of who decided that and when could not
-be written. `census_unavailable` means the gauges could not be read this tick,
-so the census in the report is a default rather than a reading — a blind spot
-wearing a zero.
 
-The witness pass is the one phase whose counterparty is somebody else's server,
-which is why it runs last: a slow witness must not delay a breach or a
-recovery. `cosignatures` is evidence accumulating — the system working, like
-`timers_fired`. `witness_shortfall` is a plane running with fewer independent
-parties vouching for its history than the deployment declared it required —
-counted by distinct witness key, so one witness listed twice counts once — and
-nothing else will clear it. `witness_integrity` is a witness refusing on
-integrity grounds — the log shrank, forked, or claimed growth the witness
-could not verify — and it is reported even when the quorum was **met**,
-because two honest cosigners do not answer a third that remembers a different
-history. It is also the one sweep finding that goes to `tracing` as well as to
-the report: the audience for *a witness says this history moved* is not only
-the operator running the plane.
+- `timers_fired` is the system working, and `runs_recovered` is routine healing
+  whose real message is that an instance died.
+- `saturated` flags the passes that came back full and may not have seen
+  everything that was waiting.
+- `record` names the sealed run holding the tick's own evidence, when the tick
+  did anything.
+- `evidence_lost` is the most serious: the tick breached an obligation or
+  escalated a case, and the durable account of it could not be written.
+- `census_unavailable` means the gauges could not be read, so the census is a
+  default and not a reading.
+
+The witness pass runs last, because its counterparty is somebody else's server
+and a slow one must not delay a breach or a recovery.
+
+- `cosignatures` is evidence accumulating, which is the system working.
+- `witness_shortfall` is a plane with fewer independent parties vouching for its
+  history than the deployment declared it required, counted by distinct witness
+  key. Nothing else clears it.
+- `witness_integrity` is a witness refusing on integrity grounds: the log
+  shrank, forked, or claimed growth the witness could not verify. It is reported
+  even when the quorum was **met**, and it also goes to `tracing`, because
+  *a witness says this history moved* is not only for the plane's operator.
 
 `needs_attention()` is the alerting predicate, and it enumerates exactly what a
 human should see: `breached`, `tasks_expired` or `dead_lettered` above zero, any
@@ -462,17 +358,21 @@ the system working.
 
 ### The recovery pass: who resumes a crashed run
 
-The candidate set is exact, not heuristic. Every clean exit hands its lease
-back — sealed, failed, *suspended* — so `JournalStore::abandoned_runs` answers
-one precise question: which leases expired while still naming an owner. That is
-the set of runs somebody was executing when their process stopped, and the
-sweep resumes each one: takeover bumps the epoch, the store fences the dead
-owner's next append, and replay reads completed effects back rather than
-redoing them. A run whose last record is already its conclusion died between
-concluding and handing the lease back; the sweep finishes that — seals it or
-releases the lease — and never retries the work, whatever the outcome was. `cargo run --example recovered_run` walks the whole thing on two
-in-process instances: one dies mid-run, the other's sweep finds it by its
-lapsed lease and finishes it, no stage repeated.
+The candidate set is exact. Every clean exit hands its lease back — sealed,
+failed, *suspended* — so `JournalStore::abandoned_runs` answers one question:
+which leases expired while still naming an owner. The sweep resumes each of
+those runs. Takeover bumps the epoch, the store fences the dead owner's next
+append, and replay reads completed effects back. A run whose last record is
+already its conclusion is only sealed or released, never retried.
+
+`cargo run --example recovered_run` shows it on two in-process instances: one
+dies mid-run, and the other's sweep finishes the run with no stage repeated.
+
+A store that stops answering puts runs in the same set. The pass that met the
+outage ends with a store error. It writes no outcome, sends no further effect
+and compensates nothing, because an unreachable journal says nothing about the
+work. Its lease lapses and the sweep resumes the run from its last record once
+the store is back.
 
 Three details are worth knowing at 3 a.m.:
 
@@ -511,18 +411,13 @@ means admission acquired and died before its first append landed. No run
 exists — the atomic admission batch never committed, so nothing was declared,
 authorized or performed — and clearing the lease is the whole recovery.
 
-The claimed-event window is covered by its own pass. A delivery can die
-between an event's claim and the resume that consumes it — a crash in that
-window, or an owner that outlives the delivery's bounded retry — and the
-message then belongs to nobody: claimed, so no longer waiting; undelivered, so
-no run holds it. The delivery parks the pair, and the sweep walks the parked
-pairs — never every registered wait, whose long legitimate members would fill
-its page first — finishes those deliveries and reports each under
-`events_redelivered`. A parked wait already holds its message, so no second
-message is matched to it while it waits for redelivery; a parked wait whose run
-has since been sealed is retired rather than tried, as is every wait a run held
-when a resume repairs the seal a crash left missing. The redelivery is the
-system healing; a persistent count means deliveries keep dying, which is worth
+The claimed-event window is covered by its own pass. A delivery can die between
+an event's claim and the resume that consumes it, and the message then belongs
+to nobody. The delivery parks the pair, and the sweep finishes the parked
+deliveries and reports each under `events_redelivered`. A parked wait already
+holds its message, so no second one is matched to it. A parked wait whose run has
+since been sealed is retired, as is every wait a run held when a resume repairs a
+missing seal. A persistent count means deliveries keep dying, which is worth
 asking why.
 
 ### A finding has to be findable
@@ -585,28 +480,26 @@ a correlation key does not match what a run subscribed to, so the listing gives
 the identity and the keys and *not* the message body — that is the
 counterparty's content, and on a sealed plane it is not even readable without a
 key. A parked registration gives its config
-[redacted](https://docs.rs/agentplane/latest/agentplane/push/struct.PushConfig.html#method.redacted),
+with the token removed by `PushConfig::redacted`,
 because the token a receiver registered is its own correlation secret and a
 listing is not where it is handed back. `POST /push/rearm` answers
 `rearmed: false` when nothing was parked under that name — already live, or
 never there — rather than reporting success to somebody who would then wait for
 a sweep with nothing to do.
 
-**Grant the read verbs explicitly.** `api:run.list`, `api:run.live`,
-`api:case.list`, `api:obligation.list`, `api:deadletter.list`, `api:push.list`
-and `api:halt.list` are what an on-call person needs, plus
-`api:obligation.acknowledge` for whoever answers a breach — separate from
-reading the list, because the party allowed to see what a deployment missed is
-not automatically the party allowed to declare it answered. An allowlist built
-from route names alone will miss them; under a default-deny engine an ungranted
-verb means the backlog is refused to everybody. Enumerate `action::ALL` when
-writing rules rather than reading the route table. `api:obligation.list` is
-separate from `api:case.list` so a compliance function can be given *what did we
-miss* without the contents of every matter, and `api:task.takeover` is separate
-from `api:task.claim` so displacing an absent colleague can go to a queue lead
-without going to every reviewer. `api:run.live` is separate from `api:run.list`
-on the same principle: one enumerates what has finished, the other is a live map
-of what a tenant is doing right now.
+**Grant the read verbs explicitly.** An on-call person needs `api:run.list`,
+`api:run.live`, `api:case.list`, `api:obligation.list`, `api:deadletter.list`,
+`api:push.list` and `api:halt.list`. Under a default-deny engine an ungranted
+verb hides the backlog from everybody, so enumerate `action::ALL` when writing
+rules and not the route table. These are separate so that they can be granted
+apart:
+
+| Verb | Apart from | Because |
+|---|---|---|
+| `api:obligation.acknowledge` | `api:obligation.list` | who may see what was missed is not always who may answer for it |
+| `api:obligation.list` | `api:case.list` | a compliance function needs *what did we miss*, not every matter's contents |
+| `api:task.takeover` | `api:task.claim` | a queue lead displaces an absent colleague; not every reviewer does |
+| `api:run.live` | `api:run.list` | one is a live map of a tenant's work, the other what has finished |
 
 ### Answering a quarantine {#answering-a-quarantine}
 
@@ -707,9 +600,9 @@ known outcome — nothing may resume a sealed run, so whether the call changed t
 outside world is permanently undecided
 ```
 
-Cancelling a quarantined run is **refused**, not recorded. `cancel` promises to
-unwind and put the world back, which is the one thing a run holding an unknown
-outcome may not do; the refusal names these two verbs instead.
+Cancelling a quarantined run is **refused**, not recorded, with `--keep` as
+without: its work can be neither undone nor accepted while an outcome is
+unknown. The refusal names these two verbs instead.
 
 Three verbs, three policy actions: `api:effect.reconcile`, `api:run.reopen`,
 `api:run.abandon`. Keep them apart in your rules. The person who can look a
@@ -773,17 +666,18 @@ blob bytes behind the exported digests are present, and whether sealed state's
 keys still unwrap.
 
 Those two are `Runtime::drill`'s job, run with the stores the plane actually
-runs with: every case's blob digests read **through that case's own handle** —
-the unit-scoped address the plane wrote to, opened through the sealing
-envelope when a ring is wired — then re-hashed (`get`, never `has` — presence
-without integrity passes over altered bytes), and sealed state proven to open
-with the plaintext dropped on the spot. The report's verdict has four answers:
-**intact**; **erased by design** — a tombstone, or a destroyed key on a case
-whose erasure record accounts for it, counted and never a finding; **lost**,
-which pages — a key gone with no erasure record is lost, since a key service
-cannot tell a destroyed key from one it never held; and **the
-bytes are gone and their tombstone does not read**, which pages too — the
-erasure may well have run, and nothing left in the store can say so.
+runs with. It reads every case's blob digests **through that case's own handle**
+and hashes them again (`get`, never `has`, which passes over altered bytes), and
+proves that sealed state opens, dropping the plaintext on the spot. The verdict
+is one of four:
+
+- **intact**
+- **erased by design** — a tombstone, or a destroyed key on a case whose erasure
+  record accounts for it. Counted, never a finding.
+- **lost**, which pages. A key gone with no erasure record is lost, since a key
+  service cannot tell a destroyed key from one it never held.
+- **the bytes are gone and their tombstone does not read**, which pages too: the
+  erasure may have run, and nothing left in the store can say so.
 
 The same rehearsal has a CLI verb for deployments that never write Rust:
 `agentplane drill` opens the store the flags name, prints the report as JSON,
@@ -931,7 +825,7 @@ declaration digest the run was admitted under and the one in hand:
 It writes nothing — no lease, no conclusion, no index moves — and it reaches
 nothing: every provider, tool server and peer the manifest names is answered
 by a stand-in that refuses any call, so **no provider credential is read** and
-`--mcp` and `--peer` are refused rather than ignored. A model call's identity
+`--mcp`, `--mcp-env` and `--peer` are refused rather than ignored. A model call's identity
 includes its driver's request profile (endpoint, schema mode, streaming), which
 is deployment wiring, so the stand-in takes it from the record: the verdict is
 about the declaration, not about this machine's provider setup.
@@ -1067,15 +961,17 @@ and `agentplane --version` names the features the binary was built with.
 `--features cli` builds every verb against a redb file, with every model
 provider and the fake one. What reaches further is one feature away, and a
 build without it refuses with exit `2` and names the flag to reinstall with.
-The `:full` image carries all of these; `:slim` carries only `cli`.
+`cargo install agentplane --features cli-full` carries all of these but `dev`,
+as do the `:full` image and the Homebrew binary; `:slim` carries only `cli`.
 
 | You run | Install with |
 |---|---|
 | any verb with `--store postgres://…` | `--features cli,postgres` |
-| `run --mcp …` | `cli,mcp-http` for URLs or `cli,mcp-stdio` for child processes |
+| `run --mcp …`, `mcp check` | `cli,mcp-http` for URLs or `cli,mcp-stdio` for child processes |
 | `run --peer …` | `--features cli,a2a` |
-| `serve`, and its `--operator-addr` | `--features cli,a2a-server,cedar` |
+| `serve`, and its `--operator-addr` and `--webhook-addr` | `--features cli,a2a-server,cedar` |
 | `serve --mcp-addr`, `init --serve` | `--features cli,a2a-server,cedar,mcp-server-http` |
+| `serve --agui-addr` | `--features cli,a2a-server,cedar,ag-ui` |
 | `policy check` | `--features cli,cedar` |
 | `rearm` | a build with `push`, which `a2a-server` includes; the verb is absent otherwise |
 | `dev` | `--features dev`; no published image carries it, and the verb is absent otherwise |
@@ -1145,23 +1041,23 @@ obtained, and never repeats the value.
 different roots is a split view, which no check against the store alone can
 find. Witnesses at *different* sizes are not a split view.
 
-**How fresh the anchor is.** A witness signs a timestamp with every
-cosignature. `audit --max-checkpoint-age SECS` judges each witness key's latest
-signed time against the auditor's own clock: older than the bound — or ahead of
-it by more — is a finding; without the flag, freshness is listed as not
-checked, and `verify` never judges it. A gap bounds *when* records could have
-been cut without a witness noticing, not *whether* they were. A plane keeps the
-times fresh by declaring `serve --witness-submit URL --witness-key NAME=KEY
---log-key NAME=PATH --witness-interval SECS`: the sweeper re-submits an
-unchanged checkpoint once the interval passes, an interval shorter than
-`--sweep-every` is refused, and one with no witness is refused at build. One
-`--witness-submit` URL given twice is refused, since a quorum counts distinct
-witnesses. The
-second reader checks the same cosignatures on a note anchor under its own
-`--witness-key NAME=BASE64`, and judges freshness under `--max-checkpoint-age
-SECS` (with `--now RFC3339` for a fixed clock) by the same rule; a time whose
-cosignature did not verify is an unauthenticated number, and neither reader
-judges it.
+**How fresh the anchor is.** A witness signs a timestamp with every cosignature.
+`audit --max-checkpoint-age SECS` judges each witness key's latest signed time
+against the auditor's own clock: older than the bound, or ahead of it by more, is
+a finding. Without the flag, freshness is listed as not checked, and `verify`
+never judges it. A gap bounds *when* records could have been cut without a
+witness noticing, not *whether* they were.
+
+A plane keeps the times fresh with `serve --witness-submit URL --witness-key
+NAME=KEY --log-key NAME=PATH --witness-interval SECS`: the sweeper submits an
+unchanged checkpoint again once the interval passes. Refused are an interval
+shorter than `--sweep-every`, one with no witness, and one `--witness-submit`
+URL given twice, since a quorum counts distinct witnesses.
+
+The second reader applies the same rule to a note anchor with
+`--witness-key NAME=BASE64` and `--max-checkpoint-age SECS` (and `--now RFC3339`
+for a fixed clock). Neither reader judges a time whose cosignature did not
+verify.
 
 **A grader's verdict, bound to what it judged.** `agentplane bind <export>
 --run R [--last-seq N] --content FILE --out SIDECAR` writes an unsigned
@@ -1193,22 +1089,21 @@ It rebuilds the case layer beside the journal: every matter is queryable again
 erasure walks, the legal holds that stop a retention pass from erasing a
 matter, and the erasure record that keeps an erased case erased — and the
 conformance battery holds the import to every one of those read paths on both
-backends. A store
-that already holds a case refuses it: a restore rebuilds a case layer, it does
-not merge one.
+backends. A store that already holds one of the file's cases, or an open case
+with one of its keys, refuses the file before anything is written: a restore
+rebuilds a case layer, it does not merge one. An obligation that breached and
+whose account was not yet written still owes it afterwards.
 
-Before anything is written, each record line must be replayable as written:
-its `hash` must cover its `raw` bytes and the chain before it, and its `v`
-must be the version this build writes. A file failing either is refused whole,
-with the store untouched — `append` re-derives every hash from what it is
-handed and stamps this build's version, so replaying such a line would rebuild
-a history the export never committed to. A target that seals payloads as it
-writes (a journal wrapped by the keyring) is refused the same way: sealed
-payloads are restored as the ciphertext they are, so restore into the unwrapped
-store and open it with the ring. A failure after the first write — the store
-refusing a write, or a rebuilt hash missing the file's — leaves a partial store
-that a retry refuses as already holding the run: discard it and restore into a
-fresh one.
+Before anything is written, each record line must be replayable as written: its
+`hash` must cover its `raw` bytes and the chain before it, and its `v` must be
+the version this build writes. A file failing either is refused whole, with the
+store untouched.
+
+A target that seals payloads as it writes is refused the same way, because
+sealed payloads are restored as the ciphertext they are. Restore into the
+unwrapped store and open it with the ring. A failure after the first write
+leaves a partial store that a retry refuses as already holding the run: discard
+it and restore into a fresh one.
 
 It replays the ordinary `append` path rather than writing rows, so every
 derived index `append` maintains is rebuilt. Runs are **sealed in log-index
@@ -1235,10 +1130,13 @@ journal, at the instant the original recorded. `restore` cannot do it — a
 resume runs the agent's own code — so the runbook step is *resume every run in
 `awaiting`*.
 
-**Four layers are not in the export at all**: the worklist and the decisions
-recorded against it, inbound events nobody claimed, webhook registrations with
-their delivery cursors, and governed memory beside the batch, quota and
-standing-authority ledgers. A decision a run already consumed survives, because
+**These are not in the export at all**: the worklist and the decisions recorded
+against it, inbound events nobody claimed, webhook registrations with their
+delivery cursors, governed memory beside the batch, quota and standing-authority
+ledgers, standing halts and cancellations not yet recorded, the manifest
+registry, and the disclosure register. **Throw each halt and request each
+cancellation again before the plane takes work**: what an operator stopped is
+otherwise running. A decision a run already consumed survives, because
 that run journaled it; one nobody had consumed does not. Re-establish webhook
 registrations by hand — nothing journals a delivery cursor, so nothing can
 rebuild one.
@@ -1329,18 +1227,17 @@ if let Some(run) = report.record {
 **A quiet tick writes nothing.**
 
 **A breach is applied first and noted after; a warning or an expiry is noted
-first and corrected if it lost.** A breach is conditional: a run that met the
-obligation after the sweep read it wins, and the store refuses the stale breach
-— so a refused breach writes nothing. An applied one is marked in the same write
-as owing its account, and the `deadline_breached` and `case_escalated` notes
-retire the mark. A crash between the breach and its notes leaves the mark, and
-the next tick notes every owed breach before it reads `due` — once. A warning,
-and a task expiry that meets an answer somebody already gave, are noted before
-they act; when the act does not apply the sweep appends `not_applied` for the
-same subject, so the last word about each subject is what happened to it. Read
-a subject's `deadline_warned` or `task_expired` as withdrawn when a
-`not_applied` follows it. An expiry that meets a person's answer also settles
-the task to that answer, so the next tick does not meet it again.
+first and corrected if it lost.**
+
+- **Breach.** A run that met the obligation after the sweep read it wins, and
+  the refused breach writes nothing. An applied one is marked in the same write
+  as owing its account, and the `deadline_breached` and `case_escalated` notes
+  retire the mark. After a crash between the two, the next tick notes every owed
+  breach once, before it reads `due`.
+- **Warning, and a task expiry that meets an answer.** When the act does not
+  apply, the sweep appends `not_applied` for the same subject. Read a subject's
+  `deadline_warned` or `task_expired` as withdrawn when a `not_applied` follows
+  it. An expiry that meets a person's answer also settles the task to it.
 
 Dead-lettered events are not in it: the event store reports how many aged out
 and not which, so they are counted in the report and the emitted event. A sweep
@@ -1632,15 +1529,15 @@ agentplane attention --store ./journal.redb
 ```
 
 A failed run is listed only when it stands on landed work nothing undid —
-`run.failed_with_landed_work`, whose remedy is `replay` to finish the work or
-`cancel` to unwind it. Any other failed run is one a resume may clear, and is
+`run.failed_with_landed_work`, whose remedy is `replay` to finish the work,
+`cancel` to unwind it or `cancel --keep` to accept it. Any other failed run is one a resume may clear, and is
 not a condition.
 
 `reconcile` establishes an effect the runtime could not decide; `quarantine`
 reopens or abandons the run afterwards; `tasks` lists the worklist and
 `decide <task> approve|reject|answer` answers one; `acknowledge` accounts for a
-breached obligation; `cancel` stops a run the ceiling or the halt will not
-release; `rearm` revives a parked push registration. Each but `rearm` requires
+breached obligation; `cancel` stops a run and undoes its finished work, or leaves
+it standing with `--keep` ([which one](@/docs/effects.md#undo-the-work-or-keep-it)); `rearm` revives a parked push registration. Each but `rearm` requires
 `--actor`, recorded as **asserted** (the same act through the API records
 `authenticated`), and `--reason`.
 
@@ -1678,6 +1575,10 @@ each differently.
 | `--addr` | `127.0.0.1:8080` | The peer surface. Loopback until you say otherwise. | `AGENTPLANE_ADDR` |
 | `--operator-addr` | off | The worklist, task decisions and `GET /runs?outcome=quarantined`, on their own listener. | `AGENTPLANE_OPERATOR_ADDR` |
 | `--mcp-addr` | off | Every agent in the file as MCP tools at `/mcp`, on its own listener — see [MCP, being served](@/docs/interop.md#mcp-being-served). | `AGENTPLANE_MCP_ADDR` |
+| `--agui-addr` | off | Every agent that declares `spec.conversation`, to web pages over AG-UI at `/agents/<name>`, on its own listener — see [a chat page that survives a reload](@/docs/web-chat.md). | `AGENTPLANE_AGUI_ADDR` |
+| `--agui-origin` | none | A page's origin that may call the AG-UI listener from a browser, as `scheme://host[:port]`. Repeatable. | — |
+| `--webhook-addr` | off | Signed webhooks at `/webhooks/<name>`, on their own listener — see [start an agent with an event](@/docs/events.md). | `AGENTPLANE_WEBHOOK_ADDR` |
+| `--webhook NAME` | none | A sender accepted on `--webhook-addr`. Its Standard Webhooks secret comes from `AGENTPLANE_WEBHOOK_SECRET_<NAME>` (`.` and `-` as `_`). Repeatable. | — |
 | `--mcp-allowed-host` | loopback | A `Host` the MCP listener answers. Required for a non-loopback `--mcp-addr`. Repeatable. | — |
 | `--mcp-allowed-origin` | none | A browser `Origin` the MCP listener accepts; any other present `Origin` is `403`. Repeatable. | — |
 | `--mcp-agent` | every agent | An agent, by `metadata.name`, to serve on `--mcp-addr`; the others are left off. Without it every agent is served and each must declare `spec.input`. Repeatable. | — |
@@ -1689,10 +1590,14 @@ each differently.
 | `--drill-every` | off | How often the recovery rehearsal runs — see [disaster recovery](#disaster-recovery). | `AGENTPLANE_DRILL_EVERY` |
 | `--drain-secs` | 25s | Bounds the stop — see [stopping an instance](#stopping-an-instance). | `AGENTPLANE_DRAIN_SECS` |
 | `--mcp NAME=COMMAND_OR_URL` | none | Reach a child process or Streamable HTTP endpoint. Repeat for each server. Remote bearers come from `AGENTPLANE_MCP_TOKEN_<NAME>`. | `AGENTPLANE_MCP` (one binding) |
+| `--mcp-env SERVER=VAR` | none | Pass one environment variable to a `--mcp` command, by name. Repeatable. A variable that is unset, or a server no `--mcp` command names, is refused. | — |
 | `--peer NAME=URL` | none | An A2A peer the manifest grants under `tool://NAME/…`, called with the token in `AGENTPLANE_PEER_TOKEN_<NAME>` (`.` and `-` as `_`; two names sharing a variable are refused). The token names nobody → [peers](@/docs/interop.md#obtaining-the-credential). Needs `a2a`. | — |
 | `--push-host` | none | Permits A2A push notifications to that exact host. Repeatable. Without one, push is not wired and the Agent Card advertises it as absent rather than claiming a capability nothing serves. | — |
 
-Use repeated `--mcp` flags for multiple tool servers. See [witness configuration](#taking-the-record-away) for export verification.
+Use repeated `--mcp` flags for multiple tool servers. A server started by
+command inherits `PATH`, `HOME`, `USER`, `SHELL`, `TERM`, the locale and the
+temporary directory, and nothing else: provider keys, peer tokens and the store
+password stay with the plane. See [witness configuration](#taking-the-record-away) for export verification.
 
 ### Identity comes from the request, never from its body
 
@@ -1796,16 +1701,17 @@ for the last slot serialise and one loses.
 back when the instance finishes with the run — including when it **suspends**.
 A resume is not gated: that work was admitted already.
 
-**Spend** bounds a period by **reserving** each run's worst case at
-admission. A run can spend its own ceiling and end one call past it per step it
-has in flight — a call's cost is known only when it returns — so admission
-holds `ceiling + width × one call` against the period, in the same store
-transaction that checks the ceiling and takes the slot, and refuses when settled
-spend plus every outstanding hold plus this one would pass the ceiling. The
-width is `max_parallel_steps`, or the admitted plan's node count, and the run is
-dispatched no wider. What one call can cost comes from the declaration: each
-model role's `max_input_tokens` plus its output ceiling, at its price (see
-[the manifest reference](@/docs/manifest.md#per-call-bound)); a Rust deployment
+**Spend** bounds a period by **reserving** each run's worst case at admission.
+A call's cost is known only when it returns, so a run can end one call past its
+ceiling per step in flight. Admission therefore holds `ceiling + width × one
+call` against the period, in the store transaction that takes the slot, and
+refuses when settled spend plus every outstanding hold plus this one would pass
+the ceiling. The width is `max_parallel_steps`, or the admitted plan's node
+count, and the run is dispatched no wider.
+
+What one call can cost comes from the declaration: each model role's
+`max_input_tokens` plus its output ceiling, at its price (see
+[the manifest reference](@/docs/manifest.md#per-call-bound)). A Rust deployment
 states it on its `Budget` as `max_call_tokens` / `max_call_minor_units`.
 `agentplane validate` prints the figure per agent.
 
@@ -1844,19 +1750,18 @@ Wiring a quota store records every active run even when all ceilings are
 `None`, so `running()` is truthful and adding a limit starts from the work
 actually in flight.
 
-Settlement is crash-safe rather than best-effort. Before a pass can dispatch an
-effect, `QuotaPassStarted` records its period and whether it owns the admission
-slot. Admission writes it with the run's first records; a resume writes it with
-the first record the resume itself appends, so a resume that appends nothing —
-one reaching the conclusion the run already holds — leaves no marker, and a
-marker is never a run's last record. At the end, `QuotaStore::settle` writes an exact `(run, epoch)` receipt,
-accrues that pass's spend, reduces the run's hold by it (releasing the rest when
-the pass concludes the run), and releases its slot in one store transaction. A
-lost acknowledgement repeats the same receipt and charges nothing twice; a
-changed retry is corruption. The run is physically sealed and its lease is
-released only after settlement succeeds. If settlement is unavailable, the
-lease expires still owned and the ordinary abandonment sweep derives the spend
-from the journal and retries it.
+Settlement survives a crash. `QuotaPassStarted` records a pass's period and
+whether it owns the admission slot before the pass can dispatch an effect:
+admission writes it with the run's first records, and a resume with the first
+record it appends. So a resume that appends nothing leaves no marker, and a
+marker is never a run's last record.
+
+At the end, `QuotaStore::settle` writes an exact `(run, epoch)` receipt, accrues
+the pass's spend, reduces the run's hold and releases its slot in one store
+transaction. A lost acknowledgement repeats the same receipt and charges nothing
+twice; a changed retry is corruption. The run is sealed and its lease released
+only after settlement succeeds. If it is unavailable, the lease expires still
+owned and the abandonment sweep retries it from the journal.
 
 The journal and quota store may be separate systems; this is not one
 distributed transaction. It converges after a transient outage on either side,
@@ -1969,18 +1874,19 @@ command could open the store.
 **A lift is recorded, and `--actor` is required for it too.** Before the row
 goes, the lift is written to the journal as the one `HaltLifted` record of a
 sealed run of its own, outcome `halt-lifted`: who lifted it and on what basis,
-when, and the whole stop it ended — scope, reason, who threw it and when. A lift
-that cannot be recorded does not happen. The record attests the instruction and
-the row as read, not that the removal succeeded; `halt list` is the answer to
-what is in force. Only the halt the record names is removed: one re-thrown
-between the read and the removal stays standing, and the lift fails naming the
-record's run, as it does when the removal itself fails (a `500` over the API).
-The answer's `removed` is `false` when another lift removed the row first.
+when, and the whole stop it ended. A lift that cannot be recorded does not
+happen. The record attests the instruction, not that the removal succeeded;
+`halt list` says what is in force.
+
+Only the halt the record names is removed. One re-thrown between the read and
+the removal stays standing, and the lift fails naming the record's run, as it
+does when the removal itself fails (a `500` over the API). The answer's `removed`
+is `false` when another lift removed the row first.
+
 `halt list --lifted` (a page of `--limit`, default 100) and
-`GET /halts?state=lifted` read the lifts back, newest first, and the runs travel in an export like any other
-sealed run. Where the stop reached a run — the `subject:` scope, the one that
-does — the run's own journal also holds both halves, with the operator from the
-halt on `AuthorityWithheld`.
+`GET /halts?state=lifted` read the lifts back, newest first. Where the stop
+reached a run — the `subject:` scope — the run's own journal also holds both
+halves, with the operator from the halt on `AuthorityWithheld`.
 
 Those commands open the store, and `redb` admits one writer **process** — so
 against the file an `agentplane serve` is holding they fail, saying so. Two ways
@@ -2030,7 +1936,8 @@ An **ungoverned** run — a skill registered directly on the plane, with no
 manifest — is stopped only by a tenant halt.
 
 A peer over A2A receives `-32030` with the `ErrorInfo` reason `HALTED` and a
-fixed message that carries none of the operator's words. A batch pass returns
+fixed message that carries none of the operator's words. An MCP host receives a
+tool result with `isError` and the same sentence, so its model reads it. A batch pass returns
 the halt as its error and leaves the items it stopped pending; the next pass
 admits them again.
 
@@ -2065,7 +1972,7 @@ whether a run id exists by comparing a `400` against a `404`.
 
 Each route's shape — its parameters, body, every status it can answer and the
 body of each, and the `api:` action it asks the policy — is in the
-[OpenAPI 3.1 document](/agentplane/openapi.json), which `agentplane openapi` also prints
+[OpenAPI 3.1 document](../../openapi.json), which `agentplane openapi` also prints
 (a build with the `http` feature). It describes the operator API only: the A2A
 surface is described by its Agent Card and protocol, the MCP server by its tool
 listing. No operation takes a tenant; it comes from the credential. Every
@@ -2105,11 +2012,15 @@ Copy the file; it calls operator routes and runs no agent code.
 | `GET /cases/{case}` | What has happened on this matter, and by when must it end? |
 | `GET /obligations` | What did we miss and has nobody accounted for? Longest-overdue first, and it outlives the case's closure |
 | `POST /obligations/acknowledge` | I have looked at that one — take it off the list, keep the record |
-| `POST /runs/{run}/cancel` | Stop it — `202`, because the run stops before its next effect |
+| `POST /runs/{run}/cancel` | Stop it and undo what it did — `202`, because the run stops before its next effect |
+| `POST /runs/{run}/keep` | Stop it and leave its finished work standing — `202`, and its own verb, `api:run.keep` |
+| `GET /runs/{run}/messages` | What was said in the conversation I started, and whose turn is it? → [conversations](@/docs/chat.md) |
+| `POST /runs/{run}/messages` | My next message; answers once the agent has |
+| `POST /runs/{run}/end` | I am done with this conversation |
 | `POST /runs/{run}/reconcile` | I looked it up: here is what actually happened to that effect |
 | `POST /runs/{run}/reopen` | The doubt is answered — judge the run again |
 | `POST /runs/{run}/abandon` | Nobody will ever establish what happened; close it where it stands |
-| `POST /events` | This message arrived; wake whoever wanted it |
+| `POST /events` | This message arrived; wake the run that waits for it, or start the agent that [declares it](@/docs/events.md) |
 | `GET /dead-letters` | Which messages arrived and reached nobody — the keys they were filed under, so the mismatch is visible |
 | `GET /halts` | What is stopped right now, why, and who threw it. `?state=lifted`: the recorded lifts, newest first |
 | `POST /halts` | Stop work at this scope starting — the emergency stop, reachable while the plane it stops is running |
@@ -2124,21 +2035,25 @@ Copy the file; it calls operator routes and runs no agent code.
 [CloudEvents](https://github.com/cloudevents/spec) 1.0 message in either content
 mode — structured (`Content-Type: application/cloudevents+json`) or binary
 (`ce-specversion`, `ce-id`, `ce-source`, `ce-type` headers with the data as the
-body) — and anything else is read as this plane's own
-`{id, kind, correlation, payload}` — with non-empty `id` and `kind`, for the
-same reasons the CloudEvents shape requires its three. The `type` is the event
-kind the policy gate is asked about, either way. An envelope the plane has not
-understood is a `400`, never a guess: an unknown `specversion`, a missing
-`id`/`source`/`type`, a control character in any of the three, `data_base64`,
-a repeated `ce-` header, or an extension name that is not lowercase
-alphanumeric or that shadows a core attribute. A store outage is a `503`, so
-a bus retries what a `4xx` would make it drop.
+body). Anything else is read as this plane's own
+`{id, kind, correlation, payload}`, with non-empty `id` and `kind`. The `type`
+is the event kind the policy gate is asked about, either way.
+
+An envelope the plane has not understood is a `400`: an unknown `specversion`, a
+missing `id`, `source` or `type`, a control character in any of the three,
+`data_base64`, a repeated `ce-` header, or an extension name that is not
+lowercase alphanumeric or that shadows a core attribute. A store outage is a
+`503`, so a bus retries what a `4xx` would make it drop.
 
 The `source` a run is woken under is **the authenticated caller**, never the
 one in the body, so a caller cannot deduplicate against another party's
 messages. The producer's own `source` rides inside the buffered event's id, so
 a gateway relaying two counterparties that both number their messages from one
 still delivers two events.
+
+**An event that would start an agent is asked about twice**: `api:event.deliver`
+on its kind, and `api:event.start` on the agent. A caller with the first alone
+answers waiting runs and starts nothing.
 
 **The `agentplane.` kind namespace is the plane's own.** A human task's answer
 reaches its run as an event of such a kind, so any kind in it is a `403` here,
@@ -2241,7 +2156,7 @@ run shares and `TaskStore::open` is idempotent by id. So `TaskId::derive` hashes
 the run in as well, and the field is private. The `("task", …)`
 correlation key inherits that, being derived from the id.
 
-## 🗄️ Retention and erasure {#retention-and-erasure}
+## Retention and erasure {#retention-and-erasure}
 
 A full-fidelity journal is simultaneously an asset and a GDPR liability. The
 **window** is yours to choose — a retention period is a legal decision and a
@@ -2330,7 +2245,7 @@ an address and an IBAN are a few hundred bytes and fit comfortably.
 [Erasure](@/docs/erasure.md) has the full table of what lands where;
 [regulation](@/docs/regulation.md) says the same in the obligations' own terms.
 
-## 🧯 Disaster recovery {#disaster-recovery}
+## Disaster recovery {#disaster-recovery}
 
 Two numbers and a rehearsal. The numbers are properties of *your* backup
 schedule; what this page can state is where each one comes from and what the
@@ -2413,6 +2328,9 @@ during an incident:
 | Leases | Nothing: a first lease starts one past the highest epoch the run's own journal records, so a fencing token cannot go backwards across a restore |
 | Webhook delivery cursors | Re-registration, then `POST /push/rearm`. A cursor is how far a receiver got and nothing journals it |
 | **Standing authority** | Issuing it again (`AuthorityStore::issue`). A recreated store holds none, and a draw on an authority it does not hold is refused as `AuthorityError::Unknown` |
+| **Standing halts, pending cancellations** | Throwing and requesting them again, before the plane takes work |
+| Manifest registry | Publishing the declarations again |
+| Disclosure register | Nothing: the restored plane names no earlier disclosure when it erases a matter |
 | Record signatures | The restoring store attests as its own signer. Hashes and the Merkle root are unaffected; authorship is not |
 | Activity timestamps | Nothing — the index is rebuilt, the original instants are not |
 | **Blob bytes** | Restoring the object store. The file carries each case's blob *digests*, which is what keeps erasure reachable, and never the objects |
@@ -2460,7 +2378,7 @@ isolation in both directions, a lease past the journal's highest epoch, a wait
 repaired by a resume, new work whose seal extends the restored log, and a drill
 of the restored case layer without a blob store reporting it unchecked.
 
-## 🚑 Runbook {#runbook}
+## Runbook {#runbook}
 
 | Symptom | Where to look |
 |---|---|

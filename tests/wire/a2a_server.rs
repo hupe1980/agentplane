@@ -2938,39 +2938,71 @@ async fn cancelling_a_finished_task_is_not_cancelable() {
     assert_eq!(err_code(&body), -32002, "{body:#}");
 }
 
-#[derive(Debug)]
-struct Fails;
+/// Holds one call open until the test lets it land.
+#[derive(Debug, Clone)]
+struct Gate {
+    entered: Arc<tokio::sync::Semaphore>,
+    release: Arc<tokio::sync::Semaphore>,
+}
 
-#[async_trait::async_trait]
-impl Skill for Fails {
-    fn descriptor(&self) -> SkillDescriptor {
-        SkillDescriptor::new("settlement.check").provides("settlement.check")
-    }
-
-    async fn invoke(
-        &self,
-        _cx: &mut StepCtx<'_>,
-        _input: Tainted<Value>,
-    ) -> Result<Outcome, SkillError> {
-        Err(SkillError::Other("the ledger did not answer".to_owned()))
+impl Gate {
+    fn closed() -> Self {
+        Self {
+            entered: Arc::new(tokio::sync::Semaphore::new(0)),
+            release: Arc::new(tokio::sync::Semaphore::new(0)),
+        }
     }
 }
 
-/// `CancelTask` reaches every run the runtime's stop reaches — a failed one too.
+#[derive(Debug)]
+struct Slow(Gate);
+
+#[async_trait::async_trait]
+impl agentplane::core::Effect for Slow {
+    type Output = Value;
+    fn descriptor(&self) -> agentplane::core::EffectDescriptor {
+        agentplane::core::EffectDescriptor::new("settlement.post", json!({}))
+    }
+    fn mutates(&self) -> bool {
+        true
+    }
+    async fn perform(&self) -> Result<Value, agentplane::core::EffectError> {
+        self.0.entered.add_permits(1);
+        self.0.release.acquire().await.expect("open").forget();
+        Ok(json!("posted"))
+    }
+}
+
+#[async_trait::async_trait]
+impl Skill for Slow {
+    fn descriptor(&self) -> SkillDescriptor {
+        SkillDescriptor::new("settlement.check").provides("settlement.check")
+    }
+    async fn invoke(
+        &self,
+        cx: &mut StepCtx<'_>,
+        _input: Tainted<Value>,
+    ) -> Result<Outcome, SkillError> {
+        let posted = cx.effect(Self(self.0.clone())).await?;
+        Ok(Outcome::done(posted))
+    }
+}
+
+/// **A peer that hangs up stops nothing, and one that asks again waits.**
 ///
-/// A failed run has concluded and is still resumable: its completed work
-/// stands, and stopping it is how that work gets unwound. Which runs a stop
-/// reaches is the runtime's decision; a door that refused every concluded run
-/// on its own would keep a peer from the one remedy the operator API offers
-/// for the same run.
+/// The server drops a request's future with its connection. The call in flight
+/// must still land and be recorded — cut there, it is an effect nobody can say
+/// happened. A blocking retransmission meanwhile answers when the task ends:
+/// A2A allows a blocking send no in-progress answer.
 #[tokio::test]
-async fn cancel_task_reaches_a_failed_run() {
+async fn a_disconnected_peer_cuts_no_effect_and_its_retransmit_waits_for_the_end() {
     let manifest = Manifest::parse(ONE_SKILL).expect("parse");
     let store = Arc::new(RedbStore::open_in_memory().unwrap());
+    let gate = Gate::closed();
     let rt = Runtime::builder(Arc::clone(&store) as Arc<dyn JournalStore>)
         .cases(Arc::clone(&store) as Arc<dyn CaseStore>)
         .policy(Arc::new(Recording::default()) as Arc<dyn PolicyEngine>)
-        .skill(Fails)
+        .skill(Slow(gate.clone()))
         .build();
     let router = A2aServer::new(
         rt,
@@ -2981,54 +3013,162 @@ async fn cancel_task_reaches_a_failed_run() {
     )
     .expect("wired")
     .router();
-    let (_, sent) = send(
-        &router,
-        rpc(
-            "SendMessage",
-            &json!({"message": text("go")}),
-            Some("peer-a"),
-        ),
-    )
-    .await;
-    let id = sent["result"]["task"]["id"].as_str().unwrap().to_owned();
-    let run = RunId::parse(&id).unwrap();
-    let concluded = |records: &[agentplane::journal::Record]| {
-        records.iter().rev().find_map(|record| match record.kind() {
-            RecordKind::RunConcluded { outcome, .. } => Some(outcome.clone()),
-            _ => None,
+    let message = json!({"message": text("go")});
+    let ask = || {
+        let (router, message) = (router.clone(), message.clone());
+        tokio::spawn(async move {
+            send(&router, rpc("SendMessage", &message, Some("peer-a")))
+                .await
+                .1
         })
     };
-    assert_eq!(
-        concluded(&store.read(run, 1).await.unwrap()).as_deref(),
-        Some("failed"),
-        "{sent:#}"
-    );
 
-    let (_, body) = send(
-        &router,
-        rpc("CancelTask", &json!({"id": id}), Some("peer-a")),
-    )
-    .await;
+    let first = ask();
+    gate.entered.acquire().await.unwrap().forget();
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+
+    let mut again = ask();
     assert!(
-        body.get("error").is_none(),
-        "a failed, resumable run was refused a stop the runtime accepts: {body:#}"
+        tokio::time::timeout(std::time::Duration::from_millis(400), &mut again)
+            .await
+            .is_err(),
+        "a blocking retransmission answered while the task was still working"
+    );
+    gate.release.add_permits(1);
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), again)
+        .await
+        .expect("the run died with its first caller's connection")
+        .expect("join");
+    let task = &answer["result"]["task"];
+    assert_eq!(
+        task["status"]["state"], "TASK_STATE_COMPLETED",
+        "{answer:#}"
     );
     assert_eq!(
-        concluded(&store.read(run, 1).await.unwrap()).as_deref(),
-        Some("cancelled"),
-        "the stop was answered but never reached the run"
+        gate.entered.available_permits(),
+        0,
+        "the call went out twice"
+    );
+}
+
+/// Fails until its operator has repaired what it needs.
+#[derive(Debug)]
+struct FailsUntilRepaired(Arc<std::sync::atomic::AtomicBool>);
+
+#[async_trait::async_trait]
+impl Skill for FailsUntilRepaired {
+    fn descriptor(&self) -> SkillDescriptor {
+        SkillDescriptor::new("settlement.check").provides("settlement.check")
+    }
+
+    async fn invoke(
+        &self,
+        _cx: &mut StepCtx<'_>,
+        _input: Tainted<Value>,
+    ) -> Result<Outcome, SkillError> {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            Ok(Outcome::done(Tainted::trusted(json!("settled"))))
+        } else {
+            Err(SkillError::Other("the ledger did not answer".to_owned()))
+        }
+    }
+}
+
+/// **A task a peer was told has failed stays failed**, whatever this plane's
+/// operator does with the run behind it, and from a second process too.
+///
+/// A2A forbids a terminal task from restarting, and a peer acts on that: it has
+/// closed its stream and may have asked somebody else. So every read — the
+/// poll, the listing and its filter, a subscription, a stop, and a retransmit
+/// of the original message in each submission mode — answers as it did before
+/// the operator resumed the run and it succeeded.
+#[tokio::test]
+async fn a_failed_task_stays_failed_after_its_operator_recovers_the_run() {
+    let manifest = Manifest::parse(ONE_SKILL).expect("parse");
+    let store = Arc::new(RedbStore::open_in_memory().unwrap());
+    let repaired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let plane = || {
+        let rt = Runtime::builder(Arc::clone(&store) as Arc<dyn JournalStore>)
+            .cases(Arc::clone(&store) as Arc<dyn CaseStore>)
+            .policy(Arc::new(Recording::default()) as Arc<dyn PolicyEngine>)
+            .skill(FailsUntilRepaired(Arc::clone(&repaired)))
+            .build();
+        let router = A2aServer::new(
+            Arc::clone(&rt),
+            Arc::new(HeaderAuth),
+            &card_security(),
+            &manifest,
+            "https://plane.internal/a2a",
+        )
+        .expect("wired")
+        .router();
+        (rt, router)
+    };
+    let (_, router) = plane();
+    let message = json!({"message": text("go")});
+    let ask = |router: &axum::Router, method: &'static str, params: Value| {
+        let router = router.clone();
+        async move { send(&router, rpc(method, &params, Some("peer-a"))).await.1 }
+    };
+
+    let sent = ask(&router, "SendMessage", message.clone()).await;
+    let task = &sent["result"]["task"];
+    assert_eq!(task["status"]["state"], "TASK_STATE_FAILED", "{sent:#}");
+    let id = task["id"].as_str().unwrap().to_owned();
+    let run = RunId::parse(&id).unwrap();
+    assert!(
+        !sent.to_string().contains("the ledger did not answer"),
+        "the run's own reason reached the peer: {sent:#}"
     );
 
-    // A second stop finds it stopped.
-    let (_, again) = send(
-        &router,
-        rpc("CancelTask", &json!({"id": id}), Some("peer-a")),
-    )
-    .await;
+    // A restart, a repair, and the operator's resume.
+    let (rt, router) = plane();
+    repaired.store(true, std::sync::atomic::Ordering::SeqCst);
+    let resumed = rt
+        .replay(run, agentplane::runtime::Mode::Resume)
+        .await
+        .expect("resumed");
+    assert!(
+        matches!(resumed.status, agentplane::runtime::RunStatus::Succeeded),
+        "the fixture's repair did not recover the run: {:?}",
+        resumed.status
+    );
+
+    let got = ask(&router, "GetTask", json!({"id": id})).await;
     assert_eq!(
-        err_code(&again),
+        got["result"]["status"]["state"], "TASK_STATE_FAILED",
+        "{got:#}"
+    );
+    assert!(got["result"].get("artifacts").is_none(), "{got:#}");
+    for (status, count) in [("TASK_STATE_FAILED", 1), ("TASK_STATE_COMPLETED", 0)] {
+        let listed = ask(&router, "ListTasks", json!({"status": status})).await;
+        assert_eq!(listed["result"]["totalSize"], count, "{status}: {listed:#}");
+    }
+    let again = ask(&router, "SendMessage", message.clone()).await;
+    assert_eq!(again["result"]["task"]["id"], json!(id), "{again:#}");
+    assert_eq!(
+        again["result"]["task"]["status"]["state"], "TASK_STATE_FAILED",
+        "a retransmitted message reopened a finished task: {again:#}"
+    );
+    let mut at_once = message;
+    at_once["configuration"] = json!({"returnImmediately": true});
+    let at_once = ask(&router, "SendMessage", at_once).await;
+    assert_eq!(
+        at_once["result"]["task"]["status"]["state"], "TASK_STATE_FAILED",
+        "a non-blocking retransmit called a finished task work in progress: {at_once:#}"
+    );
+    let stopped = ask(&router, "CancelTask", json!({"id": id})).await;
+    assert_eq!(
+        err_code(&stopped),
         i64::from(code::TASK_NOT_CANCELABLE),
-        "{again:#}"
+        "{stopped:#}"
+    );
+    let watched = ask(&router, "SubscribeToTask", json!({"id": id})).await;
+    assert_eq!(
+        err_code(&watched),
+        i64::from(code::UNSUPPORTED_OPERATION),
+        "{watched:#}"
     );
 }
 
@@ -6136,10 +6276,9 @@ impl JournalStore for CountsReads {
     async fn request_cancel(
         &self,
         run: RunId,
-        actor: &agentplane::core::Operator,
-        reason: &str,
+        stop: &agentplane::journal::Cancellation,
     ) -> Result<bool, agentplane::core::StoreError> {
-        self.inner.request_cancel(run, actor, reason).await
+        self.inner.request_cancel(run, stop).await
     }
     async fn cancellation(
         &self,
@@ -6392,4 +6531,110 @@ async fn an_erased_tasks_artifacts_are_not_served_from_the_cache() {
         !artifacts(&after).contains("Ada Lovelace"),
         "an erased run's answer was served from the artifact cache: {after:#}"
     );
+}
+
+#[cfg(feature = "testkit")]
+/// An agent that waits for the next message after each answer.
+const TALKER: &str = r#"
+apiVersion: agentplane.hupe1980.github.io/v1alpha1
+kind: Agent
+metadata: { name: helper, version: "1.0.0" }
+spec:
+  identity: { role: A helper. }
+  capabilities: { provides: [help] }
+  model: { provider: fake, model: m }
+  execution: { kind: completion }
+  conversation: { idle_seconds: 60, max_messages: 5 }
+  security: { max_sensitivity_egress: internal }
+  budgets: {}
+"#;
+
+/// **Another caller's conversation does not exist**, and its own caller
+/// continues it under the task's id.
+#[cfg(feature = "testkit")]
+#[tokio::test]
+async fn another_users_conversation_does_not_exist() {
+    let manifest = Manifest::parse(TALKER).expect("parse");
+    let store = Arc::new(RedbStore::open_in_memory().unwrap());
+    let fake = agentplane::testkit::FakeProvider::new();
+    fake.will_say("Hello.").will_say("Yes, C-7.");
+    let rt = Runtime::builder(Arc::clone(&store) as Arc<dyn JournalStore>)
+        .cases(Arc::clone(&store) as Arc<dyn CaseStore>)
+        .events(Arc::clone(&store) as Arc<dyn EventStore>)
+        .timers(Arc::clone(&store) as Arc<dyn agentplane::case::TimerStore>)
+        .policy(Arc::new(Recording::default()) as Arc<dyn PolicyEngine>)
+        .provider(
+            "fake",
+            Arc::clone(&fake) as Arc<dyn agentplane::model::ModelProvider>,
+        )
+        .agent(agentplane::runtime::Agent::new(&manifest))
+        .build();
+    let router = A2aServer::new(
+        rt,
+        Arc::new(HeaderAuth),
+        &card_security(),
+        &manifest,
+        "https://plane.internal/a2a",
+    )
+    .expect("policy wired")
+    .router();
+
+    let say = |id: &str, task: Option<&str>, words: &str| {
+        let mut message = json!({
+            "messageId": id, "role": "ROLE_USER", "parts": [{ "text": words }]
+        });
+        if let Some(task) = task {
+            message["taskId"] = json!(task);
+        }
+        json!({ "message": message })
+    };
+    let (_, started) = send(
+        &router,
+        rpc("SendMessage", &say("m-1", None, "hi"), Some("peer-a")),
+    )
+    .await;
+    let task = started["result"]["task"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{started:#}"))
+        .to_owned();
+    assert_eq!(
+        started["result"]["task"]["status"]["state"], "TASK_STATE_INPUT_REQUIRED",
+        "{started:#}"
+    );
+    assert!(
+        started["result"]["task"]["status"]["message"]
+            .to_string()
+            .contains("Hello."),
+        "the client was not shown the answer: {started:#}"
+    );
+
+    let nobodys = agentplane::core::RunId::generate().to_string();
+    let mut answers = Vec::new();
+    for id in [task.as_str(), nobodys.as_str()] {
+        let (status, body) = send(
+            &router,
+            rpc(
+                "SendMessage",
+                &say("m-2", Some(id), "mine?"),
+                Some("peer-b"),
+            ),
+        )
+        .await;
+        assert_eq!(err_code(&body), i64::from(code::TASK_NOT_FOUND), "{body:#}");
+        answers.push((status, body.to_string().replace(id, "ID")));
+    }
+    assert_eq!(answers[0], answers[1], "the refusal says which one exists");
+    assert_eq!(fake.calls(), 1);
+
+    let (_, next) = send(
+        &router,
+        rpc(
+            "SendMessage",
+            &say("m-3", Some(&task), "C-7?"),
+            Some("peer-a"),
+        ),
+    )
+    .await;
+    assert_eq!(next["result"]["task"]["id"], task.as_str(), "{next:#}");
+    assert!(next.to_string().contains("Yes, C-7."), "{next:#}");
 }

@@ -406,6 +406,7 @@ async fn a_crash_orphan_is_resolved_by_the_probe_rather_than_escalated() {
                         admitted_by: None,
                         served_unchained: false,
                         plane_chain: false,
+                        conversation: None,
                     },
                 ),
                 Append::new(
@@ -495,6 +496,7 @@ async fn strict_replay_of_an_orphan_neither_performs_nor_probes_nor_writes() {
                         admitted_by: None,
                         served_unchained: false,
                         plane_chain: false,
+                        conversation: None,
                     },
                 ),
                 Append::new(

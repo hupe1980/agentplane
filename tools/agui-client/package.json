@@ -1,0 +1,10 @@
+{
+  "name": "agentplane-agui-client-check",
+  "private": true,
+  "type": "module",
+  "description": "Drives a served plane with the published AG-UI client.",
+  "dependencies": {
+    "@ag-ui/client": "1.0.9",
+    "zod": "4.6.7"
+  }
+}

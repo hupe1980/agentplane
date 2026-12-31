@@ -18,7 +18,7 @@
 //! effect key and one effect is one observation. Batching would have to decide
 //! how a partial failure maps onto several effects.
 //!
-//! **A default model.** [`Embedder::revision`](crate::memory::Embedder::revision)
+//! **A default model.** [`Embedder::revision`]
 //! is in the effect key, so a guessed default would put a guess in the identity
 //! of every vector.
 

@@ -28,6 +28,7 @@ mod standing_approval;
 mod tasks;
 mod telemetry;
 mod timers;
+mod triggers;
 mod waits;
 
 /// Serialises tests that install an ambient `tracing` subscriber, and holds the

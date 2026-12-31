@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 
+use agentplane::case::CaseStore;
 use agentplane::core::{Outcome, Skill, SkillDescriptor, SkillError, Tainted};
 use agentplane::journal::JournalStore;
 use agentplane::runtime::{Runtime, StepCtx};
@@ -89,6 +90,7 @@ async fn an_open_runs_tail_is_reported_as_unpinned() {
                     admitted_by: None,
                     served_unchained: false,
                     plane_chain: false,
+                    conversation: None,
                 },
             )],
         )
@@ -1809,10 +1811,9 @@ impl JournalStore for Doctored {
     async fn request_cancel(
         &self,
         run: RunId,
-        actor: &agentplane::core::Operator,
-        reason: &str,
+        stop: &agentplane::journal::Cancellation,
     ) -> Result<bool, StoreError> {
-        self.inner.request_cancel(run, actor, reason).await
+        self.inner.request_cancel(run, stop).await
     }
     async fn cancellation(&self, run: RunId) -> Result<Option<Cancellation>, StoreError> {
         self.inner.cancellation(run).await
@@ -2341,6 +2342,7 @@ async fn a_legal_hold_survives_export_and_restore() {
                 opened_at: opened,
                 runs: Vec::<RunId>::new(),
             },
+            &[],
             &[],
             &[],
         )
@@ -3115,6 +3117,7 @@ async fn a_sealing_record_claiming_a_foreign_head_is_caught_offline() {
                         admitted_by: None,
                         served_unchained: false,
                         plane_chain: false,
+                        conversation: None,
                     },
                 ),
                 Append::new(
@@ -4047,6 +4050,7 @@ async fn admitted(store: &Arc<dyn JournalStore>, input: Value) -> (RunId, Epoch)
                     admitted_by: None,
                     served_unchained: false,
                     plane_chain: false,
+                    conversation: None,
                 },
             )],
         )
@@ -4226,6 +4230,464 @@ async fn a_restore_refuses_a_line_it_would_have_to_skip() {
     agentplane::export::from_jsonl(&fresh, None, std::io::Cursor::new(text.as_bytes()))
         .await
         .expect("the untouched file restores");
+}
+
+/// A store holding one closed matter under a hold, and its export.
+async fn held_matter() -> (agentplane::core::CaseId, Vec<Value>) {
+    use agentplane::core::{CorrelationKey, LegalHold, Operator, Timestamp};
+
+    let at = |s| Timestamp::from_unix_timestamp(s).expect("instant");
+    let origin = Arc::new(RedbStore::open_in_memory().expect("store"));
+    let cases: Arc<dyn CaseStore> = Arc::clone(&origin) as Arc<dyn CaseStore>;
+    let case = cases
+        .correlate_or_open("matter", &[CorrelationKey::new("doc", "D-1")], at(1_000))
+        .await
+        .expect("open")
+        .case_id();
+    for (name, state) in [("warned", "warned"), ("respond", "breached")] {
+        cases
+            .register_deadline(&agentplane::core::Deadline {
+                case,
+                name: name.into(),
+                resolved_at: at(2_000),
+                calendar_digest: Digest::of(b"cal"),
+                warn_at: None,
+                state: agentplane::core::DeadlineState::parse(state).expect("state"),
+                acknowledged: None,
+            })
+            .await
+            .expect("obligation");
+    }
+    cases
+        .link_blob(case, Digest::of(b"artifact"), at(1_500))
+        .await
+        .expect("link");
+    cases
+        .place_hold(
+            case,
+            &LegalHold {
+                placed_at: at(3_000),
+                reason: "litigation L-12".into(),
+                by: Operator::authenticated("counsel@example").expect("operator"),
+            },
+        )
+        .await
+        .expect("hold");
+    let mut bytes = Vec::new();
+    agentplane::export::to_jsonl(&(origin as Arc<dyn JournalStore>), &cases, &[], &mut bytes)
+        .await
+        .expect("export");
+    (case, lines(&bytes))
+}
+
+/// **An erased matter exports in the published spelling, and both readers and a
+/// restore take it.**
+#[tokio::test]
+async fn an_erased_matter_is_read_by_both_readers_and_restored() {
+    use agentplane::core::{CorrelationKey, Timestamp};
+
+    let at = |s| Timestamp::from_unix_timestamp(s).expect("instant");
+    let origin = Arc::new(RedbStore::open_in_memory().expect("store"));
+    let cases: Arc<dyn CaseStore> = Arc::clone(&origin) as Arc<dyn CaseStore>;
+    let case = cases
+        .correlate_or_open("matter", &[CorrelationKey::new("doc", "D-1")], at(1_000))
+        .await
+        .expect("open")
+        .case_id();
+    cases.close(case).await.expect("close");
+    cases
+        .begin_erasure(case, at(1_704_067_200), "art-17")
+        .await
+        .expect("begin");
+    cases.complete_erasure(case).await.expect("complete");
+
+    let mut bytes = Vec::new();
+    agentplane::export::to_jsonl(&(origin as Arc<dyn JournalStore>), &cases, &[], &mut bytes)
+        .await
+        .expect("export");
+    let block = lines(&bytes)
+        .into_iter()
+        .find(|l| l["kind"] == "agentplane.export.case")
+        .expect("a case block");
+    assert_eq!(
+        block["erasure"],
+        json!({"at": "2024-01-01T00:00:00Z", "reason": "art-17", "complete": true})
+    );
+    let report =
+        agentplane::export::verify(std::io::Cursor::new(&bytes), None, &[]).expect("readable");
+    assert!(report.is_sound(), "{:#?}", report.findings);
+    let (python, said) = second_reader_on("erased", &bytes);
+    assert!(python, "{said}");
+
+    let fresh = Arc::new(RedbStore::open_in_memory().expect("store"));
+    let restored: Arc<dyn CaseStore> = Arc::clone(&fresh) as Arc<dyn CaseStore>;
+    agentplane::export::from_jsonl(
+        &(fresh as Arc<dyn JournalStore>),
+        Some(&restored),
+        std::io::Cursor::new(&bytes),
+    )
+    .await
+    .expect("restore");
+    assert_eq!(
+        restored.erasure(case).await.expect("read"),
+        cases.erasure(case).await.expect("read")
+    );
+}
+
+/// **A case block no plane writes is a finding in both readers, and a restore
+/// refuses the file before it writes anything.**
+///
+/// Skipped instead, the block takes the matter and its legal hold with it, and
+/// the journal rebuilds to the same root: a restore that reports itself
+/// faithful and lost what somebody ordered preserved.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn a_case_block_no_plane_writes_is_refused_by_every_reader() {
+    type Edit = fn(&mut Vec<Value>, usize);
+    let (_, genuine) = held_matter().await;
+    let at = genuine
+        .iter()
+        .position(|l| l["kind"] == "agentplane.export.case")
+        .expect("a case block");
+    let damages: Vec<(&str, &str, Edit)> = vec![
+        ("no kind", "missing field `kind`", |f, at| {
+            f[at]["case"].as_object_mut().expect("case").remove("kind");
+        }),
+        ("an unknown status", "unknown variant `settled`", |f, at| {
+            f[at]["case"]["status"] = json!("settled");
+        }),
+        (
+            "a member no case has",
+            "unknown field `priority`",
+            |f, at| {
+                f[at]["case"]["priority"] = json!("high");
+            },
+        ),
+        (
+            "a malformed obligation",
+            "deadlines are malformed",
+            |f, at| {
+                f[at]["deadlines"][0]
+                    .as_object_mut()
+                    .expect("deadline")
+                    .remove("resolved_at");
+            },
+        ),
+        (
+            "another case's obligation",
+            "another case's obligation",
+            |f, at| {
+                f[at]["deadlines"][0]["case"] = json!("case_01ARZ3NDEKTSV4RRFFQ69G5FAV");
+            },
+        ),
+        (
+            "a malformed digest",
+            "blob digests are malformed",
+            |f, at| {
+                f[at]["blobs"] = json!(["00"]);
+            },
+        ),
+        ("a repeated obligation", "blob twice", |f, at| {
+            let first = f[at]["deadlines"][0].clone();
+            f[at]["deadlines"].as_array_mut().expect("list").push(first);
+        }),
+        ("no hold member", "no `hold` member", |f, at| {
+            f[at].as_object_mut().expect("block").remove("hold");
+        }),
+        ("held and erased", "both held and erased", |f, at| {
+            f[at]["case"]["status"] = json!("closed");
+            f[at]["erasure"] =
+                json!({"at": "2024-01-01T00:00:00Z", "reason": "art-17", "complete": true});
+        }),
+        ("erased and open", "erased and not closed", |f, at| {
+            f[at]["hold"] = Value::Null;
+            f[at]["erasure"] =
+                json!({"at": "2024-01-01T00:00:00Z", "reason": "art-17", "complete": true});
+        }),
+        ("an unnoted breach of nothing", "no breached", |f, at| {
+            f[at]["unnoted"] = json!(["warned"]);
+        }),
+        ("carried twice", "carried in two blocks", |f, at| {
+            let block = f[at].clone();
+            f.insert(at, block);
+            f.last_mut().expect("trailer")["cases"] = json!(2);
+        }),
+        (
+            "one key in two open cases",
+            "is claimed by open cases",
+            |f, at| {
+                let mut block = f[at].clone();
+                let other = "case_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+                block["case"]["id"] = json!(other);
+                for deadline in block["deadlines"].as_array_mut().expect("list") {
+                    deadline["case"] = json!(other);
+                }
+                f.insert(at, block);
+                f.last_mut().expect("trailer")["cases"] = json!(2);
+            },
+        ),
+        (
+            "the block removed",
+            "the trailer says 1 case(s)",
+            |f, at| {
+                f.remove(at);
+            },
+        ),
+        (
+            "a trailer with no case count",
+            "carries no `cases` count",
+            |f, _| {
+                f.last_mut()
+                    .expect("trailer")
+                    .as_object_mut()
+                    .expect("trailer")
+                    .remove("cases");
+            },
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (what, reason, damage) in damages {
+        let mut file = genuine.clone();
+        damage(&mut file, at);
+        let text = file
+            .iter()
+            .map(|v| serde_json::to_string(v).expect("line"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let rust = agentplane::export::verify(std::io::Cursor::new(text.as_bytes()), None, &[])
+            .expect("readable");
+        if !rust.findings.iter().any(|f| f.contains(reason)) {
+            failures.push(format!("{what}: verify found {:?}", rust.findings));
+        }
+        let (python, said) = second_reader_on("case-block", text.as_bytes());
+        if python || said.contains("Traceback") {
+            failures.push(format!("{what}: the second reader answered {said}"));
+        }
+        let fresh = Arc::new(RedbStore::open_in_memory().expect("store"));
+        let cases: Arc<dyn CaseStore> = Arc::clone(&fresh) as Arc<dyn CaseStore>;
+        match agentplane::export::from_jsonl(
+            &(fresh as Arc<dyn JournalStore>),
+            Some(&cases),
+            std::io::Cursor::new(text.as_bytes()),
+        )
+        .await
+        {
+            Ok(report) => failures.push(format!(
+                "{what}: restored {} case(s), faithful: {}",
+                report.cases,
+                report.is_faithful()
+            )),
+            Err(e) if !e.to_string().contains(reason) => {
+                failures.push(format!("{what}: refused for another reason: {e}"));
+            }
+            Err(_) => {}
+        }
+        if !cases.cases(None, 10).await.expect("cases").is_empty() {
+            failures.push(format!("{what}: the refusal wrote something first"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// **Both readers say that no hash covers a case block.** An edited hold or
+/// status verifies, so a clean report that did not say so would vouch for it.
+#[tokio::test]
+async fn both_readers_name_the_case_layer_as_unauthenticated() {
+    let (_, mut file) = held_matter().await;
+    for line in &mut file {
+        if line["kind"] == "agentplane.export.case" {
+            line["hold"] = Value::Null;
+        }
+    }
+    let text = file
+        .iter()
+        .map(|v| serde_json::to_string(v).expect("line"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let report = agentplane::export::verify(std::io::Cursor::new(text.as_bytes()), None, &[])
+        .expect("readable");
+    assert!(report.is_sound(), "{:#?}", report.findings);
+    let covers = "outside the hash chain";
+    assert!(
+        report.not_checked.iter().any(|n| n.contains(covers)),
+        "{:#?}",
+        report.not_checked
+    );
+    let (_, said) = second_reader_on("unauthenticated", text.as_bytes());
+    assert!(said.contains(covers), "{said}");
+
+    let (store, run) = one_run().await;
+    let bare = export_of(&store, &[run]).await;
+    let report =
+        agentplane::export::verify(std::io::Cursor::new(&bare), None, &[]).expect("readable");
+    assert!(!report.not_checked.iter().any(|n| n.contains(covers)));
+}
+
+/// **The framing members a reader knows are the ones the writer writes.**
+#[tokio::test]
+async fn a_genuine_case_block_carries_no_unknown_member() {
+    let (_, file) = held_matter().await;
+    let text = file
+        .iter()
+        .map(|v| serde_json::to_string(v).expect("line"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let report = agentplane::export::verify(std::io::Cursor::new(text.as_bytes()), None, &[])
+        .expect("readable");
+    assert!(
+        !report
+            .not_checked
+            .iter()
+            .any(|n| n.contains("does not know")),
+        "{:#?}",
+        report.not_checked
+    );
+}
+
+/// **A breach whose account was not yet written is still owed after a
+/// restore**, and what no file carries is named.
+#[tokio::test]
+async fn a_restore_keeps_the_owed_breach_and_names_what_it_lost() {
+    use agentplane::core::{CorrelationKey, Timestamp};
+
+    let at = |s| Timestamp::from_unix_timestamp(s).expect("instant");
+    let origin = Arc::new(RedbStore::open_in_memory().expect("store"));
+    let cases: Arc<dyn CaseStore> = Arc::clone(&origin) as Arc<dyn CaseStore>;
+    let case = cases
+        .correlate_or_open("matter", &[CorrelationKey::new("doc", "D-1")], at(1_000))
+        .await
+        .expect("open")
+        .case_id();
+    for name in ["owed", "noted"] {
+        cases
+            .register_deadline(&agentplane::core::Deadline {
+                case,
+                name: name.into(),
+                resolved_at: at(2_000),
+                calendar_digest: Digest::of(b"cal"),
+                warn_at: None,
+                state: agentplane::core::DeadlineState::Pending,
+                acknowledged: None,
+            })
+            .await
+            .expect("obligation");
+        assert!(
+            cases
+                .breach_deadline(case, name, at(3_000))
+                .await
+                .expect("breach")
+        );
+    }
+    cases.mark_breach_noted(case, "noted").await.expect("noted");
+
+    let mut bytes = Vec::new();
+    agentplane::export::to_jsonl(&(origin as Arc<dyn JournalStore>), &cases, &[], &mut bytes)
+        .await
+        .expect("export");
+    let (python, said) = second_reader_on("owed", &bytes);
+    assert!(python, "{said}");
+
+    let fresh = Arc::new(RedbStore::open_in_memory().expect("store"));
+    let restored: Arc<dyn CaseStore> = Arc::clone(&fresh) as Arc<dyn CaseStore>;
+    let report = agentplane::export::from_jsonl(
+        &(fresh as Arc<dyn JournalStore>),
+        Some(&restored),
+        std::io::Cursor::new(&bytes),
+    )
+    .await
+    .expect("restore");
+    let owed: Vec<String> = restored
+        .breaches_to_note(10)
+        .await
+        .expect("owed")
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    assert_eq!(owed, ["owed"]);
+    for lost in [
+        "standing halts",
+        "cancellations requested",
+        "manifest registry",
+        "disclosure register",
+    ] {
+        assert!(
+            report.not_carried.iter().any(|n| n.contains(lost)),
+            "the report does not name {lost}: {:#?}",
+            report.not_carried
+        );
+    }
+}
+
+/// **A restore refuses a case store already holding the file's matter, before
+/// the journal is written.**
+#[tokio::test]
+async fn a_restore_refuses_a_case_store_already_holding_its_matter() {
+    use agentplane::core::{CorrelationKey, Timestamp};
+
+    let (store, _) = one_run().await;
+    let runs = store.runs_by_id(None, 10).await.expect("runs");
+    let journal = lines(&export_of(&store, &runs).await);
+    let (_, matter) = held_matter().await;
+    let block = matter
+        .iter()
+        .find(|l| l["kind"] == "agentplane.export.case")
+        .expect("a case block");
+    let mut file = journal;
+    let trailer = file.len() - 1;
+    file[trailer]["cases"] = json!(1);
+    file.insert(trailer, block.clone());
+    let text = file
+        .iter()
+        .map(|v| serde_json::to_string(v).expect("line"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let target = Arc::new(RedbStore::open_in_memory().expect("store"));
+    let cases: Arc<dyn CaseStore> = Arc::clone(&target) as Arc<dyn CaseStore>;
+    cases
+        .correlate_or_open(
+            "matter",
+            &[CorrelationKey::new("doc", "D-1")],
+            Timestamp::from_unix_timestamp(1).expect("instant"),
+        )
+        .await
+        .expect("open");
+    let journal: Arc<dyn JournalStore> = target;
+    agentplane::export::from_jsonl(
+        &journal,
+        Some(&cases),
+        std::io::Cursor::new(text.as_bytes()),
+    )
+    .await
+    .expect_err("the key is held by another open case");
+    assert!(
+        journal.runs_by_id(None, 10).await.expect("runs").is_empty(),
+        "the refusal came after the journal was written"
+    );
+
+    // The same matter, already settled there: it holds no open key, and only
+    // its id says it is present.
+    let target = Arc::new(RedbStore::open_in_memory().expect("store"));
+    let cases: Arc<dyn CaseStore> = Arc::clone(&target) as Arc<dyn CaseStore>;
+    let mut settled: agentplane::core::Case =
+        serde_json::from_value(block["case"].clone()).expect("case");
+    settled.status = agentplane::core::CaseStatus::Closed;
+    cases
+        .import_case(&settled, &[], &[], &[])
+        .await
+        .expect("import");
+    let journal: Arc<dyn JournalStore> = target;
+    agentplane::export::from_jsonl(
+        &journal,
+        Some(&cases),
+        std::io::Cursor::new(text.as_bytes()),
+    )
+    .await
+    .expect_err("the case is already there");
+    assert!(
+        journal.runs_by_id(None, 10).await.expect("runs").is_empty(),
+        "the refusal came after the journal was written"
+    );
 }
 
 /// **An export whose store cannot place its runs fails rather than writing
@@ -4419,6 +4881,7 @@ async fn an_erasure_record_survives_export_and_restore() {
                 opened_at: Timestamp::from_unix_timestamp(1_600_000_000).expect("instant"),
                 runs: Vec::<RunId>::new(),
             },
+            &[],
             &[],
             &[],
         )

@@ -211,22 +211,7 @@ impl Caller {
     }
 }
 
-/// The provenance source under which a counterparty's data enters this plane:
-/// `peer:{actor}`, one spelling for every transport.
-///
-/// The `{actor}` is the **authenticated** caller, never a name the body
-/// claimed. One spelling covers every door a counterparty arrives through —
-/// operator-API events, A2A task continuations, A2A message inputs — because
-/// nothing downstream distinguishes transports: the event `source` becomes the
-/// delivered value's provenance exactly as a message input's `SourceId` does.
-/// So a protected sink field naming the one counterparty it accepts a value
-/// from would match or miss depending on which door the value came through,
-/// which is a hole shaped like a spelling. One helper, so the spellings
-/// cannot drift again; a transport-qualified variant may return only when
-/// something depends on telling transports apart, and today nothing does.
-pub(crate) fn peer_source(actor: &str) -> String {
-    format!("peer:{actor}")
-}
+pub(crate) use crate::core::event::peer_source;
 
 /// Establishes who is calling.
 ///
@@ -334,6 +319,90 @@ pub fn policy_problems(engine: &dyn crate::core::PolicyEngine) -> Vec<String> {
 #[serde(deny_unknown_fields)]
 pub struct CancelRequest {
     pub reason: String,
+}
+
+/// The next message of a conversation. Who says it is the authenticated
+/// caller; there is no field for it.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MessageRequest {
+    /// The caller's id for this message. Sending the same id again answers
+    /// with the conversation and starts nothing.
+    pub id: String,
+    /// A string is read as text, and any other JSON as it is.
+    #[schemars(extend("x-agentplane-holds" = "What to say: a string is read as text, and any other JSON as it is."))]
+    pub content: serde_json::Value,
+}
+
+/// One line of a conversation.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct LineView {
+    pub by: crate::journal::Speaker,
+    /// The caller's id for a message it sent. Absent on an answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// The journal record that holds the line.
+    pub seq: u64,
+    #[schemars(extend("x-agentplane-holds" = "The message as it was sent, or the answer as the agent gave it."))]
+    pub content: serde_json::Value,
+}
+
+/// Whose turn it is in a conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FloorView {
+    /// The agent is working, or a person must approve its answer.
+    Agent,
+    /// The next message is awaited.
+    Person,
+    /// No further message is taken.
+    Closed,
+}
+
+/// A run that is a conversation.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ConversationView {
+    pub run: String,
+    pub lines: Vec<LineView>,
+    pub floor: FloorView,
+    /// When the conversation closes if nobody writes. Present while the next
+    /// message is awaited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    /// Why no further message is taken. Present once it is closed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed_because: Option<crate::journal::Ending>,
+}
+
+impl ConversationView {
+    fn of(run: RunId, talk: crate::journal::Conversation) -> Self {
+        use crate::journal::Floor;
+        let (floor, until, closed_because) = match talk.floor {
+            Floor::Agent => (FloorView::Agent, None, None),
+            Floor::Person { until } => (
+                FloorView::Person,
+                Some(crate::core::format_timestamp(until)),
+                None,
+            ),
+            Floor::Closed(why) => (FloorView::Closed, None, Some(why)),
+        };
+        Self {
+            run: run.to_string(),
+            lines: talk
+                .lines
+                .into_iter()
+                .map(|line| LineView {
+                    by: line.by,
+                    id: line.id,
+                    seq: line.seq,
+                    content: line.content,
+                })
+                .collect(),
+            floor,
+            until,
+            closed_because,
+        }
+    }
 }
 
 /// A verdict on what a run answered. Who judged is the authenticated caller;
@@ -542,6 +611,25 @@ impl From<&crate::core::Operator> for ActorView {
     }
 }
 
+/// A stop: who asked for it, why, and what becomes of the finished work.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct StopView {
+    pub requested_by: ActorView,
+    pub reason: String,
+    pub mode: crate::core::StopMode,
+}
+
+impl From<&crate::journal::Cancellation> for StopView {
+    fn from(stop: &crate::journal::Cancellation) -> Self {
+        Self {
+            requested_by: ActorView::from(&stop.actor),
+            reason: stop.reason.clone(),
+            mode: stop.mode,
+        }
+    }
+}
+
 /// A run, to somebody working out why it has stopped.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -571,16 +659,17 @@ pub struct RunView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exhaustion: Option<crate::core::BudgetExceeded>,
     pub sealed: bool,
-    /// Who asked for this run to stop, if anyone has.
+    /// The stop standing against this run: who asked, why, and whether its
+    /// finished work is undone or kept.
     ///
     /// Shown because a run that is still `running` with a stop standing against
     /// it is a *different* situation from one nobody has touched — it is about
     /// to unwind, and an operator who cannot see that will ask again.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub cancellation_requested_by: Option<ActorView>,
+    pub stop: Option<StopView>,
     /// Whose decision this ending was, where a person made it.
     ///
-    /// Distinct from `cancellation_requested_by`, which answers *somebody has
+    /// Distinct from `stop`, which answers *somebody has
     /// asked* about a run that may still be running. This answers *who ended
     /// it*, read back from the chain: the canceller, the operator who abandoned
     /// a quarantine, or the one who crossed into this tenant. Absent for every
@@ -607,6 +696,10 @@ pub struct RunView {
     /// on every read and there is no second endpoint to remember.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub undecided: Vec<crate::core::Undecided>,
+    /// Changes this run made that landed and were not reversed: what a run
+    /// stopped with its work kept, or one that failed, left in the world.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub standing: Vec<crate::core::Standing>,
 }
 
 /// A message that arrived and reached nobody.
@@ -967,9 +1060,11 @@ struct AssessmentsView {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 struct CancelAnswer {
-    requested_by: String,
-    /// False when somebody else's stop was already standing.
+    /// Whether this request recorded the stop. False when one already stood,
+    /// and nothing about it changed.
     recorded: bool,
+    /// The stop that stands: this one, or the one that came first.
+    stop: StopView,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -1214,11 +1309,12 @@ struct RearmAnswer {
     rearmed: bool,
 }
 
-/// What became of a delivered event: `resumed` names the run it woke.
+/// What became of a delivered event: `resumed` names the run it woke and
+/// `started` the run it began, now or when it was first delivered.
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 struct DeliveryAnswer {
-    #[schemars(extend("enum" = ["resumed", "buffered", "duplicate"]))]
+    #[schemars(extend("enum" = ["resumed", "started", "buffered", "duplicate"]))]
     delivery: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     run: Option<String>,
@@ -1266,16 +1362,44 @@ where
     }
 }
 
+/// Finish `work` whether or not anybody is still waiting for it.
+///
+/// A server drops a request's future when its client disconnects. Work awaited
+/// inside that future would be cut between an effect's announcement and its
+/// result, leaving a call that did land for a person to settle.
+async fn to_completion<T, F>(work: F) -> T
+where
+    T: Send + 'static,
+    F: Future<Output = T> + Send + 'static,
+{
+    use tracing::Instrument as _;
+    match tokio::spawn(work.in_current_span()).await {
+        Ok(done) => done,
+        Err(stopped) => match stopped.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            // The process's own executor is shutting down, and this waiter
+            // goes with it.
+            Err(_) => std::future::pending().await,
+        },
+    }
+}
+
 #[cfg(feature = "a2a-server")]
 pub mod a2a;
 #[cfg(feature = "a2a-server")]
 mod a2a_stream;
+#[cfg(feature = "ag-ui")]
+pub mod agui;
 #[cfg(feature = "dev")]
 pub mod dev;
 pub mod openapi;
 #[cfg(any(feature = "dev", feature = "mcp-server-http"))]
 pub(crate) mod rebinding;
+#[cfg(any(feature = "a2a-server", feature = "ag-ui"))]
+mod streams;
 pub mod tokens;
+#[cfg(feature = "push")]
+pub mod webhook;
 
 /// The tenants this process serves, one plane each.
 ///
@@ -1567,7 +1691,13 @@ impl Api {
         for route in openapi::ROUTES {
             router = router.route(route.path, route.served());
         }
-        router.with_state(self)
+        // Several routes drive a run while the caller waits. The run is the
+        // plane's: a client that hangs up stops listening and stops nothing.
+        router
+            .layer(axum::middleware::from_fn(
+                |request: Request, next: axum::middleware::Next| to_completion(next.run(request)),
+            ))
+            .with_state(self)
     }
 
     /// Authenticate, resolve the tenant's plane, then authorize.
@@ -1716,7 +1846,18 @@ pub mod action {
     /// question, and a deployment that wants to hand an auditor a read-only
     /// credential should not have to hand them the operational roll-up too.
     pub const DRILL_READ: &str = "api:drill.read";
+    /// Stopping a run and undoing its work.
     pub const RUN_CANCEL: &str = "api:run.cancel";
+    /// Stopping a run and leaving its finished work standing.
+    ///
+    /// Its own verb: undoing puts the world back, keeping accepts what the run
+    /// did to it, and a grant of the first says nothing about the second.
+    pub const RUN_KEEP: &str = "api:run.keep";
+    /// Sending a message to a conversation, or ending it.
+    ///
+    /// A grant opens the route. The plane then hears only the caller who
+    /// started the run, whatever the rule says.
+    pub const RUN_MESSAGE: &str = "api:run.message";
     /// Handing a quarantined run back to be judged again.
     ///
     /// Its own verb rather than a widened `run.cancel`: cancelling asks for
@@ -1797,6 +1938,12 @@ pub mod action {
     /// out *stop the plane* has said nothing about who may start it.
     pub const HALT_LIFT: &str = "api:halt.lift";
     pub const EVENT_DELIVER: &str = "api:event.deliver";
+    /// Starting an agent with a delivered event, where its `spec.triggers`
+    /// names it. The resource is the agent.
+    ///
+    /// Asked beside [`EVENT_DELIVER`], so a sender may be allowed to answer
+    /// waiting runs and start nothing.
+    pub const EVENT_START: &str = "api:event.start";
     /// Reading the messages that arrived and reached nobody.
     ///
     /// Its own verb because the audience is whoever owns the *integration* —
@@ -1836,6 +1983,8 @@ pub mod action {
         ATTENTION,
         DRILL_READ,
         RUN_CANCEL,
+        RUN_KEEP,
+        RUN_MESSAGE,
         RUN_REOPEN,
         RUN_ABANDON,
         EFFECT_RECONCILE,
@@ -1856,6 +2005,7 @@ pub mod action {
         HALT_PLACE,
         HALT_LIFT,
         EVENT_DELIVER,
+        EVENT_START,
         DEADLETTER_LIST,
         PUSH_LIST,
         PUSH_REARM,
@@ -2081,6 +2231,62 @@ async fn run_output(
         label: LabelView::from(output.label()),
         output: output.peek().clone(),
     }))
+}
+
+/// What was said in a conversation the caller started.
+///
+/// Anybody else's answers as an unknown run; an operator reads the run's
+/// history. A held answer is not here until somebody approves it.
+async fn run_messages(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Uniform(Path(run)): Uniform<Path<String>>,
+) -> Result<Json<ConversationView>, ApiError> {
+    let s = api.gate(&headers, action::RUN_MESSAGE, &run).await?;
+    let id = RunId::parse(&run).map_err(|_| bad("run"))?;
+    s.plane
+        .conversation_of(id, &s.caller.actor)
+        .await
+        .map(|talk| Json(ConversationView::of(id, talk)))
+        .map_err(verdict_refused)
+}
+
+/// Send the next message, and answer once the agent did.
+///
+/// A client that gives up waiting loses nothing: the turn runs on, and the
+/// same id sent again answers with it.
+async fn say(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Uniform(Path(run)): Uniform<Path<String>>,
+    Uniform(Json(body)): Uniform<Json<MessageRequest>>,
+) -> Result<Json<ConversationView>, ApiError> {
+    let s = api.gate(&headers, action::RUN_MESSAGE, &run).await?;
+    let id = RunId::parse(&run).map_err(|_| bad("run"))?;
+    if body.id.trim().is_empty() {
+        return Err(invalid("a non-empty 'id' is required"));
+    }
+    let message = crate::core::Message::new(&s.caller.actor, body.id, body.content);
+    let plane = Arc::clone(&s.plane);
+    to_completion(async move { plane.say(id, &message).await })
+        .await
+        .map(|talk| Json(ConversationView::of(id, talk)))
+        .map_err(verdict_refused)
+}
+
+/// End a conversation.
+async fn end_conversation(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Uniform(Path(run)): Uniform<Path<String>>,
+) -> Result<Json<ConversationView>, ApiError> {
+    let s = api.gate(&headers, action::RUN_MESSAGE, &run).await?;
+    let id = RunId::parse(&run).map_err(|_| bad("run"))?;
+    let (plane, from) = (Arc::clone(&s.plane), s.caller.actor.clone());
+    to_completion(async move { plane.end_conversation(id, &from).await })
+        .await
+        .map(|talk| Json(ConversationView::of(id, talk)))
+        .map_err(verdict_refused)
 }
 
 /// Record a verdict on what a run answered.
@@ -2403,12 +2609,12 @@ async fn run_view(
         .iter()
         .find_map(|r| r.body.case.map(|c| c.to_string()));
 
-    let cancellation_requested_by = s
+    let stop = s
         .plane
         .cancellation(id)
         .await
         .map_err(|_| store_failed())?
-        .map(|c| ActorView::from(&c.actor));
+        .map(|c| StopView::from(&c));
 
     let decided_by = observed
         .as_ref()
@@ -2423,14 +2629,15 @@ async fn run_view(
         decided_by,
         exhaustion,
         sealed,
-        cancellation_requested_by,
+        stop,
         records: records.len() as u64,
         case,
         undecided: crate::journal::undecided_effects(&records),
+        standing: crate::journal::standing_effects(&records),
     }))
 }
 
-/// Stop a run.
+/// Stop a run and undo what it did.
 ///
 /// Returns `202`, not `200`: the request is durable when this returns, and the
 /// run stops before its next effect. Reporting `200` would claim the run had
@@ -2444,7 +2651,27 @@ async fn cancel_run(
     Uniform(Json(body)): Uniform<Json<CancelRequest>>,
 ) -> Result<(StatusCode, Json<CancelAnswer>), ApiError> {
     let s = api.gate(&headers, action::RUN_CANCEL, &run).await?;
-    let id = RunId::parse(&run).map_err(|_| bad("run"))?;
+    stop_run(&s, &run, &body, crate::core::StopMode::Undo).await
+}
+
+/// Stop a run and keep what it finished.
+async fn keep_run(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Uniform(Path(run)): Uniform<Path<String>>,
+    Uniform(Json(body)): Uniform<Json<CancelRequest>>,
+) -> Result<(StatusCode, Json<CancelAnswer>), ApiError> {
+    let s = api.gate(&headers, action::RUN_KEEP, &run).await?;
+    stop_run(&s, &run, &body, crate::core::StopMode::Keep).await
+}
+
+async fn stop_run(
+    s: &Session,
+    run: &str,
+    body: &CancelRequest,
+    mode: crate::core::StopMode,
+) -> Result<(StatusCode, Json<CancelAnswer>), ApiError> {
+    let id = RunId::parse(run).map_err(|_| bad("run"))?;
     // The one field of the record the operator writes, and the one a later
     // reader needs to understand why somebody stopped the work.
     if body.reason.trim().is_empty() {
@@ -2453,37 +2680,21 @@ async fn cancel_run(
 
     // The actor is the authenticated caller; `CancelRequest` has no field for
     // one. Same rule as deciding a task.
-    //
-    // Classified, not collapsed. A mistyped run id is a 404, a store outage a
-    // 500 — answering either as 409 tells the operator "somebody else got
-    // there first", which sends them to read a record that does not exist, or
-    // teaches them a retryable outage is permanent. 409 is kept for what it
-    // means: the run's state refuses the request.
-    let fresh = s
-        .plane
-        .request_cancel(
-            id,
-            &crate::core::Operator::authenticated(s.caller.actor.clone())
-                .map_err(|e| unusable_caller(&e))?,
-            &body.reason,
-        )
-        .await
-        .map_err(|e| match e {
-            crate::core::RuntimeError::Store(crate::core::StoreError::NotFound(_)) => {
-                not_found("run")
-            }
-            crate::core::RuntimeError::Store(_) => store_failed(),
-            other => ApiError(StatusCode::CONFLICT, other.to_string()),
-        })?;
+    let actor = crate::core::Operator::authenticated(s.caller.actor.clone())
+        .map_err(|e| unusable_caller(&e))?;
+    let asked = match mode {
+        crate::core::StopMode::Undo => s.plane.request_cancel(id, &actor, &body.reason).await,
+        crate::core::StopMode::Keep => s.plane.request_keep(id, &actor, &body.reason).await,
+    };
+    let receipt = asked.map_err(verdict_refused)?;
 
     Ok((
         StatusCode::ACCEPTED,
         Json(CancelAnswer {
-            requested_by: s.caller.actor,
-            // False means somebody else got there first, and *their* name is on
-            // the record. Told plainly rather than swallowed, so a second
+            // The stop that stands rather than the one asked for, so a second
             // operator does not believe they own the intervention.
-            recorded: fresh,
+            recorded: receipt.recorded,
+            stop: StopView::from(&receipt.standing),
         }),
     ))
 }
@@ -2539,7 +2750,7 @@ async fn decide_quarantine(
             decision,
         )
         .await
-        .map_err(quarantine_error)?;
+        .map_err(verdict_refused)?;
     Ok((
         StatusCode::OK,
         Json(QuarantineAnswer {
@@ -2604,7 +2815,7 @@ async fn reconcile_effect(
             &body.note,
         )
         .await
-        .map_err(quarantine_error)?;
+        .map_err(verdict_refused)?;
 
     Ok((
         StatusCode::OK,
@@ -2615,12 +2826,13 @@ async fn reconcile_effect(
     ))
 }
 
-/// Classify a resolution failure, rather than collapsing it.
+/// Classify why an operator's word about a run was refused, rather than
+/// collapsing it.
 ///
 /// A mistyped run id is a 404 and a store outage a 500; answering either as 409
 /// tells the operator the run refused them, which sends them to read a state
 /// that does not exist or teaches them a retryable outage is permanent.
-fn quarantine_error(e: crate::core::RuntimeError) -> ApiError {
+fn verdict_refused(e: crate::core::RuntimeError) -> ApiError {
     match e {
         crate::core::RuntimeError::Store(crate::core::StoreError::NotFound(_)) => not_found("run"),
         crate::core::RuntimeError::Store(_) => store_failed(),
@@ -3962,7 +4174,7 @@ async fn deliver(
     State(api): State<Api>,
     headers: HeaderMap,
     Uniform(body): Uniform<axum::body::Bytes>,
-) -> Result<Json<DeliveryAnswer>, ApiError> {
+) -> Result<Response, ApiError> {
     // Authenticated before the body is read: the parser's refusals describe
     // the shapes this route accepts, and a caller with no identity is owed
     // none of them. Authorization waits for the kind, which is in the body.
@@ -3982,39 +4194,111 @@ async fn deliver(
     // messages by naming them. Spelled `peer:{actor}` like every other door a
     // counterparty's data enters through — see [`peer_source`].
     let event = input.into_event(peer_source(&s.caller.actor));
+    let start = s.plane.starts(&event).map(|agent| {
+        api.authorize(s.caller.clone(), action::EVENT_START, agent)
+            .map(drop)
+    });
+    Ok(accept_event(&s.plane, &event, start).await)
+}
 
-    // A store outage is the plane's problem, answered 503 so a conformant bus
-    // retries; everything else is a statement about the request, and a 409 a
-    // bus treats as permanent is the honest answer only for those.
-    // A kind this plane mints for itself is forbidden rather than conflicting:
-    // it is a statement about who may send it, and no retry changes that.
-    let delivery = s.plane.deliver(&event).await.map_err(|e| match e {
-        // An erased case is a statement about the request: no retry reopens it.
-        crate::core::RuntimeError::Store(crate::core::StoreError::CaseErased { .. }) => {
-            ApiError(StatusCode::CONFLICT, e.to_string())
+/// Hand a sender's event over and say what became of it.
+///
+/// `start` is the policy's answer on starting the agent the event names, where
+/// it names one. A refusal keeps the event for a run that waits for it.
+async fn accept_event(
+    plane: &Arc<Runtime>,
+    event: &InboundEvent,
+    start: Option<Result<(), ApiError>>,
+) -> Response {
+    use crate::core::{RuntimeError, StoreError};
+    use crate::quota::QuotaError;
+
+    /// When to come back to a plane that is full, halted or going away.
+    const LATER: u64 = 10;
+
+    // The policy set could not be evaluated: nothing is delivered on a guess.
+    let refused = match start {
+        Some(Err(error)) if error.0 != StatusCode::FORBIDDEN => return error.into_response(),
+        Some(Err(error)) => Some(error),
+        _ => None,
+    };
+    let delivered = plane.deliver_from_outside(event, refused.is_none()).await;
+    if let (Some(refused), Ok(Delivery::Buffered)) = (refused, &delivered) {
+        return refused.into_response();
+    }
+    let (status, why, retry) = match delivered {
+        Ok(delivery) => {
+            // Spelled out rather than `Debug`-formatted: this is a wire
+            // contract, and a client keying on it should not break when
+            // someone renames a field.
+            let (delivery, run) = match delivery {
+                Delivery::Resumed { run } => ("resumed", Some(run.to_string())),
+                Delivery::Started { run } => ("started", Some(run.to_string())),
+                Delivery::Buffered => ("buffered", None),
+                Delivery::Duplicate => ("duplicate", None),
+            };
+            return Json(DeliveryAnswer {
+                delivery: delivery.to_owned(),
+                run,
+            })
+            .into_response();
         }
-        crate::core::RuntimeError::Store(_) => {
+        // An erased case is a statement about the request: no retry reopens it.
+        Err(e @ RuntimeError::Store(StoreError::CaseErased { .. })) => {
+            (StatusCode::CONFLICT, e.to_string(), None)
+        }
+        // A store outage is the plane's problem, answered 503 so a conformant
+        // bus retries.
+        Err(RuntimeError::Store(e)) => {
             tracing::error!(target: "agentplane::api", error = %e, "an event could not be delivered");
-            ApiError(
+            (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "the store is unavailable; retry".to_owned(),
+                Some(LATER),
             )
         }
-        crate::core::RuntimeError::ReservedEventKind { .. } => {
-            ApiError(StatusCode::FORBIDDEN, e.to_string())
+        Err(RuntimeError::QuotaExceeded(QuotaError::RateLimited { ceiling, .. })) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("this sender may start {ceiling}; retry later"),
+            // The mean time until one place in the window is free again.
+            Some(
+                ceiling
+                    .window_seconds
+                    .div_ceil(u64::from(ceiling.count.max(1))),
+            ),
+        ),
+        Err(RuntimeError::QuotaExceeded(QuotaError::Halted { .. })) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::quota::HALTED_MESSAGE.to_owned(),
+            Some(LATER),
+        ),
+        Err(RuntimeError::QuotaExceeded(_)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::quota::QUOTA_EXHAUSTED_MESSAGE.to_owned(),
+            Some(LATER),
+        ),
+        Err(RuntimeError::Draining) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::quota::DRAINING_MESSAGE.to_owned(),
+            Some(LATER),
+        ),
+        // A kind this plane mints for itself is forbidden rather than
+        // conflicting: it is a statement about who may send it.
+        Err(
+            e @ (RuntimeError::ReservedEventKind { .. }
+            | RuntimeError::PolicyDenied(_)
+            | RuntimeError::Delegation(_)),
+        ) => (StatusCode::FORBIDDEN, e.to_string(), None),
+        Err(e @ RuntimeError::EventInputMissing { .. }) => {
+            (StatusCode::UNPROCESSABLE_ENTITY, e.to_string(), None)
         }
-        _ => ApiError(StatusCode::CONFLICT, e.to_string()),
-    })?;
-
-    // Spelled out rather than `Debug`-formatted: this is a wire contract, and a
-    // client keying on it should not break when someone renames a field.
-    let (delivery, run) = match delivery {
-        Delivery::Resumed { run } => ("resumed", Some(run.to_string())),
-        Delivery::Buffered => ("buffered", None),
-        Delivery::Duplicate => ("duplicate", None),
+        Err(e) => (StatusCode::CONFLICT, e.to_string(), None),
     };
-    Ok(Json(DeliveryAnswer {
-        delivery: delivery.to_owned(),
-        run,
-    }))
+    let mut response = ApiError(status, why).into_response();
+    if let Some(seconds) = retry {
+        response
+            .headers_mut()
+            .insert(axum::http::header::RETRY_AFTER, seconds.into());
+    }
+    response
 }

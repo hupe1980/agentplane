@@ -455,6 +455,9 @@ impl<'g, 'c> EffectGroup<'g, 'c> {
                     detail,
                 });
             }
+            if self.cx.leaves_group_open(&e) {
+                return Err(e);
+            }
             // A transaction the server refused changed nothing, so the eager
             // members can still be reversed. That is the property this class
             // exists for, and it is why the failure path here is the *cheap*
@@ -474,9 +477,9 @@ impl<'g, 'c> EffectGroup<'g, 'c> {
             let resource = member.resource.clone();
             match self.cx.effect_as_member(member.effect).await {
                 Ok(v) => outputs.push(v),
-                // A pause leaves the group open: the resumed step reads the
-                // landed members back and reaches this one again.
-                Err(e) if is_pause(&e) => return Err(e),
+                // The resumed step reads the landed members back and reaches
+                // this one again.
+                Err(e) if self.cx.leaves_group_open(&e) => return Err(e),
                 // Nothing has externalised — no prior deferred member landed, no
                 // atomic member committed, and *this* member provably did not
                 // reach the world (`DidNotHappen`) — so the group can still be
@@ -490,6 +493,10 @@ impl<'g, 'c> EffectGroup<'g, 'c> {
                 Err(e) if outputs.is_empty() && !atomic_committed && !may_have_externalised(&e) => {
                     let what = format!("deferred member '{kind}' on '{resource}' failed: {e}");
                     self.cx.abort_open_group(&what).await?;
+                    // As above: a stop leaves as itself.
+                    if matches!(e, StepError::Cancelled { .. }) {
+                        return Err(e);
+                    }
                     return Err(StepError::GroupAborted { what });
                 }
                 // A member already landed — deferred, atomic, or possibly this
@@ -601,6 +608,17 @@ pub(crate) const fn is_pause(e: &StepError) -> bool {
     matches!(
         e,
         StepError::Suspended(_) | StepError::Withheld { .. } | StepError::Budget(_)
+    )
+}
+
+/// Whether this pass stopped describing the run its journal records.
+///
+/// Nothing about the group is known from here, so it is neither taken back nor
+/// reported under another error: the run is quarantined for this one.
+pub(crate) const fn is_divergence(e: &StepError) -> bool {
+    matches!(
+        e,
+        StepError::NonDeterminism { .. } | StepError::ReplayOverrun { .. }
     )
 }
 
@@ -724,6 +742,13 @@ impl<'a> StepCtx<'a> {
 
     /// Reverse every landed member, newest first, and settle the group.
     pub(crate) async fn abort_open_group(&mut self, why: &str) -> Result<(), StepError> {
+        // A stop that keeps the run's work reverses nothing, so the group stays
+        // open and the run is quarantined for a person.
+        if self.keeps()
+            && let Some(stop) = self.stopped()
+        {
+            return Err(super::ctx::stopped_by(stop));
+        }
         let Some(open) = self.open_group_mut() else {
             return Err(no_group());
         };
@@ -791,11 +816,12 @@ impl<'a> StepCtx<'a> {
     /// Exactly once per group and pass: a settlement is not an effect, so the
     /// cursor cannot dedup it, and a resumed step re-reaching its group's end
     /// at the frontier — cursor exhausted, writes enabled — would otherwise
-    /// record the same settlement twice. The recorded counts are read back
-    /// from the journal when the step starts, and they are counts because two
+    /// record the same settlement twice. The recorded endings are read back
+    /// from the journal when the step starts, and they are a queue because two
     /// *distinct* groups may legitimately share a name within one step —
     /// opened, settled, opened again — so each recorded settlement excuses
-    /// exactly one re-settlement.
+    /// exactly one re-settlement, and only one that ends the same way: a group
+    /// that aborted and now committed has two endings, and both are written.
     pub(crate) async fn settle_open_group(
         &mut self,
         outcome: GroupOutcome,
@@ -805,9 +831,8 @@ impl<'a> StepCtx<'a> {
             return Err(no_group());
         };
         if let Some(recorded) = self.recorded_groups.get_mut(&open.name)
-            && recorded.settled > 0
+            && recorded.settled.pop_front() == Some(outcome)
         {
-            recorded.settled -= 1;
             return Ok(());
         }
         self.append(RecordKind::GroupSettled {
@@ -845,6 +870,52 @@ impl GroupCommit {
         }
         a
     }
+
+    fn announced(
+        &self,
+        key: crate::core::EffectKey,
+        member: &AtomicMember,
+    ) -> crate::journal::Append {
+        self.stamp(RecordKind::EffectStarted {
+            descriptor: member.inner.descriptor(),
+            recovery: crate::core::Recovery::Retry,
+            mutates: true,
+            attempt: 1,
+            backoff_ms: 0,
+            // An atomic member binding outbound arguments is refused at
+            // registration — it would need `sink`, and a group has no
+            // labelled value to bind on its behalf.
+            outbound_label: None,
+            outbound_bytes: None,
+            content_rules: None,
+            credential: None,
+        })
+        .effect(key)
+    }
+
+    /// The members' records when the transaction did not commit: each was
+    /// asked for, and none of them happened.
+    fn refused(&self, error: &str) -> Vec<crate::journal::Append> {
+        self.members
+            .iter()
+            .flat_map(|(key, member)| {
+                [
+                    self.announced(*key, member),
+                    self.stamp(RecordKind::EffectFailed {
+                        error: error.to_owned(),
+                        spend: crate::core::Spend::ZERO,
+                        disposition: crate::core::Disposition::DidNotHappen,
+                        permanent: false,
+                        unreproducible: None,
+                        elapsed_ms: None,
+                        code: None,
+                        account: false,
+                    })
+                    .effect(*key),
+                ]
+            })
+            .collect()
+    }
 }
 
 #[async_trait::async_trait]
@@ -855,30 +926,13 @@ impl crate::journal::AtomicWork for GroupCommit {
     ) -> Result<Vec<crate::journal::Append>, crate::core::EffectError> {
         let mut appends = Vec::with_capacity(self.members.len() * 2 + 1);
         for (key, member) in &self.members {
-            let descriptor = member.inner.descriptor();
             // Announced and recorded in the same transaction as the work. The
             // announce/record split exists because an ordinary effect acts
             // *outside* the transaction that records it, leaving a window a
             // crash can land in. Here there is no window — so both records are
             // written, for the operator and for replay, but neither is load
             // bearing for recovery.
-            appends.push(
-                self.stamp(RecordKind::EffectStarted {
-                    descriptor: descriptor.clone(),
-                    recovery: crate::core::Recovery::Retry,
-                    mutates: true,
-                    attempt: 1,
-                    backoff_ms: 0,
-                    // An atomic member binding outbound arguments is refused at
-                    // registration — it would need `sink`, and a group has no
-                    // labelled value to bind on its behalf.
-                    outbound_label: None,
-                    outbound_bytes: None,
-                    content_rules: None,
-                    credential: None,
-                })
-                .effect(*key),
-            );
+            appends.push(self.announced(*key, member));
             let output = member.inner.apply(tx).await?;
             appends.push(
                 self.stamp(RecordKind::EffectDone {
@@ -918,6 +972,13 @@ impl crate::journal::AtomicWork for GroupCommit {
 }
 
 impl StepCtx<'_> {
+    /// Whether a group's commit passes this error on with the group as it is:
+    /// a pause and an outage are answered by a resume, and a divergence by a
+    /// person.
+    fn leaves_group_open(&self, e: &StepError) -> bool {
+        is_pause(e) || is_divergence(e) || self.outage().is_some()
+    }
+
     /// Whether this run's store can lend a resource its transaction.
     pub(crate) fn store_is_atomic(&self) -> bool {
         self.journal().atomic().is_some()
@@ -937,6 +998,8 @@ impl StepCtx<'_> {
         members: Vec<AtomicMember>,
     ) -> Result<(), StepError> {
         let mut keyed = Vec::with_capacity(members.len());
+        // How the recorded transaction was refused, if it was.
+        let mut refused: Option<String> = None;
         // Every key first, in member order, as the live pass derives them:
         // replay has to recognise a refusal recorded at a *later* member's key.
         let prepared: Vec<_> = members
@@ -1006,15 +1069,21 @@ impl StepCtx<'_> {
                             return Err(stands);
                         }
                     }
+                    // The transaction was refused, and each member's record
+                    // says so. Asking the database again would let a replay
+                    // commit work whose group the journal says was taken back.
+                    Some(crate::journal::EffectReplay::Failed { error, spend, .. }) => {
+                        self.bill_replayed(spend, 0);
+                        refused.get_or_insert(error);
+                        continue;
+                    }
                     // A stop found at this member: nothing was committed, and
                     // the run ended here.
-                    Some(crate::journal::EffectReplay::Cancelled { actor, reason }) => {
-                        return Err(StepError::Cancelled { actor, reason });
+                    Some(crate::journal::EffectReplay::Cancelled(stop)) => {
+                        return Err(self.stop_found(stop));
                     }
-                    // An atomic member's records commit with its transaction,
-                    // so the only things history can hold under its key are
-                    // the pair and a gate refusal. A failure or an orphaned
-                    // announcement means the recorded run dispatched this call
+                    // An atomic member's records are written together, so an
+                    // orphaned announcement means the recorded run dispatched this call
                     // through a different protocol class than this build does
                     // — divergence the ordered key comparison cannot see,
                     // because the key matches.
@@ -1070,6 +1139,9 @@ impl StepCtx<'_> {
                 .await?;
             keyed.push((key, member));
         }
+        if let Some(error) = refused {
+            return Err(StepError::Effect(crate::core::EffectError::Rejected(error)));
+        }
         if keyed.is_empty() {
             // Everything was replayed, so the settlement is already recorded
             // too — this group committed once and is not committing again.
@@ -1092,9 +1164,23 @@ impl StepCtx<'_> {
                          and commit"
                     .to_owned(),
             })?;
-        atomic
+        let refusal = match atomic
             .append_atomic(self.run_id(), self.epoch(), &work)
-            .await?;
-        Ok(())
+            .await
+        {
+            Ok(_) => return Ok(()),
+            // Not this transaction's answer: whether it committed is unknown,
+            // or this pass no longer owns the run.
+            Err(
+                e @ (crate::core::StoreError::CommitUnknown { .. }
+                | crate::core::StoreError::Fenced { .. }
+                | crate::core::StoreError::RunSealed { .. }),
+            ) => return Err(e.into()),
+            Err(e) => e.to_string(),
+        };
+        self.append_all(work.refused(&refusal)).await?;
+        Err(StepError::Effect(crate::core::EffectError::Rejected(
+            refusal,
+        )))
     }
 }

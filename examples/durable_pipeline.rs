@@ -1,20 +1,6 @@
-//! A pipeline that crashes and resumes without redoing its work.
-//!
-//! Run with:
-//!
-//! ```sh
-//! cargo run --example durable_pipeline
-//! ```
-//!
-//! What it demonstrates, in order:
-//!
-//! 1. A run performs three externally visible stages and journals each one.
-//! 2. Strict replay re-executes the logic and performs **nothing** — every
-//!    effect is read back from the journal.
-//! 3. A run interrupted after its first stage resumes at the second, so the
-//!    first happens exactly once across both attempts.
-//! 4. Changing the code makes replay diverge, and the run is quarantined
-//!    instead of quietly rewriting history.
+//! Run `cargo run --example durable_pipeline` to compare live execution,
+//! strict replay, recovery after a simulated failure and a changed workflow.
+//! The counter increases only when a stage executes live.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -23,10 +9,7 @@ use agentplane::prelude::*;
 use agentplane::runtime::effects::Recorded;
 use serde_json::{Value, json};
 
-/// Counts how many times the outside world was actually touched.
-///
-/// The number that matters in every scenario below: it must not go up when a
-/// run is replayed.
+/// External calls across all execution passes.
 #[derive(Debug, Clone, Default)]
 struct World(Arc<AtomicUsize>);
 
@@ -36,15 +19,8 @@ impl World {
     }
 }
 
-/// A settlement pipeline: three stages, then a timestamp.
-///
-/// Two knobs, and the distinction between them is the whole lesson:
-///
-/// * `crash_at` stops the *same program* partway, the way a `kill -9` would.
-///   The journal is then a genuine prefix of a complete run, which is what
-///   makes resuming meaningful.
-/// * `stages` changes the program itself. Replaying a journal written by a
-///   different program is divergence, not recovery — and the runtime says so.
+/// `crash_at` interrupts a fixed workflow. Changing `stages` alters the
+/// workflow itself, so the recorded sequence no longer matches.
 #[derive(Debug)]
 struct Settlement {
     stages: Arc<AtomicUsize>,

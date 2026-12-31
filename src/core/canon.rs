@@ -365,6 +365,25 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A number read back is the number that was hashed. Fails without
+    /// `serde_json/float_roundtrip`, and only in a build where no other
+    /// dependency turns it on.
+    #[test]
+    fn a_float_survives_the_journal() {
+        for text in [
+            "51.248178375505404",
+            "0.1",
+            "1e-7",
+            "2.2250738585072014e-308",
+        ] {
+            let first: Value = serde_json::from_str(text).expect("a number");
+            let bytes = value_bytes(&first);
+            let second: Value = serde_json::from_slice(&bytes).expect("a number");
+            assert_eq!(value_bytes(&second), bytes, "{text} moved on the way back");
+            assert_eq!(first.as_f64(), text.parse().ok(), "{text}");
+        }
+    }
+
     /// The load-bearing assumption of every hash in this crate.
     ///
     /// If this fails, `serde_json/preserve_order` has been enabled somewhere in

@@ -4,6 +4,8 @@ mod events;
 mod tasks;
 mod timers;
 
+#[cfg(any(feature = "redb", feature = "postgres"))]
+pub(crate) use events::START_CLAIM;
 pub use events::{
     ADDRESSEE_CONCLUDED_REASON, BufferedEvent, ERASED_REASON, EventStore, Minter, Retired,
     TargetedDelivery,
@@ -68,17 +70,36 @@ pub trait CaseStore: Send + Sync + Debug {
         crate::core::TenantId::DEFAULT
     }
 
-    /// Find an **open** case matching any of these keys.
+    /// Find the **open** case these keys name. Any one of them is enough.
     ///
     /// Closed cases are not matched: a new message about a settled matter opens
     /// a new case rather than reanimating one that was concluded and audited.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::CorrelationConflict`] if the keys name two open cases.
     async fn correlate(&self, keys: &[CorrelationKey]) -> Result<Option<CaseId>, StoreError>;
 
-    /// Correlate, or open a new case if nothing matched.
+    /// Join the open case these keys name, or open one if none of them names
+    /// any.
+    ///
+    /// Any one key is enough to join, and the case **learns the rest**: every
+    /// key of the message that no open case holds is claimed for the case
+    /// joined, so a later message carrying only that key reaches the same
+    /// matter. Order and repetition of `keys` mean nothing.
+    ///
+    /// Each key must therefore identify the matter on its own. A key broader
+    /// than the matter joins everything that carries it into one case.
     ///
     /// Implementations must make this atomic. Two messages for the same new case
     /// arriving concurrently must produce one case, not two — otherwise a
     /// process fragments across cases and its obligations are tracked in neither.
+    ///
+    /// # Errors
+    ///
+    /// Each writes nothing. [`StoreError::CorrelationConflict`] if the keys
+    /// name two open cases, and [`StoreError::CaseKindMismatch`] if the case
+    /// they name is of another kind.
     async fn correlate_or_open(
         &self,
         kind: &str,
@@ -121,6 +142,10 @@ pub trait CaseStore: Send + Sync + Debug {
     /// deployment/import authority at the store boundary, never something a
     /// skill reaches.
     ///
+    /// `unnoted` names the breached obligations that still owe their account
+    /// ([`breaches_to_note`](Self::breaches_to_note)); the mark is set again so
+    /// the next sweep writes it.
+    ///
     /// Implementations must leave the imported case reachable by **every**
     /// read path — `case`, `correlate`, `by_status`, `due`, `blobs_of` — which
     /// is what the conformance battery holds them to: the read paths are the
@@ -137,9 +162,18 @@ pub trait CaseStore: Send + Sync + Debug {
         case: &Case,
         deadlines: &[Deadline],
         blobs: &[Digest],
+        unnoted: &[String],
     ) -> Result<(), StoreError>;
 
-    /// Record that a run touched this case.
+    /// Record that a run touched this case. Attaching it again does nothing,
+    /// whatever has become of the case since.
+    ///
+    /// # Errors
+    ///
+    /// For a run not yet attached: [`StoreError::NotFound`] if there is no such
+    /// case, [`StoreError::CaseErased`] if it carries an erasure marker, and
+    /// [`StoreError::CaseClosed`] if it is closed. The check and the write are
+    /// one decision, so a run cannot join a matter closing beside it.
     async fn attach_run(&self, case: CaseId, run: RunId) -> Result<(), StoreError>;
 
     /// Record that a case produced a blob.
@@ -156,7 +190,9 @@ pub trait CaseStore: Send + Sync + Debug {
     ///
     /// # Errors
     ///
-    /// If the store rejects the write.
+    /// [`StoreError::NotFound`] if there is no such case, and
+    /// [`StoreError::CaseErased`] if it carries an erasure marker: the erasure
+    /// has read the case's blobs, so one linked afterwards would outlive it.
     async fn link_blob(
         &self,
         case: CaseId,
@@ -239,7 +275,8 @@ pub trait CaseStore: Send + Sync + Debug {
     /// # Errors
     ///
     /// [`StoreError::DeadlineExists`] if the name is registered with other
-    /// terms. [`StoreError::CaseClosed`] if the matter is closed. [`close`](Self::close)
+    /// terms. [`StoreError::NotFound`] if there is no such case.
+    /// [`StoreError::CaseClosed`] if the matter is closed. [`close`](Self::close)
     /// refuses while an obligation is outstanding, and that check is worth
     /// nothing on its own: it holds at one instant, and this is the write that
     /// walks past it afterwards. Both halves are needed for *a closed case owes
@@ -478,11 +515,15 @@ pub trait CaseStore: Send + Sync + Debug {
     /// Ascending legitimately — [`release_hold`](Self::release_hold) removes
     /// entries, so the head is not permanent, and the longest-standing unlifted
     /// hold is the one that needs a question asked about it.
+    ///
+    /// `after` is the last entry's first half, as this method returned it.
+    /// Paging resumes strictly past that position, so releasing the hold it
+    /// names does not end the walk.
     async fn holds(
         &self,
-        after: Option<CaseId>,
+        after: Option<HeldCase>,
         limit: usize,
-    ) -> Result<Vec<(CaseId, LegalHold)>, StoreError>;
+    ) -> Result<Vec<(HeldCase, LegalHold)>, StoreError>;
 
     /// Cases matching a status, newest first.
     async fn by_status(&self, status: CaseStatus, limit: usize) -> Result<Vec<Case>, StoreError>;
@@ -581,6 +622,23 @@ pub struct DrillRecord {
     pub size: u64,
 }
 
+/// A held case and its place in the register, which is ordered by when each
+/// hold was placed. Displays as the case id.
+///
+/// The instant travels with the id because the id alone locates nothing once
+/// the hold it names is released.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HeldCase {
+    pub placed_at: Timestamp,
+    pub case: CaseId,
+}
+
+impl std::fmt::Display for HeldCase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.case, f)
+    }
+}
+
 /// The record an erasure leaves on its case.
 ///
 /// Written by [`CaseStore::begin_erasure`] before anything is destroyed and
@@ -591,6 +649,7 @@ pub struct DrillRecord {
 #[serde(deny_unknown_fields)]
 pub struct Erasure {
     /// The instant the erasure was asked for, as its caller stated it.
+    #[serde(with = "time::serde::rfc3339")]
     pub at: Timestamp,
     /// Why, in the words of whoever asked.
     pub reason: String,
@@ -608,6 +667,50 @@ pub enum ErasureStart {
     Held(LegalHold),
     /// The case is in this status rather than closed; nothing was written.
     NotClosed(CaseStatus),
+}
+
+/// Correlation keys as a store decides on them: sorted, each once.
+///
+/// Sorted, because two transactions claiming the same keys in one order wait
+/// for each other instead of deadlocking.
+#[cfg(any(feature = "redb", feature = "postgres"))]
+pub(crate) fn canonical_keys(keys: &[CorrelationKey]) -> Vec<CorrelationKey> {
+    let mut keys = keys.to_vec();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// The one open case `matches` names, or the refusal when they name two.
+///
+/// One implementation, so both backends refuse the same sets of keys with the
+/// same words.
+#[cfg(any(feature = "redb", feature = "postgres"))]
+pub(crate) fn one_case(matches: &[(CorrelationKey, CaseId)]) -> Result<Option<CaseId>, StoreError> {
+    let Some((_, case)) = matches.first() else {
+        return Ok(None);
+    };
+    match matches.iter().find(|(_, other)| other != case) {
+        Some((key, other)) => Err(StoreError::CorrelationConflict {
+            key: key.to_string(),
+            case: case.to_string(),
+            other: other.to_string(),
+        }),
+        None => Ok(Some(*case)),
+    }
+}
+
+/// Refuse a message of one kind joining a case of another.
+#[cfg(any(feature = "redb", feature = "postgres"))]
+pub(crate) fn same_kind(case: CaseId, found: &str, requested: &str) -> Result<(), StoreError> {
+    if found == requested {
+        return Ok(());
+    }
+    Err(StoreError::CaseKindMismatch {
+        case: case.to_string(),
+        found: found.to_owned(),
+        requested: requested.to_owned(),
+    })
 }
 
 /// The refusal a write to an erased case gets.

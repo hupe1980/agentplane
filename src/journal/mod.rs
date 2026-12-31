@@ -1,13 +1,12 @@
-//! The journal: append-only, hash-chained run history.
+//! Append-only, hash-chained history for each run.
 //!
-//! This is the product. Recovery, audit, cost accounting, regression testing,
-//! and regulatory record-keeping are all views over one log — and because the
-//! audit trail *is* the recovery mechanism, it cannot silently stop working.
-//! The system would stop working with it. Logging that exists only for
-//! compliance always rots; this cannot.
+//! Recovery, replay, accounting and audit read the same records. The chain
+//! links consecutive records. Detecting a missing suffix requires a trusted
+//! checkpoint or a separately retained chain head.
 
 mod atomic;
 mod calls;
+mod conversation;
 mod failure;
 mod note;
 // Unconditional: a build with no key ring still reads an export a sealed
@@ -17,6 +16,7 @@ pub mod payload;
 mod record;
 mod replay;
 mod signal;
+mod standing;
 mod store;
 mod upcast;
 pub mod view;
@@ -26,6 +26,7 @@ mod witness_http;
 
 pub use atomic::{AtomicJournal, AtomicResource, AtomicTx, AtomicWork, SqlValue};
 pub use calls::{Call, calls};
+pub use conversation::{Conversation, Ending, Floor, Line, Speaker, conversation};
 pub use failure::{FailedEffect, failed_effect};
 pub use note::{NoteSignature, SignedNote, key_id};
 pub use record::{
@@ -36,6 +37,8 @@ pub use replay::{
     Divergence, EffectReplay, ReplayCursor, StepCursor, Unconsumed, undecided_effects,
 };
 pub use signal::{AppendSignals, AppendWatch};
+pub use standing::standing_effects;
+pub(crate) use standing::{COMPENSATED, Touch, touches, undone_steps};
 pub use store::{
     Cancellation, Checkpoint, FeedCursor, FeedPage, Head, Inclusion, JournalStore, Lease,
     WaitingRun,

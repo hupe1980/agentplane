@@ -70,6 +70,17 @@ pub(crate) fn decode_operator(
     })
 }
 
+/// A stored stop mode, or corruption: guessing one would undo work a person
+/// kept, or keep work they had undone.
+pub(crate) fn decode_stop_mode(
+    mode: &str,
+) -> Result<crate::core::StopMode, crate::core::StoreError> {
+    crate::core::StopMode::parse(mode).ok_or_else(|| crate::core::StoreError::Corrupt {
+        seq: 0,
+        detail: format!("run_cancel holds a stop mode this build does not know: '{mode}'"),
+    })
+}
+
 /// What a store keeps beside the keys, for the two rows that carry an operator.
 ///
 /// These live here rather than beside `Halt` and `LegalHold` because they are

@@ -1,9 +1,10 @@
 +++
-title = "Status"
-description = "How to pin a pre-alpha deployment, retain verifiable exports and check compatibility."
-weight = 19
+title = "Compatibility"
+description = "Pin a pre-alpha deployment and keep the artifacts you need to verify older exports."
+weight = 23
 
 [extra]
+search_title = "Pre-alpha status and compatibility"
 group = "Operate"
 +++
 

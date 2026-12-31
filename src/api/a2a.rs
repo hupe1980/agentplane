@@ -247,28 +247,8 @@ pub fn policy_problems(engine: &dyn crate::core::PolicyEngine) -> Vec<String> {
 /// The `A2A-Version` service parameter.
 const VERSION_HEADER: &str = "a2a-version";
 
-/// The one sentence a full quota answers with, beside
-/// [`code::QUOTA_EXHAUSTED`].
-///
-/// A single constant rather than `why.to_string()` at each site, because the
-/// quota error's own rendering names the counter and its ceiling — numbers an
-/// external caller has no business learning from a decline. Deliberately
-/// digit-free; the test on this path asserts exactly that.
-const QUOTA_EXHAUSTED_MESSAGE: &str =
-    "this agent cannot take the request on right now; retry later";
-
-/// The one sentence a halt answers with, beside [`code::HALTED`]. No reason,
-/// no scope: an incident's description is for the operator's own worklist.
-const HALTED_MESSAGE: &str =
-    "this agent is halted by its operator; do not retry until it is lifted";
-
-/// The one sentence a draining instance answers with, beside [`code::DRAINING`].
-///
-/// No hostname, no instance id and no grace period: which process is going away
-/// is this deployment's topology, and a caller's correct behaviour does not
-/// depend on knowing it.
-const DRAINING_MESSAGE: &str =
-    "this instance is shutting down and did not take the request on; retry";
+use super::streams::{STREAMS_PER_CALLER, StreamSlots};
+use crate::quota::{DRAINING_MESSAGE, HALTED_MESSAGE, QUOTA_EXHAUSTED_MESSAGE};
 
 /// Which of the two admission refusals a quota error is, on the wire.
 ///
@@ -357,11 +337,12 @@ pub enum TaskState {
 /// act, not the peer's — the status message carries the outcome so nobody
 /// reads it as a request for credentials.
 ///
-/// A **failed or exhausted** run is `FAILED` although the runtime can resume
-/// it: A2A has no interrupted state for "stopped until this deployment's
-/// operator acts", so the answer is the run's state at read time. The stream
-/// closes and the push registration is released as for any terminal task; an
-/// operator's resume is a fresh act, and `GetTask` then reports it working.
+/// A **failed, exhausted or quarantined** run is `FAILED` although this plane's
+/// operator can resume it: A2A has no state for "stopped until the server's own
+/// operator acts", and both interrupted states ask the *client* for something
+/// it cannot give. The task ends there for good — every read stops at that
+/// record ([`until_first_ending`](crate::runtime::until_first_ending)) — and
+/// what a later resume achieves is the operator's to report.
 ///
 /// This and [`sealed_state`] are the **same question asked on two paths**: this
 /// one answers the caller who receives the immediate `SendMessage` response, and
@@ -1143,59 +1124,6 @@ pub struct A2aServer {
     streams: StreamSlots,
 }
 
-/// Default for [`A2aServer::streams_per_caller`].
-const STREAMS_PER_CALLER: usize = 8;
-
-/// How many streams each caller holds open on this server.
-#[derive(Debug, Clone)]
-struct StreamSlots {
-    limit: usize,
-    open: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
-}
-
-impl StreamSlots {
-    fn new(limit: usize) -> Self {
-        Self {
-            limit,
-            open: Arc::default(),
-        }
-    }
-
-    /// One more stream for `actor`, or `None` at its ceiling.
-    fn claim(&self, actor: &str) -> Option<StreamSlot> {
-        let mut open = crate::core::poison::recover(&self.open);
-        let held = open.entry(actor.to_owned()).or_default();
-        if *held >= self.limit {
-            return None;
-        }
-        *held += 1;
-        Some(StreamSlot {
-            open: Arc::clone(&self.open),
-            actor: actor.to_owned(),
-        })
-    }
-}
-
-/// One open stream, given back when the stream is dropped — whether it ended
-/// or its client went away.
-#[derive(Debug)]
-pub(super) struct StreamSlot {
-    open: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
-    actor: String,
-}
-
-impl Drop for StreamSlot {
-    fn drop(&mut self) {
-        let mut open = crate::core::poison::recover(&self.open);
-        if let Some(held) = open.get_mut(&self.actor) {
-            *held = held.saturating_sub(1);
-            if *held == 0 {
-                open.remove(&self.actor);
-            }
-        }
-    }
-}
-
 /// A bounded in-process cache of sealed runs' artifact projections.
 ///
 /// A completed task's artifacts exist only as a projection of its journal, so
@@ -1324,26 +1252,12 @@ impl crate::push::Projection for A2aProjection {
     }
 
     fn terminal(&self, record: &crate::journal::Record) -> bool {
-        ends_task(record.kind())
+        crate::runtime::ends_for_its_caller(record)
     }
 
     fn namespace(&self) -> PushNamespace {
         PushNamespace::Caller
     }
-}
-
-/// Whether a record ends the task a peer is watching.
-///
-/// A conclusion in a terminal A2A state, and nothing else: a withheld run has
-/// concluded in the journal and is interrupted on this wire, so releasing its
-/// push registration there would leave the peer to learn how it ends from
-/// nobody.
-fn ends_task(kind: &RecordKind) -> bool {
-    matches!(kind, RecordKind::RunConcluded { outcome, .. } if outcome_ends_task(outcome))
-}
-
-fn outcome_ends_task(outcome: &str) -> bool {
-    super::a2a_stream::closes(sealed_state(outcome))
 }
 
 impl std::fmt::Debug for A2aServer {
@@ -1799,6 +1713,18 @@ impl A2aServer {
         Ok((run, records))
     }
 
+    /// A run's history as its peer sees it: up to its first ending — see
+    /// [`until_first_ending`](crate::runtime::until_first_ending). Every method
+    /// reads a task through here, so none of them reopens a finished one.
+    async fn task_records(&self, run: RunId) -> Result<Vec<crate::journal::Record>, RpcError> {
+        self.runtime
+            .journal()
+            .read(run, 1)
+            .await
+            .map(crate::runtime::until_first_ending)
+            .map_err(|e| internal("reading a task's journal", &e))
+    }
+
     /// [`gate_task`](Self::gate_task) for a task id already parsed.
     async fn authorized_task(
         &self,
@@ -1806,12 +1732,7 @@ impl A2aServer {
         action: &str,
         run: RunId,
     ) -> Result<Vec<crate::journal::Record>, RpcError> {
-        let records = self
-            .runtime
-            .journal()
-            .read(run, 1)
-            .await
-            .map_err(|e| internal("reading a task's journal", &e))?;
+        let records = self.task_records(run).await?;
         let owner = task_owner(&records);
         if owner != Some(caller.actor.as_str()) {
             return Err(task_not_found(run));
@@ -2214,12 +2135,7 @@ async fn stream_method(
                 Err(e) => return Err(internal("admitting a streamed message", &e)),
             }
         };
-        let records = server
-            .runtime
-            .journal()
-            .read(run, 1)
-            .await
-            .map_err(|e| internal("reading a task's journal", &e))?;
+        let records = server.task_records(run).await?;
         (run, records)
     };
 
@@ -2375,20 +2291,14 @@ fn parse_params(method: &str, value: &Value) -> Result<CommonParams, RpcError> {
     })
 }
 
-/// Answer a message aimed at a task that has already sealed.
+/// Whether this task already took this message.
 ///
-/// Decided from the task's own journal: the event store's subscription may
-/// already be retired, and routing a retransmit through `deliver_to` would
-/// answer a legitimate retry with a terminal-state error. The journal records
-/// every delivered continuation message verbatim, so the retry of the message
-/// that completed the task is recognisable there — and a *new* message aimed
-/// at a finished task stays refused.
-fn continue_sealed_task(
-    run: RunId,
-    records: &[crate::journal::Record],
-    message: &A2aMessage,
-) -> Result<RunId, RpcError> {
-    let delivered_before = records.iter().any(|record| {
+/// Decided from the task's own journal, which holds every delivered
+/// continuation verbatim: the event store's subscription is retired by then,
+/// and routing a retry through `deliver_to` would refuse a message that was
+/// accepted.
+fn took_message(records: &[crate::journal::Record], message: &A2aMessage) -> bool {
+    records.iter().any(|record| {
         matches!(
             record.kind(),
             RecordKind::EffectDone { output, .. }
@@ -2398,14 +2308,7 @@ fn continue_sealed_task(
                     .and_then(Value::as_str)
                     == Some(message.message_id.as_str())
         )
-    });
-    if delivered_before {
-        return Ok(run);
-    }
-    Err(RpcError::new(
-        code::UNSUPPORTED_OPERATION,
-        "this task has completed and is not waiting for input",
-    ))
+    })
 }
 
 /// Refuse a push configuration on a message that continues a task.
@@ -2428,6 +2331,83 @@ fn refuse_push_on_continuation(
         ));
     }
     Ok(())
+}
+
+/// Refuse a message for a task that is not resting on a wait.
+fn awaits_input(last: &RecordKind) -> Result<(), RpcError> {
+    if matches!(
+        last,
+        RecordKind::RunSuspended {
+            reason: crate::core::SuspendReason::AwaitingTime { .. }
+        }
+    ) {
+        return Err(RpcError::new(
+            code::UNSUPPORTED_OPERATION,
+            "this task is sleeping until a timer fires and cannot accept input",
+        ));
+    }
+    if !matches!(
+        last,
+        RecordKind::RunSuspended { .. } | RecordKind::RunConcluded { .. }
+    ) {
+        return Err(RpcError::new(
+            code::UNSUPPORTED_OPERATION,
+            "this task is not waiting for input",
+        ));
+    }
+    if let RecordKind::RunConcluded { outcome, .. } = last {
+        if sealed_state(outcome) == TaskState::AuthRequired {
+            return Err(RpcError::new(
+                code::UNSUPPORTED_OPERATION,
+                "this task is paused because the authority it acts under was withdrawn; \
+                 it continues when this deployment restores it, not on a message",
+            ));
+        }
+        return Err(RpcError::new(
+            code::UNSUPPORTED_OPERATION,
+            "this task has completed and is not waiting for input",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse a message that names another context than its task's.
+fn in_context(records: &[crate::journal::Record], message: &A2aMessage) -> Result<(), RpcError> {
+    match message.context_id.as_deref() {
+        Some(sent) if context_of(records).as_deref() != Some(sent) => Err(RpcError::new(
+            code::INVALID_PARAMS,
+            "message.contextId does not match the referenced task",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Send the next message to a task that is a conversation.
+///
+/// The task gate already asked whether this peer may continue its own task,
+/// and nothing here is an event another run could consume.
+async fn say(
+    server: &A2aServer,
+    caller: &Caller,
+    run: RunId,
+    message: &A2aMessage,
+) -> Result<RunId, RpcError> {
+    let said = crate::core::Message::new(&caller.actor, &message.message_id, message.to_input());
+    let runtime = Arc::clone(&server.runtime);
+    match super::to_completion(async move { runtime.say(run, &said).await }).await {
+        Ok(_) => Ok(run),
+        Err(
+            refused @ (crate::core::RuntimeError::ConversationBusy { .. }
+            | crate::core::RuntimeError::ConversationOver { .. }),
+        ) => Err(RpcError::new(
+            code::UNSUPPORTED_OPERATION,
+            refused.to_string(),
+        )),
+        Err(crate::core::RuntimeError::Store(crate::core::StoreError::NotFound(_))) => {
+            Err(task_not_found(run))
+        }
+        Err(error) => Err(internal("continuing a conversation", &error)),
+    }
 }
 
 /// Continue one interrupted A2A task with a client message.
@@ -2454,36 +2434,16 @@ async fn continue_task(
     let Some(last) = records.last() else {
         return Err(task_not_found(run));
     };
-    if matches!(
-        last.kind(),
-        RecordKind::RunSuspended {
-            reason: crate::core::SuspendReason::AwaitingTime { .. }
-        }
-    ) {
-        return Err(RpcError::new(
-            code::UNSUPPORTED_OPERATION,
-            "this task is sleeping until a timer fires and cannot accept input",
-        ));
+    if crate::journal::conversation(&records).is_some() {
+        in_context(&records, message)?;
+        return say(server, caller, run, message).await;
     }
-    if !matches!(
-        last.kind(),
-        RecordKind::RunSuspended { .. } | RecordKind::RunConcluded { .. }
-    ) {
-        return Err(RpcError::new(
-            code::UNSUPPORTED_OPERATION,
-            "this task is not waiting for input",
-        ));
+    // A retry of a message this task already took is answered with the task,
+    // whatever it is doing by now.
+    if took_message(&records, message) {
+        return Ok(run);
     }
-    if let RecordKind::RunConcluded { outcome, .. } = last.kind() {
-        if sealed_state(outcome) == TaskState::AuthRequired {
-            return Err(RpcError::new(
-                code::UNSUPPORTED_OPERATION,
-                "this task is paused because the authority it acts under was withdrawn; \
-                 it continues when this deployment restores it, not on a message",
-            ));
-        }
-        return continue_sealed_task(run, &records, message);
-    }
+    awaits_input(last.kind())?;
     // Search history rather than only the last record so a transport retry of
     // the message that completed a task can still be recognized as the same
     // `(source, messageId)` and return the current task instead of a spurious
@@ -2507,17 +2467,7 @@ async fn continue_task(
                 "this task has no input wait to continue",
             )
         })?;
-    let context = records
-        .iter()
-        .find_map(|record| record.body.case.map(|case| case.to_string()));
-    if let Some(sent) = message.context_id.as_deref()
-        && context.as_deref() != Some(sent)
-    {
-        return Err(RpcError::new(
-            code::INVALID_PARAMS,
-            "message.contextId does not match the referenced task",
-        ));
-    }
+    in_context(&records, message)?;
     // The task gate says this peer may continue its own task; this one says it
     // may supply the kind the task awaits.
     server.authorize(caller, action::EVENT_DELIVER, &kind, Some(&caller.actor))?;
@@ -2537,13 +2487,15 @@ async fn continue_task(
         // must not become is somewhere a peer can claim to be a person here.
         by: None,
     };
-    match server.runtime.deliver_to(run, &event).await {
+    let runtime = Arc::clone(&server.runtime);
+    match super::to_completion(async move { runtime.deliver_to(run, &event).await }).await {
         // `Buffered` is a success too: when the owner's lease is stalled the
         // input is held durably and the sweep resumes the run — an internal
         // error here would tell the caller a continuation failed that
         // actually succeeded-pending.
         Ok(
             crate::core::Delivery::Resumed { .. }
+            | crate::core::Delivery::Started { .. }
             | crate::core::Delivery::Duplicate
             | crate::core::Delivery::Buffered,
         ) => Ok(run),
@@ -2603,6 +2555,11 @@ async fn send_message(
     let skill = resolve_skill(server, &message)?;
     server.authorize(caller, action::MESSAGE_SEND, &skill, None)?;
     check_context(server, &message, caller).await?;
+    // Unset means the full (capped) history, per the protocol's default.
+    let history_length = params
+        .configuration
+        .as_ref()
+        .and_then(|configuration| configuration.history_length);
     if let Some(push) = &inline_push {
         validate_inline_push(server, caller, &skill, push)?;
     }
@@ -2629,9 +2586,18 @@ async fn send_message(
                 if let Some(push) = &inline_push {
                     register_push(server, push, run, 1).await?;
                 }
-                let case = task_context(server, run).await?;
+                // A retransmission of a message whose task has ended is told
+                // how it ended, never that it is under way again.
+                let records = server.task_records(run).await?;
+                if records
+                    .last()
+                    .is_some_and(crate::runtime::ends_for_its_caller)
+                {
+                    let task = load_task(server, run, &records, history_length).await?;
+                    return Ok(json!({ "task": task }));
+                }
                 Ok(json!({
-                    "task": task_of(run, TaskState::Working, "accepted", case)
+                    "task": task_of(run, TaskState::Working, "accepted", context_of(&records))
                 }))
             }
             Err(
@@ -2681,24 +2647,31 @@ async fn send_message(
     let outcome = match admission {
         crate::runtime::Admission::Fresh(outcome)
         | crate::runtime::Admission::Replayed(outcome) => outcome,
-        // Another instance is executing this message right now. The honest
-        // answer to a retry is *accepted, already in progress* — a Working
-        // task naming the run — never a retry-provoking failure.
+        // This message is executing right now, here or on another instance: a
+        // retransmission is answered when the first one would have been.
         crate::runtime::Admission::InFlight(run) => {
-            let case = task_context(server, run).await?;
-            return Ok(json!({
-                "task": task_of(run, TaskState::Working, "accepted", case)
-            }));
+            let records = rested_task(server, caller, run).await?;
+            if let Some(push) = &inline_push {
+                register_push(server, push, run, 1).await?;
+            }
+            let task = load_task(server, run, &records, history_length).await?;
+            return Ok(json!({ "task": task }));
         }
     };
 
-    let case = task_context(server, outcome.run_id).await?;
+    let records = server.task_records(outcome.run_id).await?;
+    let case = context_of(&records);
+    // The answer in hand is the task's own only if the task ended in it: a
+    // retransmitted message may find a run an operator resumed after its task
+    // had already failed, and that task stays failed.
+    let answered = matches!(outcome.status, crate::runtime::RunStatus::Succeeded)
+        && state_from_history(&records).is_some_and(|(state, _)| state == TaskState::Completed);
     // A declared `Message` reply answers the blocking send directly — A2A's
     // response is a oneof for exactly this, and it is the only path with a
     // caller still waiting to hand a message to. Returned before push
     // registration, because a response with no task has no task to push about;
     // the run and its journal exist either way.
-    if matches!(outcome.status, crate::runtime::RunStatus::Succeeded)
+    if answered
         && let Some(reply) = outcome.output.as_ref().and_then(A2aReply::of_output)
         && let Some(parts) = reply.message_parts()
     {
@@ -2718,30 +2691,13 @@ async fn send_message(
     if let Some(push) = &inline_push {
         register_push(server, push, outcome.run_id, 1).await?;
     }
-    let mut task = task_of_outcome(&outcome);
-    task.context_id = case;
-    // Unset means the full (capped) history, per the protocol's default —
-    // only an explicit `0` skips the read.
-    let history_length = params
-        .configuration
-        .as_ref()
-        .and_then(|configuration| configuration.history_length);
-    if history_length != Some(0) {
-        let records = server
-            .runtime
-            .journal()
-            .read(outcome.run_id, 1)
-            .await
-            .map_err(|_| {
-                RpcError::new(code::INTERNAL_ERROR, "the task journal could not be read")
-            })?;
-        task.history = task_history(
-            outcome.run_id,
-            &records,
-            history_length,
-            task.context_id.as_deref(),
-        );
+    if !answered {
+        let task = load_task(server, outcome.run_id, &records, history_length).await?;
+        return Ok(json!({ "task": task }));
     }
+    let mut task = task_of_outcome(&outcome);
+    task.history = task_history(outcome.run_id, &records, history_length, case.as_deref());
+    task.context_id = case;
     Ok(json!({ "task": task }))
 }
 
@@ -2751,13 +2707,56 @@ async fn run_a2a(
     input: Tainted<Value>,
     (key, terms): (String, crate::runtime::RunTerms),
 ) -> Result<crate::runtime::Admission, crate::core::RuntimeError> {
-    server
-        .runtime
-        .start(skill, input)
-        .terms(terms)
-        .once(key)
-        .run()
-        .await
+    let runtime = Arc::clone(&server.runtime);
+    let skill = skill.to_owned();
+    super::to_completion(async move {
+        runtime
+            .start(&skill, input)
+            .terms(terms)
+            .once(key)
+            .run()
+            .await
+    })
+    .await
+}
+
+/// Follow a run on the journal until its task rests: ended, or interrupted.
+///
+/// A2A lets a blocking send answer with nothing else. Only watched, never
+/// resumed: whoever holds the lease is doing the work, and the recovery sweep
+/// takes over from one that died. The wait costs what a stream costs, so it
+/// takes one of the caller's stream slots, and dropping it ends only the wait.
+async fn rested_task(
+    server: &A2aServer,
+    caller: &Caller,
+    run: RunId,
+) -> Result<Vec<crate::journal::Record>, RpcError> {
+    let _slot = server
+        .streams
+        .claim(&caller.actor)
+        .ok_or_else(|| RpcError::new(code::QUOTA_EXHAUSTED, QUOTA_EXHAUSTED_MESSAGE))?;
+    let journal = server.runtime.journal();
+    let mut follower = journal.watch(run).await;
+    let mut next = 1;
+    loop {
+        let fresh = journal
+            .read(run, next)
+            .await
+            .map_err(|e| internal("reading a task's journal", &e))?;
+        if let Some(last) = fresh.last() {
+            next = last.body.seq + 1;
+            if matches!(
+                last.kind(),
+                RecordKind::RunSuspended { .. } | RecordKind::RunConcluded { .. }
+            ) {
+                return server.task_records(run).await;
+            }
+        }
+        if server.runtime.is_draining() {
+            return Err(RpcError::new(code::DRAINING, DRAINING_MESSAGE));
+        }
+        super::streams::next_append(&mut follower).await;
+    }
 }
 
 async fn spawn_a2a(
@@ -2811,8 +2810,10 @@ fn run_terms(
     let keyed = crate::core::origin_key(&admission_source(&caller.actor), &message.message_id);
     // The authenticated peer, never a body field: the four-eyes exclusion
     // reads it, and a caller who could name it could name somebody else.
-    let terms =
-        crate::runtime::RunTerms::served(caller.acting_as.clone()).admitted_by(&caller.actor);
+    let terms = crate::runtime::RunTerms::served(caller.acting_as.clone())
+        .admitted_by(&caller.actor)
+        // A client sends its next message with the task's id.
+        .conversing(&message.message_id);
     let terms = match message.context_id.as_deref() {
         Some(context) => {
             // `check_context` has already refused this, in the same words; the
@@ -2925,18 +2926,11 @@ async fn check_context(
 /// The correlation namespace a fresh A2A context is opened under.
 const CONTEXT_KEY_NAMESPACE: &str = "a2a-message";
 
-async fn task_context(server: &A2aServer, run: RunId) -> Result<Option<String>, RpcError> {
-    server
-        .runtime
-        .journal()
-        .read(run, 1)
-        .await
-        .map_err(|_| RpcError::new(code::INTERNAL_ERROR, "the task journal could not be read"))
-        .map(|records| {
-            records
-                .iter()
-                .find_map(|record| record.body.case.map(|case| case.to_string()))
-        })
+/// The A2A context a task belongs to: its run's case.
+fn context_of(records: &[crate::journal::Record]) -> Option<String> {
+    records
+        .iter()
+        .find_map(|record| record.body.case.map(|case| case.to_string()))
 }
 
 pub(super) fn task_of_outcome(outcome: &crate::runtime::RunOutcome) -> A2aTask {
@@ -3235,12 +3229,7 @@ async fn list_tasks(
                 has_more = true;
                 continue;
             }
-            let records = server
-                .runtime
-                .journal()
-                .read(run, 1)
-                .await
-                .map_err(|e| internal("reading a task's journal", &e))?;
+            let records = server.task_records(run).await?;
             let task = task_from_records(run, &records, updated, params.history_length);
             if params
                 .context_id
@@ -3381,6 +3370,21 @@ fn task_history(
             return None;
         }
         let mut history = Vec::new();
+        if let Some(talk) = crate::journal::conversation(records) {
+            for line in talk.lines {
+                let mut message = line
+                    .content
+                    .get("$a2a_message")
+                    .filter(|_| line.by == crate::journal::Speaker::Person)
+                    .and_then(|sent| serde_json::from_value::<A2aMessage>(sent.clone()).ok())
+                    .unwrap_or_else(|| line_message(run, &line));
+                message.task_id = Some(run.to_string());
+                message.context_id = case.map(ToOwned::to_owned);
+                history.push(message);
+            }
+            let keep_from = history.len().saturating_sub(limit);
+            return Some(history.split_off(keep_from));
+        }
         for record in records {
             let input = match record.kind() {
                 RecordKind::RunAdmitted { input, .. } => Some(input),
@@ -3433,6 +3437,24 @@ fn task_history(
         }
         let keep_from = history.len().saturating_sub(limit);
         (!history.is_empty()).then(|| history.split_off(keep_from))
+    }
+}
+
+/// A line of a conversation that did not arrive as an A2A message.
+fn line_message(run: RunId, line: &crate::journal::Line) -> A2aMessage {
+    A2aMessage {
+        message_id: format!("{run}-{}", line.seq),
+        role: match line.by {
+            crate::journal::Speaker::Agent => "ROLE_AGENT",
+            crate::journal::Speaker::Person => "ROLE_USER",
+        }
+        .to_owned(),
+        parts: vec![Part::text(crate::core::conversation::words(&line.content))],
+        context_id: None,
+        task_id: None,
+        metadata: None,
+        extensions: Vec::new(),
+        reference_task_ids: Vec::new(),
     }
 }
 
@@ -3549,10 +3571,21 @@ pub(super) fn state_from_history(
 ) -> Option<(TaskState, String)> {
     let last = records.last()?;
     Some(match last.kind() {
-        RecordKind::RunSuspended { reason } => (TaskState::InputRequired, reason.to_string()),
+        RecordKind::RunSuspended { reason } => (
+            TaskState::InputRequired,
+            awaited_answer(records).unwrap_or_else(|| reason.to_string()),
+        ),
         RecordKind::RunConcluded { outcome, .. } => (sealed_state(outcome), outcome.clone()),
         _ => (TaskState::Working, "running".to_owned()),
     })
+}
+
+/// The answer a conversation at rest gave, which is what its client waits for.
+pub(super) fn awaited_answer(records: &[crate::journal::Record]) -> Option<String> {
+    let talk = crate::journal::conversation(records)?;
+    matches!(talk.floor, crate::journal::Floor::Person { .. })
+        .then(|| talk.answer().map(crate::core::conversation::words))
+        .flatten()
 }
 
 async fn cancel_task(
@@ -3563,15 +3596,21 @@ async fn cancel_task(
     let (id, records) = server
         .gate_task(caller, action::TASK_CANCEL, &params)
         .await?;
-    let Some(last) = records.last() else {
-        return Err(task_not_found(id));
-    };
-    // Which runs a stop can reach is the runtime's decision, not this door's:
-    // a failed, exhausted or withheld run has concluded and is still
-    // resumable, and stopping it is how its work gets unwound. A closed run
-    // (succeeded, cancelled, abandoned) and a quarantined one — whose unwind a
-    // quarantine forbids — are refused with A2A's code for exactly this.
-    let fresh = server
+    // A finished task is not cancelable, whatever the run behind it still
+    // allows: unwinding a failed run's standing work is a stop this plane's
+    // operator makes, and reporting it here would turn `FAILED` into
+    // `CANCELED` under a client that was told the task was over. A withheld run
+    // has not ended, and a stop reaches it.
+    if records
+        .last()
+        .is_some_and(crate::runtime::ends_for_its_caller)
+    {
+        return Err(RpcError::new(
+            code::TASK_NOT_CANCELABLE,
+            "this task has already finished",
+        ));
+    }
+    server
         .runtime
         .request_cancel(
             id,
@@ -3592,20 +3631,6 @@ async fn cancel_task(
             ),
             other => internal("requesting a cancellation", &other),
         })?;
-    // Somebody stopped it already and it has finished stopping: telling this
-    // caller a cancellation is under way would describe a stop that is over.
-    // (The runtime answers a closed run `false` rather than an error only when
-    // the run was cancelled.)
-    if let RecordKind::RunConcluded { outcome, .. } = last.kind()
-        && !fresh
-        && outcome == "cancelled"
-    {
-        return Err(RpcError::new(
-            code::TASK_NOT_CANCELABLE,
-            format!("this task already finished as '{outcome}'"),
-        ));
-    }
-
     // The same resolution every other path uses, from the records already in
     // hand: A2A 1.0 puts `contextId` on every task, and the one place that
     // hard-coded it absent handed a canceling caller a task it could not
@@ -3657,6 +3682,33 @@ fn declined() -> RpcError {
     )
 }
 
+/// What a status message says for an outcome word whose bare form would send a
+/// peer the wrong way. Fixed sentences: the run's own reason stays with this
+/// plane's operator.
+pub(super) fn explained(detail: &str) -> &str {
+    match detail {
+        "failed" => {
+            "failed: this task is over. A later repair by this deployment is not reported on it."
+        }
+        "exhausted" => {
+            "exhausted: a declared limit stopped this task. Actions it already took may stand."
+        }
+        "quarantined" => {
+            "quarantined: this task stopped with an action whose outcome is unknown. Check \
+             whether it took effect before asking again."
+        }
+        "abandoned" => {
+            "abandoned: this deployment closed the task without establishing what took effect. \
+             Check before asking again."
+        }
+        "withheld" => {
+            "withheld: the authority this task acts under was withdrawn. It continues when this \
+             deployment restores it; nothing is needed from you."
+        }
+        other => other,
+    }
+}
+
 pub(super) fn task_of(run: RunId, state: TaskState, detail: &str, case: Option<String>) -> A2aTask {
     A2aTask {
         id: run.to_string(),
@@ -3667,7 +3719,7 @@ pub(super) fn task_of(run: RunId, state: TaskState, detail: &str, case: Option<S
                 message_id: format!("{run}-status"),
                 role: "ROLE_AGENT".to_owned(),
                 parts: vec![Part {
-                    text: Some(detail.to_owned()),
+                    text: Some(explained(detail).to_owned()),
                     data: None,
                     raw: None,
                     url: None,
@@ -3830,26 +3882,16 @@ async fn push_create(
 ) -> Result<Value, RpcError> {
     let (task, _) = push_task(server, caller, params.push_task.as_deref()).await?;
     let request = push_request(params)?;
-    let head = server
-        .runtime
-        .journal()
-        .head(task)
-        .await
-        .map_err(|error| internal("reading a task's head", &error))?;
-    let tail = server
-        .runtime
-        .journal()
-        .read(task, head.seq)
-        .await
-        .map_err(|error| internal("reading a task's journal", &error))?;
-    let next_seq = if tail
-        .last()
-        .is_some_and(|record| matches!(record.kind(), RecordKind::RunConcluded { .. }))
-    {
-        head.seq
-    } else {
-        head.seq.saturating_add(1)
-    };
+    // Registered after the end, a webhook is told how the task ended and then
+    // released; registered before it, it starts at the next record.
+    let records = server.task_records(task).await?;
+    let next_seq = records.last().map_or(1, |last| {
+        if matches!(last.kind(), RecordKind::RunConcluded { .. }) {
+            last.body.seq
+        } else {
+            last.body.seq.saturating_add(1)
+        }
+    });
     Ok(register_push(server, &request, task, next_seq)
         .await?
         .redacted())
@@ -4009,10 +4051,22 @@ mod state_agreement_tests {
             .expect("every_status lists Withheld");
         assert_eq!(state_of(&withheld), TaskState::AuthRequired);
         assert!(
-            !super::outcome_ends_task(withheld.as_str()),
+            !crate::runtime::outcome_ends_task(withheld.as_str()),
             "a withheld conclusion released the peer's push registration"
         );
-        assert!(super::outcome_ends_task("succeeded"));
-        assert!(super::outcome_ends_task("failed"));
+    }
+
+    /// The history cut and the stream's close are one rule. A status that ends
+    /// the one and not the other either reopens a finished task or strands a
+    /// subscriber on it.
+    #[test]
+    fn a_task_ends_exactly_where_its_state_is_terminal() {
+        for status in crate::runtime::every_status() {
+            assert_eq!(
+                crate::runtime::outcome_ends_task(status.as_str()),
+                crate::api::a2a_stream::closes(state_of(&status)),
+                "{status:?}: the history is cut where the stream does not close, or the reverse"
+            );
+        }
     }
 }

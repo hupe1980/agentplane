@@ -100,6 +100,7 @@ fn admitted(run: RunId, governed_by: Option<AgentIdentity>) -> Append {
             admitted_by: None,
             served_unchained: false,
             plane_chain: false,
+            conversation: None,
         },
     )
 }

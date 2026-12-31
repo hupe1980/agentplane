@@ -1,7 +1,4 @@
-//! The case layer on `PostgreSQL`.
-//!
-//! Every store here exists to settle one race, and the races are the reason this
-//! file is not a mechanical translation of the `SQLite` one:
+//! PostgreSQL case storage and concurrency controls.
 //!
 //! | Store | Race | How Postgres settles it |
 //! |---|---|---|
@@ -11,23 +8,20 @@
 //! | tasks | one decision, two reviewers | same |
 //! | batches | one item, two reservations | `ON CONFLICT DO NOTHING`, then read back |
 //!
-//! `UPDATE … RETURNING` is the reason several of these are *simpler* here than
-//! in `SQLite` rather than merely different. The read-then-write that `SQLite` has
-//! to wrap in a transaction becomes a single statement whose result tells you
-//! whether you won — there is no window to reason about because there is no
-//! second statement.
-//!
-//! Whether that reasoning is right is not left to the reader:
-//! `testkit::conformance_case` runs the same battery against this and against
-//! `SQLite`.
+//! `UPDATE … RETURNING` claims a row and reports the result in one statement.
+//! The PostgreSQL and redb backends share the `testkit::conformance_case` tests.
 
 use async_trait::async_trait;
 use deadpool_postgres::Pool;
 use tokio_postgres::error::SqlState;
 
 use crate::batch::{BatchCensus, BatchStore, ItemOutcome, ItemRecord};
+use crate::case::START_CLAIM;
 use crate::case::{BufferedEvent, ClaimError, TargetedDelivery};
-use crate::case::{CaseCensus, CaseStore, Correlation, EventStore, TaskStore, TimerStore};
+use crate::case::{
+    CaseCensus, CaseStore, Correlation, EventStore, HeldCase, TaskStore, TimerStore,
+    canonical_keys, one_case, same_kind,
+};
 use crate::core::{
     BatchId, BreachNote, Case, CaseId, CaseStatus, CaseVersion, CorrelationKey, DeadLetter,
     Deadline, DeadlineState, Digest, EffectKey, InboundEvent, LegalHold, OnExpiry, Priority, RunId,
@@ -112,10 +106,9 @@ CREATE TABLE IF NOT EXISTS case_runs (
     FOREIGN KEY (tenant, case_id) REFERENCES cases (tenant, case_id) ON DELETE CASCADE
 );
 
--- One run per position. `attach_run` allocates seq as MAX+1, and two instances
--- attaching different runs concurrently would both compute the same next
--- position; the constraint makes the collision an error the store retries
--- rather than two runs silently sharing a place in the case's order.
+-- One run per position. `attach_run` allocates seq as MAX+1 under the case
+-- row's lock; the constraint refuses any writer that skips it rather than
+-- letting two runs share a place in the case's order.
 CREATE UNIQUE INDEX IF NOT EXISTS case_runs_order
     ON case_runs (tenant, case_id, seq);
 
@@ -255,6 +248,11 @@ CREATE INDEX IF NOT EXISTS inbound_events_live
     ON inbound_events (tenant, received_at)
     WHERE claimed_by IS NULL AND NOT dead;
 
+-- Events claimed to start a run that is not admitted yet: the sweep's read.
+CREATE INDEX IF NOT EXISTS inbound_events_starts
+    ON inbound_events (tenant, received_at)
+    WHERE claimed_by = 'start';
+
 -- The dead-letter view: retired events, newest first.
 CREATE INDEX IF NOT EXISTS inbound_events_dead
     ON inbound_events (tenant, received_at DESC)
@@ -375,6 +373,11 @@ CREATE TABLE IF NOT EXISTS tasks (
 -- The queue's read: pending work, most urgent first and oldest within a rank.
 CREATE INDEX IF NOT EXISTS tasks_queue_rank
     ON tasks (tenant, state, priority_rank, created_at);
+
+-- The worklist of one case.
+CREATE INDEX IF NOT EXISTS tasks_by_case
+    ON tasks (tenant, case_id, created_at)
+    WHERE case_id IS NOT NULL;
 
 -- The overdue sweep's read. Partial: most tasks have no window to close.
 CREATE INDEX IF NOT EXISTS tasks_due
@@ -616,6 +619,197 @@ fn deadline_states(admits: fn(DeadlineState) -> bool) -> Vec<&'static str> {
         .collect()
 }
 
+/// Every open case one of `keys` names, in key order, read in one statement.
+async fn open_matches<C: tokio_postgres::GenericClient + Sync>(
+    client: &C,
+    tenant: &str,
+    keys: &[CorrelationKey],
+) -> Result<Vec<(CorrelationKey, CaseId)>, StoreError> {
+    let (namespaces, values): (Vec<&str>, Vec<&str>) = keys
+        .iter()
+        .map(|k| (k.namespace.as_str(), k.value.as_str()))
+        .unzip();
+    let rows = client
+        .query(
+            "SELECT namespace, value, case_id FROM case_correlation
+              WHERE tenant = $1 AND open
+                AND (namespace, value) IN (SELECT * FROM unnest($2::text[], $3::text[]))",
+            &[&tenant, &namespaces, &values],
+        )
+        .await
+        .map_err(|e| be(&e))?;
+    let mut out = rows
+        .iter()
+        .map(|r| {
+            Ok((
+                CorrelationKey::new(r.get::<_, String>(0), r.get::<_, String>(1)),
+                CaseId::parse(&r.get::<_, String>(2)).map_err(|e| corrupt("bad case id", e))?,
+            ))
+        })
+        .collect::<Result<Vec<_>, StoreError>>()?;
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+/// One attempt at correlating `keys`, which are canonical. `None` when another
+/// transaction claimed a key or closed the case in between; nothing was then
+/// written, and the caller decides again on what that transaction left.
+async fn correlate_once(
+    client: &mut deadpool_postgres::Client,
+    tenant: &str,
+    kind: &str,
+    keys: &[CorrelationKey],
+    at: i64,
+) -> Result<Option<Correlation>, StoreError> {
+    let tx = client.transaction().await.map_err(|e| be(&e))?;
+    let named = one_case(&open_matches(&*tx, tenant, keys).await?)?;
+    let outcome = if let Some(found) = named {
+        // The lock `close` takes, so the case cannot close between being found
+        // and learning these keys.
+        let row = tx
+            .query_one(
+                "SELECT status, kind FROM cases WHERE tenant = $1 AND case_id = $2 FOR UPDATE",
+                &[&tenant, &found.to_string()],
+            )
+            .await
+            .map_err(|e| be(&e))?;
+        if status_from(&row.get::<_, String>(0))?.is_closed() {
+            return Ok(None);
+        }
+        same_kind(found, &row.get::<_, String>(1), kind)?;
+        Correlation::Attached(found)
+    } else {
+        let id = CaseId::generate();
+        tx.execute(
+            "INSERT INTO cases (case_id, kind, status, state, opened_at, tenant)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+            &[
+                &id.to_string(),
+                &kind,
+                &CaseStatus::Open.as_str(),
+                &"null",
+                &at,
+                &tenant,
+            ],
+        )
+        .await
+        .map_err(|e| be(&e))?;
+        Correlation::Opened(id)
+    };
+    let case = outcome.case_id().to_string();
+    for k in keys {
+        // The case's own rows are claimed again or left as they are. A key
+        // another open case holds is refused by `case_correlation_open`.
+        let claimed = tx
+            .execute(
+                "INSERT INTO case_correlation (case_id, namespace, value, open, tenant)
+                 VALUES ($1, $2, $3, TRUE, $4)
+                 ON CONFLICT (tenant, case_id, namespace, value) DO UPDATE SET open = TRUE",
+                &[&case, &k.namespace, &k.value, &tenant],
+            )
+            .await;
+        match claimed {
+            Ok(_) => {}
+            // A deadlock is the same race lost to a reopening case, which
+            // claims its keys in no particular order.
+            Err(e)
+                if matches!(
+                    e.code(),
+                    Some(&SqlState::UNIQUE_VIOLATION | &SqlState::T_R_DEADLOCK_DETECTED)
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(be(&e)),
+        }
+    }
+    tx.commit().await.map_err(|e| be(&e))?;
+    Ok(Some(outcome))
+}
+
+/// Lock one case row and read what a child write is judged on: its status and
+/// its erasure record.
+async fn lock_case(
+    tx: &deadpool_postgres::Transaction<'_>,
+    tenant: &str,
+    case: &str,
+) -> Result<(CaseStatus, Option<crate::case::Erasure>), StoreError> {
+    let row = tx
+        .query_opt(
+            "SELECT status, erased_at, erasure_reason, erasure_complete FROM cases
+              WHERE tenant = $1 AND case_id = $2 FOR UPDATE",
+            &[&tenant, &case],
+        )
+        .await
+        .map_err(|e| be(&e))?
+        .ok_or_else(|| StoreError::NotFound(case.to_owned()))?;
+    Ok((
+        status_from(&row.get::<_, String>(0))?,
+        erasure_from(&row, 1)?,
+    ))
+}
+
+/// What [`lock_wait`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitState {
+    /// No such wait: never registered, or retired.
+    Absent,
+    /// Registered, holding no message.
+    Idle,
+    /// Holding a claimed message nothing has delivered yet.
+    Parked,
+}
+
+/// Lock one wait and say whether it holds a message.
+///
+/// Every row of it, in key order. A wait has one row per correlation key, so
+/// two claimants locking only the row of the key they came by would both think
+/// they hold the wait.
+async fn lock_wait(
+    tx: &deadpool_postgres::Transaction<'_>,
+    tenant: &str,
+    run: &str,
+    effect: &str,
+) -> Result<WaitState, StoreError> {
+    let rows = tx
+        .query(
+            "SELECT parked_at IS NOT NULL FROM subscriptions
+              WHERE tenant = $1 AND run_id = $2 AND effect_key = $3
+              ORDER BY namespace ASC, value ASC
+              FOR UPDATE",
+            &[&tenant, &run, &effect],
+        )
+        .await
+        .map_err(|e| be(&e))?;
+    Ok(if rows.is_empty() {
+        WaitState::Absent
+    } else if rows.iter().any(|row| row.get(0)) {
+        WaitState::Parked
+    } else {
+        WaitState::Idle
+    })
+}
+
+/// Mark a wait as holding a claimed message, in the claim's transaction. A
+/// parked wait is matched no second one, and a crash before the resume leaves
+/// a pair the redelivery pass finds.
+async fn park(
+    tx: &deadpool_postgres::Transaction<'_>,
+    tenant: &str,
+    run: &str,
+    effect: &str,
+    at: i64,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE subscriptions SET parked_at = $4
+          WHERE tenant = $1 AND run_id = $2 AND effect_key = $3",
+        &[&tenant, &run, &effect, &at],
+    )
+    .await
+    .map_err(|e| be(&e))?;
+    Ok(())
+}
+
 impl PostgresStore {
     fn pool(&self) -> &Pool {
         self.pool_ref()
@@ -630,23 +824,7 @@ impl CaseStore for PostgresStore {
 
     async fn correlate(&self, keys: &[CorrelationKey]) -> Result<Option<CaseId>, StoreError> {
         let client = self.pool().get().await.map_err(|e| pool_err(&e))?;
-        for k in keys {
-            let row = client
-                .query_opt(
-                    "SELECT case_id FROM case_correlation
-                      WHERE tenant = $3 AND namespace = $1 AND value = $2 AND open",
-                    &[&k.namespace, &k.value, &self.tenant_name()],
-                )
-                .await
-                .map_err(|e| be(&e))?;
-            if let Some(row) = row {
-                let id: String = row.get(0);
-                return Ok(Some(
-                    CaseId::parse(&id).map_err(|e| corrupt("bad case id", e))?,
-                ));
-            }
-        }
-        Ok(None)
+        one_case(&open_matches(&**client, &self.tenant_name(), &canonical_keys(keys)).await?)
     }
 
     async fn correlate_or_open(
@@ -655,74 +833,31 @@ impl CaseStore for PostgresStore {
         keys: &[CorrelationKey],
         at: Timestamp,
     ) -> Result<Correlation, StoreError> {
-        // Two attempts, and the second is not a retry loop for flakiness — it is
-        // how the constraint arbitrates. Both messages read no open case, both
-        // try to insert, and the unique index picks a winner. The loser comes
-        // back here and *finds* the winner's row, which is exactly the answer it
-        // should have had.
-        for attempt in 0..2 {
-            if let Some(existing) = self.correlate(keys).await? {
-                return Ok(Correlation::Attached(existing));
-            }
-
+        // The unique index over open keys arbitrates. Of two messages that both
+        // find no case, one inserts and the other is refused, rolls back, and on
+        // its next attempt finds the winner's row. Each attempt lost is one
+        // somebody else won, so the bound is reached only by keys being opened
+        // and closed in a tight loop.
+        let keys = canonical_keys(keys);
+        for _ in 0..8 {
             let mut client = self.pool().get().await.map_err(|e| pool_err(&e))?;
-            let tx = client.transaction().await.map_err(|e| be(&e))?;
-            let id = CaseId::generate();
-            tx.execute(
-                "INSERT INTO cases (case_id, kind, status, state, opened_at, tenant)
-                 VALUES ($1, $2, $3, $4, $5, $6)",
-                &[
-                    &id.to_string(),
-                    &kind.to_owned(),
-                    &CaseStatus::Open.as_str(),
-                    &"null".to_owned(),
-                    &at.unix_timestamp(),
-                    &self.tenant_name(),
-                ],
+            if let Some(decided) = correlate_once(
+                &mut client,
+                &self.tenant_name(),
+                kind,
+                &keys,
+                at.unix_timestamp(),
             )
-            .await
-            .map_err(|e| be(&e))?;
-
-            let mut lost = false;
-            for k in keys {
-                let r = tx
-                    .execute(
-                        "INSERT INTO case_correlation (case_id, namespace, value, open, tenant)
-                         VALUES ($1, $2, $3, TRUE, $4)",
-                        &[&id.to_string(), &k.namespace, &k.value, &self.tenant_name()],
-                    )
-                    .await;
-                if let Err(e) = r {
-                    if e.code() == Some(&SqlState::UNIQUE_VIOLATION) {
-                        lost = true;
-                        break;
-                    }
-                    return Err(be(&e));
-                }
-            }
-            if lost {
-                // Someone else opened this matter first. Discard ours entirely —
-                // a half-opened case with no keys is a case nothing can reach.
-                drop(tx);
-                continue;
-            }
-            tx.commit().await.map_err(|e| be(&e))?;
-            let _ = attempt;
-            return Ok(Correlation::Opened(id));
-        }
-
-        // Two losses means a third party is opening and closing this key in a
-        // tight loop; say so rather than looping forever.
-        self.correlate(keys)
             .await?
-            .map(Correlation::Attached)
-            .ok_or_else(|| {
-                StoreError::Backend(
-                    "could not open or attach a case: the correlation key is being opened \
-                     and closed concurrently"
-                        .into(),
-                )
-            })
+            {
+                return Ok(decided);
+            }
+        }
+        Err(StoreError::Backend(
+            "could not open or attach a case: the correlation keys are being opened and \
+             closed concurrently"
+                .into(),
+        ))
     }
 
     async fn case(&self, id: CaseId) -> Result<Option<Case>, StoreError> {
@@ -819,6 +954,7 @@ impl CaseStore for PostgresStore {
         case: &Case,
         deadlines: &[Deadline],
         blobs: &[Digest],
+        unnoted: &[String],
     ) -> Result<(), StoreError> {
         let mut client = self.pool().get().await.map_err(|e| pool_err(&e))?;
         let tx = client.transaction().await.map_err(|e| be(&e))?;
@@ -893,8 +1029,9 @@ impl CaseStore for PostgresStore {
             tx.execute(
                 "INSERT INTO case_deadlines
                     (tenant, case_id, name, resolved_at, calendar_digest, warn_at, state,
-                     acknowledged_at, acknowledged_by, acknowledged_note, acknowledged_basis)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                     acknowledged_at, acknowledged_by, acknowledged_note, acknowledged_basis,
+                     breach_unnoted)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
                 &[
                     &tenant,
                     &key,
@@ -916,6 +1053,7 @@ impl CaseStore for PostgresStore {
                         .acknowledged
                         .as_ref()
                         .map(|a| a.by.basis().as_str()),
+                    &unnoted.contains(&deadline.name),
                 ],
             )
             .await
@@ -946,42 +1084,42 @@ impl CaseStore for PostgresStore {
     }
 
     async fn attach_run(&self, case: CaseId, run: RunId) -> Result<(), StoreError> {
-        let client = self.pool().get().await.map_err(|e| pool_err(&e))?;
+        let mut client = self.pool().get().await.map_err(|e| pool_err(&e))?;
+        let tx = client.transaction().await.map_err(|e| be(&e))?;
+        let (tenant, case, run) = (self.tenant_name(), case.to_string(), run.to_string());
+        // The lock serializes attachments to one case as well, so MAX + 1 below
+        // is not computed twice.
+        let (status, erasure) = lock_case(&tx, &tenant, &case).await?;
+        let attached = tx
+            .query_opt(
+                "SELECT 1 FROM case_runs WHERE tenant = $1 AND case_id = $2 AND run_id = $3",
+                &[&tenant, &case, &run],
+            )
+            .await
+            .map_err(|e| be(&e))?
+            .is_some();
+        if attached {
+            return Ok(());
+        }
+        if let Some(erasure) = erasure {
+            return Err(crate::case::case_erased(&case, &erasure));
+        }
+        if status.is_closed() {
+            return Err(StoreError::CaseClosed { case });
+        }
         // Zero-based, matching `import_case`'s enumeration — one rule for what
         // position the first run holds, whichever door it came through.
-        //
-        // The MAX+1 subquery is not atomic with the insert: two instances
-        // attaching different runs both compute the same next position, and
-        // the `case_runs_order` unique index turns that from two runs silently
-        // sharing a place in the case's history into a violation this loop
-        // retries. The `ON CONFLICT` arm still absorbs only the *idempotence*
-        // conflict — the same run attached twice — because it names the
-        // primary key's columns; a seq collision surfaces as the error the
-        // retry exists for. Bounded, because unbounded politeness under a
-        // pathological writer is a hang: past the bound the collision is
-        // reported rather than spun on.
-        for _ in 0..8 {
-            let result = client
-                .execute(
-                    "INSERT INTO case_runs (case_id, run_id, seq, tenant)
-                     VALUES ($1, $2,
-                             (SELECT COALESCE(MAX(seq) + 1, 0) FROM case_runs
-                               WHERE case_id = $1 AND tenant = $3),
-                             $3)
-                     ON CONFLICT (tenant, case_id, run_id) DO NOTHING",
-                    &[&case.to_string(), &run.to_string(), &self.tenant_name()],
-                )
-                .await;
-            match result {
-                Ok(_) => return Ok(()),
-                Err(e) if e.code() == Some(&SqlState::UNIQUE_VIOLATION) => {}
-                Err(e) => return Err(be(&e)),
-            }
-        }
-        Err(StoreError::Backend(format!(
-            "could not attach run {run} to case {case}: the run-order position was \
-             claimed concurrently on every attempt"
-        )))
+        tx.execute(
+            "INSERT INTO case_runs (case_id, run_id, seq, tenant)
+             VALUES ($1, $2,
+                     (SELECT COALESCE(MAX(seq) + 1, 0) FROM case_runs
+                       WHERE case_id = $1 AND tenant = $3),
+                     $3)",
+            &[&case, &run, &tenant],
+        )
+        .await
+        .map_err(|e| be(&e))?;
+        tx.commit().await.map_err(|e| be(&e))
     }
 
     async fn link_blob(
@@ -990,25 +1128,31 @@ impl CaseStore for PostgresStore {
         digest: Digest,
         at: Timestamp,
     ) -> Result<(), StoreError> {
-        let client = self.pool().get().await.map_err(|e| pool_err(&e))?;
+        let mut client = self.pool().get().await.map_err(|e| pool_err(&e))?;
+        let tx = client.transaction().await.map_err(|e| be(&e))?;
+        let (tenant, case) = (self.tenant_name(), case.to_string());
+        // The lock `begin_erasure` takes: a link either lands before the
+        // erasure reads the case's blobs, or is refused.
+        if let (_, Some(erasure)) = lock_case(&tx, &tenant, &case).await? {
+            return Err(crate::case::case_erased(&case, &erasure));
+        }
         // The primary key makes re-linking the same bytes the same record:
         // two runs on one case writing identical content land on one digest by
         // construction, and that is one artifact.
-        client
-            .execute(
-                "INSERT INTO case_blobs (case_id, digest, written_at, tenant)
-                 VALUES ($1, $2, $3, $4)
-                 ON CONFLICT (tenant, case_id, digest) DO NOTHING",
-                &[
-                    &case.to_string(),
-                    &digest.as_bytes().as_slice(),
-                    &at.unix_timestamp(),
-                    &self.tenant_name(),
-                ],
-            )
-            .await
-            .map_err(|e| be(&e))?;
-        Ok(())
+        tx.execute(
+            "INSERT INTO case_blobs (case_id, digest, written_at, tenant)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (tenant, case_id, digest) DO NOTHING",
+            &[
+                &case,
+                &digest.as_bytes().as_slice(),
+                &at.unix_timestamp(),
+                &tenant,
+            ],
+        )
+        .await
+        .map_err(|e| be(&e))?;
+        tx.commit().await.map_err(|e| be(&e))
     }
 
     async fn blobs_of(&self, case: CaseId) -> Result<Vec<Digest>, StoreError> {
@@ -1441,24 +1585,33 @@ impl CaseStore for PostgresStore {
 
     async fn due(&self, now: Timestamp, limit: usize) -> Result<Vec<Deadline>, StoreError> {
         let client = self.pool().get().await.map_err(|e| pool_err(&e))?;
+        // Taken by when each obligation next needs attention: the earlier of
+        // its warning and its due instant, and the due instant alone once it
+        // has warned. A warned obligation listed until it comes due would fill
+        // the page and hide a pending one behind it.
         let rows = client
             .query(
                 "SELECT case_id, name, resolved_at, calendar_digest, warn_at, state,
                         acknowledged_at, acknowledged_by, acknowledged_note, acknowledged_basis
-                   FROM case_deadlines
-                  WHERE tenant = $3 AND state = ANY($4::text[])
-                    AND (resolved_at <= $1 OR (warn_at IS NOT NULL AND warn_at <= $1))
-                  ORDER BY resolved_at ASC LIMIT $2",
+                   FROM (SELECT *, CASE WHEN state = $5 THEN resolved_at
+                                        ELSE LEAST(resolved_at, warn_at) END AS attention_at
+                           FROM case_deadlines
+                          WHERE tenant = $3 AND state = ANY($4::text[])) open
+                  WHERE attention_at <= $1
+                  ORDER BY attention_at ASC, case_id ASC, name ASC LIMIT $2",
                 &[
                     &now.unix_timestamp(),
                     &i64::try_from(limit).unwrap_or(i64::MAX),
                     &self.tenant_name(),
                     &deadline_states(DeadlineState::is_open),
+                    &DeadlineState::Warned.as_str(),
                 ],
             )
             .await
             .map_err(|e| be(&e))?;
-        rows.iter().map(deadline_from).collect()
+        let mut due: Vec<Deadline> = rows.iter().map(deadline_from).collect::<Result<_, _>>()?;
+        due.sort_by_key(|d| d.resolved_at);
+        Ok(due)
     }
 
     async fn breaches_to_note(&self, limit: usize) -> Result<Vec<Deadline>, StoreError> {
@@ -1798,53 +1951,45 @@ impl CaseStore for PostgresStore {
 
     async fn holds(
         &self,
-        after: Option<CaseId>,
+        after: Option<HeldCase>,
         limit: usize,
-    ) -> Result<Vec<(CaseId, LegalHold)>, StoreError> {
+    ) -> Result<Vec<(HeldCase, LegalHold)>, StoreError> {
         let client = self.pool().get().await.map_err(|e| pool_err(&e))?;
         // `(placed_at, case_id)` as one tuple is what makes the cursor total:
-        // several holds can share an instant, and comparing the stamp alone
-        // would either repeat them or skip them depending on which side of the
-        // boundary the page fell.
-        let rows = match after {
-            Some(cursor) => client
-                .query(
-                    "SELECT case_id, placed_at, reason, by_actor, by_basis FROM case_legal_holds
-                          WHERE tenant = $1
-                            AND (placed_at, case_id) > (
-                                SELECT placed_at, case_id FROM case_legal_holds
-                                 WHERE tenant = $1 AND case_id = $2)
-                          ORDER BY placed_at, case_id
-                          LIMIT $3",
-                    &[
-                        &self.tenant_name(),
-                        &cursor.to_string(),
-                        &i64::try_from(limit).unwrap_or(i64::MAX),
-                    ],
-                )
-                .await,
-            None => client
-                .query(
-                    "SELECT case_id, placed_at, reason, by_actor, by_basis FROM case_legal_holds
-                          WHERE tenant = $1
-                          ORDER BY placed_at, case_id
-                          LIMIT $2",
-                    &[
-                        &self.tenant_name(),
-                        &i64::try_from(limit).unwrap_or(i64::MAX),
-                    ],
-                )
-                .await,
-        }
-        .map_err(|e| be(&e))?;
+        // several holds can share an instant. It is compared by value rather
+        // than looked up, so a hold released since the caller read it still
+        // locates where to resume.
+        let (placed_at, case) = after.map_or((i64::MIN, String::new()), |c| {
+            (c.placed_at.unix_timestamp(), c.case.to_string())
+        });
+        let rows = client
+            .query(
+                "SELECT case_id, placed_at, reason, by_actor, by_basis FROM case_legal_holds
+                  WHERE tenant = $1 AND (placed_at, case_id) > ($2, $3)
+                  ORDER BY placed_at, case_id
+                  LIMIT $4",
+                &[
+                    &self.tenant_name(),
+                    &placed_at,
+                    &case,
+                    &i64::try_from(limit).unwrap_or(i64::MAX),
+                ],
+            )
+            .await
+            .map_err(|e| be(&e))?;
 
         rows.into_iter()
             .map(|r| {
+                let placed_at = Timestamp::from_unix_timestamp(r.get::<_, i64>(1))
+                    .map_err(|e| corrupt("unrepresentable placed_at", e))?;
                 Ok((
-                    CaseId::parse(&r.get::<_, String>(0)).map_err(|e| corrupt("bad case id", e))?,
+                    HeldCase {
+                        placed_at,
+                        case: CaseId::parse(&r.get::<_, String>(0))
+                            .map_err(|e| corrupt("bad case id", e))?,
+                    },
                     super::hold_from_row(
-                        Timestamp::from_unix_timestamp(r.get::<_, i64>(1))
-                            .map_err(|e| corrupt("unrepresentable placed_at", e))?,
+                        placed_at,
                         hold_row(r.get(2), &r.get::<_, String>(3), &r.get::<_, String>(4))?,
                     ),
                 ))
@@ -2126,12 +2271,16 @@ impl EventStore for PostgresStore {
         sub: &Subscription,
         at: Timestamp,
     ) -> Result<Option<BufferedEvent>, StoreError> {
-        let client = self.pool().get().await.map_err(|e| pool_err(&e))?;
+        let mut client = self.pool().get().await.map_err(|e| pool_err(&e))?;
+        let tx = client.transaction().await.map_err(|e| be(&e))?;
+        let (tenant, run, effect) = (self.tenant_name(), sub.run.to_string(), sub.effect.to_hex());
+        // The wait first, the event second: the order `match_waiter` locks in.
+        // Whether this wait already holds a message is then settled before one
+        // is claimed for it, rather than read from a snapshot an arriving event
+        // is about to make stale.
+        let parked = lock_wait(&tx, &tenant, &run, &effect).await? == WaitState::Parked;
+        let mut claimed = None;
         for k in &sub.correlation {
-            // One statement. The claim predicate, the write and the wait's
-            // parking are evaluated together, so two waiters cannot both come
-            // away with the row and the wait takes no second message.
-            //
             // Unclaimed — or claimed **for this very wait** and not yet
             // consumed. The second arm is crash recovery: `match_waiter`
             // claims durably and the run resumes in a separate step, so a
@@ -2139,56 +2288,49 @@ impl EventStore for PostgresStore {
             // never saw it. Scoped to the wait and to a standing claim, so a
             // message the run already journaled is never handed to its next
             // wait on the same key.
-            let row = client
+            claimed = tx
                 .query_opt(
-                    "WITH claimed AS (
-                       UPDATE inbound_events SET claimed_by = $1, claimed_at = $2,
-                                                 claimed_for = $8
-                        WHERE tenant = $6 AND event_id = (
-                            SELECT e.event_id FROM inbound_events e
-                              JOIN inbound_correlation c
-                                ON c.tenant = e.tenant AND c.event_id = e.event_id
-                             WHERE e.tenant = $6 AND e.kind = $3
-                               AND c.namespace = $4 AND c.value = $5
-                               AND ($7::TEXT IS NULL OR e.source = $7)
-                               AND ((e.claimed_by IS NULL
-                                     AND NOT EXISTS (
-                                         SELECT 1 FROM subscriptions p
-                                          WHERE p.tenant = $6 AND p.run_id = $1
-                                            AND p.effect_key = $8
-                                            AND p.parked_at IS NOT NULL))
-                                    OR (e.claimed_by = $1 AND e.claimed_for = $8))
-                               AND NOT e.dead AND NOT e.erased
-                             ORDER BY e.received_at ASC
-                             FOR UPDATE SKIP LOCKED
-                             LIMIT 1)
-                    RETURNING bare_id, kind, payload, received_at, source, event_id,
-                              by_actor, by_basis),
-                     parked AS (
-                       UPDATE subscriptions SET parked_at = $2
-                        WHERE tenant = $6 AND run_id = $1 AND effect_key = $8
-                          AND EXISTS (SELECT 1 FROM claimed))
-                   SELECT * FROM claimed",
+                    "UPDATE inbound_events SET claimed_by = $1, claimed_at = $2,
+                                               claimed_for = $8
+                      WHERE tenant = $6 AND event_id = (
+                          SELECT e.event_id FROM inbound_events e
+                            JOIN inbound_correlation c
+                              ON c.tenant = e.tenant AND c.event_id = e.event_id
+                           WHERE e.tenant = $6 AND e.kind = $3
+                             AND c.namespace = $4 AND c.value = $5
+                             AND ($7::TEXT IS NULL OR e.source = $7)
+                             AND ((e.claimed_by IS NULL AND NOT $9)
+                                  OR (e.claimed_by = $1 AND e.claimed_for = $8))
+                             AND NOT e.dead AND NOT e.erased
+                           ORDER BY e.received_at ASC
+                           FOR UPDATE SKIP LOCKED
+                           LIMIT 1)
+                  RETURNING bare_id, kind, payload, received_at, source, event_id,
+                            by_actor, by_basis",
                     &[
-                        &sub.run.to_string(),
+                        &run,
                         &at.unix_timestamp(),
                         &sub.kind,
                         &k.namespace,
                         &k.value,
-                        &self.tenant_name(),
+                        &tenant,
                         &sub.from,
-                        &sub.effect.to_hex(),
+                        &effect,
+                        &parked,
                     ],
                 )
                 .await
                 .map_err(|e| be(&e))?;
-            if let Some(row) = row {
-                return Ok(Some(
-                    buffered_from(&row, &client, &self.tenant_name()).await?,
-                ));
+            if claimed.is_some() {
+                break;
             }
         }
-        Ok(None)
+        let Some(row) = claimed else {
+            return Ok(None);
+        };
+        park(&tx, &tenant, &run, &effect, at.unix_timestamp()).await?;
+        tx.commit().await.map_err(|e| be(&e))?;
+        Ok(Some(buffered_from(&row, &client, &tenant).await?))
     }
 
     async fn match_waiter(
@@ -2199,17 +2341,14 @@ impl EventStore for PostgresStore {
         let mut client = self.pool().get().await.map_err(|e| pool_err(&e))?;
         let tx = client.transaction().await.map_err(|e| be(&e))?;
 
-        for k in &event.correlation {
-            // `FOR UPDATE` on the subscription row, for the race `deliver_to`
-            // already locks against: two *different* events for one wait. The
-            // claim below guards the event row, so one event never resumed two
-            // runs — but nothing serialised two events electing one waiter.
-            // Both selected it, both claimed their own (unclaimed) event, and
-            // the loser's event was left claimed for a run whose wait the
-            // winner had already satisfied: parked forever, because the sweep
-            // only retires rows with no claim. Locking the row makes the loser
-            // wait; the winner's retirement then deletes it, and the loser's
-            // re-evaluation finds no waiter and leaves its event live.
+        let mut keys = event.correlation.iter();
+        let mut key = keys.next();
+        while let Some(k) = key {
+            // Read without a lock, then locked by `lock_wait` and judged again.
+            // Two *different* events can both elect this wait, and each locking
+            // the row of its own key would leave the loser's event claimed for
+            // a wait the winner satisfied: parked for ever, because the sweep
+            // retires only unclaimed rows.
             //
             // A parked wait is passed over: it already holds its claimed
             // event and waits only for redelivery, so a second event elected
@@ -2226,8 +2365,7 @@ impl EventStore for PostgresStore {
                               SELECT 1 FROM run_seal s
                                WHERE s.tenant = subscriptions.tenant
                                  AND s.run_id = subscriptions.run_id)
-                      ORDER BY created_at ASC LIMIT 1
-                      FOR UPDATE OF subscriptions",
+                      ORDER BY created_at ASC LIMIT 1",
                     &[
                         &event.kind,
                         &k.namespace,
@@ -2239,10 +2377,16 @@ impl EventStore for PostgresStore {
                 .await
                 .map_err(|e| be(&e))?
             else {
+                key = keys.next();
                 continue;
             };
             let run: String = row.get(0);
             let effect: String = row.get(1);
+            // Taken or retired while this waited for it: the same key again,
+            // for the next waiter. Each pass finds one fewer.
+            if lock_wait(&tx, &self.tenant_name(), &run, &effect).await? != WaitState::Idle {
+                continue;
+            }
 
             // Claiming the event in the same transaction is what stops one
             // message resuming two runs.
@@ -2273,13 +2417,7 @@ impl EventStore for PostgresStore {
             // The claim parks the subscription, in the same transaction: a
             // parked wait is matched no second event, and a crash before the
             // resume leaves a pair the redelivery pass finds and finishes.
-            tx.execute(
-                "UPDATE subscriptions SET parked_at = $4
-                  WHERE tenant = $1 AND run_id = $2 AND effect_key = $3",
-                &[&self.tenant_name(), &run, &effect, &at.unix_timestamp()],
-            )
-            .await
-            .map_err(|e| be(&e))?;
+            park(&tx, &self.tenant_name(), &run, &effect, at.unix_timestamp()).await?;
             tx.commit().await.map_err(|e| be(&e))?;
 
             return Ok(Some(Subscription {
@@ -2311,6 +2449,32 @@ impl EventStore for PostgresStore {
         let tenant = self.tenant_name();
         let event_id = event.dedup_key();
 
+        // Lock this run's candidate subscription rows. Two continuations for
+        // one task then serialize before either can insert its event, and the
+        // waits are locked before the event, as `match_waiter` locks them.
+        //
+        // Ordered by effect key, because that is the order the embedded
+        // backend walks its subscription table in — its key is
+        // `(tenant, run, effect, …)` — and when one run has several waits that
+        // all match one event, *which* wait the delivery satisfies is
+        // observable: the resumed step, the effect key on the wake record. Two
+        // backends electing different waiters is a run that behaves
+        // differently depending on which store it journals to. Lowest effect
+        // key wins on both.
+        let rows = tx
+            .query(
+                "SELECT effect_key, case_id, step, phase, namespace, value, from_source,
+                        parked_at
+                   FROM subscriptions
+                  WHERE tenant = $1 AND run_id = $2 AND event_kind = $3
+                    AND (from_source IS NULL OR from_source = $4)
+                  ORDER BY effect_key ASC, namespace ASC, value ASC
+                  FOR UPDATE",
+                &[&tenant, &target.to_string(), &event.kind, &event.source],
+            )
+            .await
+            .map_err(|e| be(&e))?;
+
         // A message this run already holds claimed resumes the wait it was
         // claimed for, while that claim stands — a retry after a crash between
         // claim and resume. Consumed, or claimed by another run, it is a
@@ -2329,31 +2493,6 @@ impl EventStore for PostgresStore {
             Some((Some(by), Some(effect))) if *by == target_text => Some(effect.clone()),
             _ => None,
         };
-
-        // Lock this run's candidate subscription rows. Two continuations for
-        // one task then serialize before either can insert its event.
-        //
-        // Ordered by effect key, because that is the order the embedded
-        // backend walks its subscription table in — its key is
-        // `(tenant, run, effect, …)` — and when one run has several waits that
-        // all match one event, *which* wait the delivery satisfies is
-        // observable: the resumed step, the effect key on the wake record. Two
-        // backends electing different waiters is a run that behaves
-        // differently depending on which store it journals to. Lowest effect
-        // key wins on both.
-        let rows = tx
-            .query(
-                "SELECT effect_key, case_id, step, phase, namespace, value, from_source,
-                        parked_at
-                   FROM subscriptions
-                  WHERE tenant = $1 AND run_id = $2 AND event_kind = $3
-                    AND (from_source IS NULL OR from_source = $4)
-                  ORDER BY effect_key ASC
-                  FOR UPDATE",
-                &[&tenant, &target.to_string(), &event.kind, &event.source],
-            )
-            .await
-            .map_err(|e| be(&e))?;
         let Some(selected) = rows.iter().find(|row| {
             let effect: String = row.get(0);
             let namespace: String = row.get(4);
@@ -2462,16 +2601,81 @@ impl EventStore for PostgresStore {
         }
         // Parked until the run's unsubscribe: a crash between this claim and
         // the resume leaves a pair the redelivery pass finds.
-        tx.execute(
-            "UPDATE subscriptions SET parked_at = $4
-              WHERE tenant = $1 AND run_id = $2 AND effect_key = $3",
-            &[&tenant, &target.to_string(), &effect, &at.unix_timestamp()],
-        )
-        .await
-        .map_err(|e| be(&e))?;
+        park(&tx, &tenant, &target_text, &effect, at.unix_timestamp()).await?;
 
         tx.commit().await.map_err(|e| be(&e))?;
         Ok(TargetedDelivery::Matched(subscription))
+    }
+
+    async fn claim_start(&self, source: &str, id: &str, at: Timestamp) -> Result<bool, StoreError> {
+        let client = self.pool().get().await.map_err(|e| pool_err(&e))?;
+        let claimed = client
+            .execute(
+                "UPDATE inbound_events
+                    SET claimed_by = $4, claimed_for = $4,
+                        claimed_at = COALESCE(claimed_at, $3)
+                  WHERE tenant = $1 AND event_id = $2 AND NOT dead
+                    AND (claimed_by IS NULL OR claimed_by = $4)",
+                &[
+                    &self.tenant_name(),
+                    &crate::core::origin_key(source, id),
+                    &at.unix_timestamp(),
+                    &START_CLAIM,
+                ],
+            )
+            .await
+            .map_err(|e| be(&e))?;
+        Ok(claimed == 1)
+    }
+
+    async fn conclude_start(
+        &self,
+        source: &str,
+        id: &str,
+        run: Option<RunId>,
+    ) -> Result<(), StoreError> {
+        let client = self.pool().get().await.map_err(|e| pool_err(&e))?;
+        client
+            .execute(
+                "UPDATE inbound_events
+                    SET claimed_by = $3, claimed_for = NULL,
+                        claimed_at = CASE WHEN $3::TEXT IS NULL THEN NULL ELSE claimed_at END,
+                        payload = CASE WHEN $3::TEXT IS NULL THEN payload ELSE 'null' END
+                  WHERE tenant = $1 AND event_id = $2
+                    AND (claimed_by = $4
+                         OR (claimed_by IS NULL AND NOT dead AND $3::TEXT IS NOT NULL))",
+                &[
+                    &self.tenant_name(),
+                    &crate::core::origin_key(source, id),
+                    &run.map(|run| run.to_string()),
+                    &START_CLAIM,
+                ],
+            )
+            .await
+            .map_err(|e| be(&e))?;
+        Ok(())
+    }
+
+    async fn pending_starts(&self, limit: usize) -> Result<Vec<BufferedEvent>, StoreError> {
+        let client = self.pool().get().await.map_err(|e| pool_err(&e))?;
+        // The literal, not a parameter, so the partial index is used.
+        let rows = client
+            .query(
+                "SELECT bare_id, kind, payload, received_at, source, event_id, by_actor, by_basis
+                   FROM inbound_events WHERE tenant = $1 AND claimed_by = 'start'
+                  ORDER BY received_at LIMIT $2",
+                &[
+                    &self.tenant_name(),
+                    &i64::try_from(limit).unwrap_or(i64::MAX),
+                ],
+            )
+            .await
+            .map_err(|e| be(&e))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(buffered_from(row, &client, &self.tenant_name()).await?);
+        }
+        Ok(out)
     }
 
     async fn unsubscribe(&self, run: RunId, effect: EffectKey) -> Result<(), StoreError> {
@@ -2693,7 +2897,7 @@ impl EventStore for PostgresStore {
         let tx = client.transaction().await.map_err(|e| be(&e))?;
         let Some(row) = tx
             .query_opt(
-                "SELECT claimed_by, claimed_for IS NOT NULL FROM inbound_events
+                "SELECT claimed_by, claimed_for FROM inbound_events
                   WHERE tenant = $1 AND event_id = $2 FOR UPDATE",
                 &[&tenant, &key],
             )
@@ -2704,7 +2908,7 @@ impl EventStore for PostgresStore {
             return Ok(false);
         };
         let claimed_by: Option<String> = row.get(0);
-        let standing: bool = row.get(1);
+        let claimed_for: Option<String> = row.get(1);
         // Undelivered: nobody claimed it, or a wait claimed it and has not
         // yet journaled it — the claim stands until that wait's unsubscribe
         // consumes it. Either way it leaves the claimable set as a dead
@@ -2713,7 +2917,7 @@ impl EventStore for PostgresStore {
         // wait stays open for its deadline to bound. A delivered row keeps its
         // claim and its accounting. Every right-hand side reads the row as it
         // was before the update.
-        let undelivered = claimed_by.is_none() || standing;
+        let undelivered = claimed_by.is_none() || claimed_for.is_some();
         tx.execute(
             "UPDATE inbound_events SET payload = 'null', erased = TRUE,
                     dead = dead OR $3,
@@ -2726,14 +2930,13 @@ impl EventStore for PostgresStore {
         )
         .await
         .map_err(|e| be(&e))?;
-        if let (true, Some(run)) = (undelivered, claimed_by) {
+        if let (Some(run), Some(effect)) = (claimed_by, claimed_for) {
+            // That wait alone: another wait of the run on the same key still
+            // holds its own message.
             tx.execute(
-                "UPDATE subscriptions s SET parked_at = NULL
-                  WHERE s.tenant = $1 AND s.run_id = $2 AND s.parked_at IS NOT NULL
-                    AND EXISTS (SELECT 1 FROM inbound_correlation c
-                                 WHERE c.tenant = s.tenant AND c.event_id = $3
-                                   AND c.namespace = s.namespace AND c.value = s.value)",
-                &[&tenant, &run, &key],
+                "UPDATE subscriptions SET parked_at = NULL
+                  WHERE tenant = $1 AND run_id = $2 AND effect_key = $3",
+                &[&tenant, &run, &effect],
             )
             .await
             .map_err(|e| be(&e))?;
@@ -3476,11 +3679,17 @@ impl TaskStore for PostgresStore {
         // behind a page of older normal ones was simply absent from the page,
         // which for a worklist means the most important decision is the one
         // nobody is shown.
+        //
+        // Roles are part of the query for the same reason: applied to a page
+        // already cut, the filter hides a reviewer's work behind a page of
+        // tasks nobody may offer them.
         let rows = client
             .query(
                 &format!(
                     "SELECT {TASK_COLS} FROM tasks
                       WHERE tenant = $2 AND state = ANY($3::text[])
+                        AND (cardinality(candidate_roles) = 0
+                             OR candidate_roles && $4::text[])
                       ORDER BY priority_rank ASC, created_at ASC
                       LIMIT $1"
                 ),
@@ -3488,17 +3697,12 @@ impl TaskStore for PostgresStore {
                     &i64::try_from(limit).unwrap_or(i64::MAX),
                     &self.tenant_name(),
                     &task_states(TaskState::is_queued),
+                    &roles,
                 ],
             )
             .await
             .map_err(|e| be(&e))?;
-        let all: Result<Vec<Task>, StoreError> = rows.iter().map(task_from).collect();
-        Ok(all?
-            .into_iter()
-            .filter(|t| {
-                t.candidate_roles.is_empty() || t.candidate_roles.iter().any(|r| roles.contains(r))
-            })
-            .collect())
+        rows.iter().map(task_from).collect()
     }
 
     async fn for_case(&self, case: CaseId) -> Result<Vec<Task>, StoreError> {

@@ -182,8 +182,16 @@ if out="$("${MCPBIN[@]}" run "$ROOT/examples/tool-calling.yaml" --input '{}' \
         --mcp "tickets=python3 $tdir/drift.py" 2>&1)"; then
     echo "FAIL: a changed MCP authority level passed startup"; exit 1
 fi
-grep -q 'cannot verify reviewed_authority for tickets/read' <<<"$out" || {
+grep -q 'cannot verify reviewed_authority for tool://tickets/read' <<<"$out" || {
     echo "FAIL: expected an authority refusal: $out"; exit 1; }
+# The same comparison on its own: 0 for a match, 1 for the drift startup refused.
+"${MCPBIN[@]}" mcp check "$ROOT/examples/tool-calling.yaml" \
+        --mcp "tickets=python3 $ROOT/examples/mcp-server.py" >/dev/null || {
+    echo "FAIL: mcp check refused the reviewed server"; exit 1; }
+rc=0
+"${MCPBIN[@]}" mcp check "$ROOT/examples/tool-calling.yaml" \
+        --mcp "tickets=python3 $tdir/drift.py" >/dev/null || rc=$?
+[[ $rc -eq 1 ]] || { echo "FAIL: mcp check answered $rc for a changed level"; exit 1; }
 rm -rf "$tdir"
 echo "ok: started the server, derived the catalogue, called the tool, completed the run"
 
@@ -562,6 +570,26 @@ out="$("${BIN[@]}" replay "$run_id" --manifest "$APPROVAL" --store "$odir/o.redb
 grep -q 'Succeeded' <<<"$out" || { echo "FAIL: the approved run did not succeed: $out"; exit 1; }
 rm -rf "$odir"
 echo "ok: suspended, listed, decided, resumed, succeeded"
+
+# chat_from_a_manifest: each line is a turn of one run, and the end of the
+# input ends it.
+echo "── a manifest and one command are a chat ──"
+cdir="$(mktemp -d -t agentplane-chat-XXXX)"
+printf 'where is my order?\n\nand the invoice?\n' \
+    | "${BIN[@]}" run "$ROOT/examples/chat.yaml" --chat --store "$cdir/c.redb" \
+    >"$cdir/out" 2>"$cdir/err" || {
+    echo "FAIL: a chat from a manifest failed:"; sed 's/^/    /' "$cdir/err"; exit 1; }
+[ "$(grep -c . "$cdir/out")" = "2" ] || {
+    echo "FAIL: two lines were not two answers:"; sed 's/^/    /' "$cdir/out"; exit 1; }
+[ "$(grep -o 'run_[0-9A-Z]*' "$cdir/err" | sort -u | wc -l | tr -d ' ')" = "1" ] || {
+    echo "FAIL: a chat is one run:"; sed 's/^/    /' "$cdir/err"; exit 1; }
+set +e
+"${BIN[@]}" run "$APPROVAL" --chat </dev/null >/dev/null 2>"$cdir/err"; code=$?
+set -e
+{ [ "$code" = "2" ] && grep -q 'conversation:' "$cdir/err"; } || {
+    echo "FAIL: --chat on an agent that answers once exited $code without naming the block"; exit 1; }
+rm -rf "$cdir"
+echo "ok: two answers, one run"
 
 echo "── a strict replay of a waiting run verifies the wait ──"
 # A run that recorded a suspension and replays to the same suspension is the

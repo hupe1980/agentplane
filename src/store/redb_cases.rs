@@ -19,7 +19,9 @@ use async_trait::async_trait;
 use redb::{ReadableTable, TableDefinition};
 use serde_json::Value;
 
-use crate::case::{CaseCensus, CaseStore, Correlation};
+use crate::case::{
+    CaseCensus, CaseStore, Correlation, HeldCase, canonical_keys, one_case, same_kind,
+};
 use crate::core::{
     BreachNote, Case, CaseId, CaseStatus, CaseVersion, CorrelationKey, Deadline, DeadlineState,
     Digest, LegalHold, RunId, StoreError, Timestamp,
@@ -172,6 +174,68 @@ fn refuse_erased(w: &redb::WriteTransaction, tenant: &str, case: &str) -> Result
         Some(erasure) => Err(crate::case::case_erased(case, &erasure)),
         None => Ok(()),
     }
+}
+
+/// The status of `case`, read inside `w`, or the refusal for one that is not
+/// there. A child row under a missing case is reachable by nothing.
+fn status_in(
+    w: &redb::WriteTransaction,
+    tenant: &str,
+    case: &str,
+) -> Result<CaseStatus, StoreError> {
+    let status = w
+        .open_table(CASES)
+        .map_err(|e| be(&e))?
+        .get((tenant, case))
+        .map_err(|e| be(&e))?
+        .map(|v| v.value().1.to_owned());
+    status_from(&status.ok_or_else(|| StoreError::NotFound(case.to_owned()))?)
+}
+
+/// Every open case one of `keys` names, in key order.
+fn open_matches(
+    corr_open: &impl ReadableTable<(&'static str, &'static str, &'static str), &'static str>,
+    tenant: &str,
+    keys: &[CorrelationKey],
+) -> Result<Vec<(CorrelationKey, CaseId)>, StoreError> {
+    let mut out = Vec::new();
+    for k in keys {
+        if let Some(v) = corr_open
+            .get((tenant, k.namespace.as_str(), k.value.as_str()))
+            .map_err(|e| be(&e))?
+        {
+            out.push((k.clone(), parse_case_id(v.value())?));
+        }
+    }
+    Ok(out)
+}
+
+/// Claim for `case` every one of `keys` no open case holds, inside `w`.
+fn claim_keys(
+    w: &redb::WriteTransaction,
+    tenant: &str,
+    case: &str,
+    keys: &[CorrelationKey],
+) -> Result<(), StoreError> {
+    let mut corr_open = w.open_table(CORR_OPEN).map_err(|e| be(&e))?;
+    let mut corr_all = w.open_table(CORR_ALL).map_err(|e| be(&e))?;
+    for k in keys {
+        let (ns, value) = (k.namespace.as_str(), k.value.as_str());
+        if corr_open
+            .get((tenant, ns, value))
+            .map_err(|e| be(&e))?
+            .is_some()
+        {
+            continue;
+        }
+        corr_open
+            .insert((tenant, ns, value), case)
+            .map_err(|e| be(&e))?;
+        corr_all
+            .insert((tenant, case, ns, value), ())
+            .map_err(|e| be(&e))?;
+    }
+    Ok(())
 }
 
 fn ts(t: Timestamp) -> i64 {
@@ -551,19 +615,11 @@ impl CaseStore for RedbStore {
         if keys.is_empty() {
             return Ok(None);
         }
-        let keys = keys.to_vec();
+        let keys = canonical_keys(keys);
         self.with_db(move |db| {
             let r = db.begin_read().map_err(|e| be(&e))?;
             let t = r.open_table(CORR_OPEN).map_err(|e| be(&e))?;
-            for k in &keys {
-                if let Some(v) = t
-                    .get((tenant.as_str(), k.namespace.as_str(), k.value.as_str()))
-                    .map_err(|e| be(&e))?
-                {
-                    return parse_case_id(v.value()).map(Some);
-                }
-            }
-            Ok(None)
+            one_case(&open_matches(&t, &tenant, &keys)?)
         })
         .await
     }
@@ -576,29 +632,36 @@ impl CaseStore for RedbStore {
     ) -> Result<Correlation, StoreError> {
         let tenant = self.tenant_name();
         let kind = kind.to_owned();
-        let keys = keys.to_vec();
+        let keys = canonical_keys(keys);
         let id = CaseId::generate();
         self.with_db(move |db| {
             let w = begin_write(db)?;
             // Computed inside a scope so every table borrow is released before
             // the commit below; redb takes the transaction by value.
             let outcome = {
-                let mut corr_open = w.open_table(CORR_OPEN).map_err(|e| be(&e))?;
-
                 // Looked up inside the write transaction, so a concurrent
                 // opener cannot slip between the check and the insert.
-                let mut attached = None;
-                for k in &keys {
-                    if let Some(v) = corr_open
-                        .get((tenant.as_str(), k.namespace.as_str(), k.value.as_str()))
-                        .map_err(|e| be(&e))?
-                    {
-                        attached = Some(parse_case_id(v.value())?);
-                        break;
-                    }
-                }
+                let named = {
+                    let corr_open = w.open_table(CORR_OPEN).map_err(|e| be(&e))?;
+                    one_case(&open_matches(&corr_open, &tenant, &keys)?)?
+                };
 
-                if let Some(found) = attached {
+                if let Some(found) = named {
+                    let case = found.to_string();
+                    let has = w
+                        .open_table(CASES)
+                        .map_err(|e| be(&e))?
+                        .get((tenant.as_str(), case.as_str()))
+                        .map_err(|e| be(&e))?
+                        .map(|v| v.value().0.to_owned())
+                        .ok_or_else(|| StoreError::Corrupt {
+                            seq: 0,
+                            detail: format!(
+                                "a correlation key names case {case}, which has no row"
+                            ),
+                        })?;
+                    same_kind(found, &has, &kind)?;
+                    claim_keys(&w, &tenant, &case, &keys)?;
                     Correlation::Attached(found)
                 } else {
                     let case = id.to_string();
@@ -615,34 +678,7 @@ impl CaseStore for RedbStore {
                             ),
                         )
                         .map_err(|e| be(&e))?;
-
-                    let mut corr_all = w.open_table(CORR_ALL).map_err(|e| be(&e))?;
-                    for k in &keys {
-                        // The key *is* the constraint: a prior value means
-                        // someone claimed it between our read and our write.
-                        let prior = corr_open
-                            .insert(
-                                (tenant.as_str(), k.namespace.as_str(), k.value.as_str()),
-                                case.as_str(),
-                            )
-                            .map_err(|e| be(&e))?;
-                        if prior.is_some() {
-                            return Err(StoreError::Backend(format!(
-                                "correlation key {k} was claimed concurrently — retry"
-                            )));
-                        }
-                        corr_all
-                            .insert(
-                                (
-                                    tenant.as_str(),
-                                    case.as_str(),
-                                    k.namespace.as_str(),
-                                    k.value.as_str(),
-                                ),
-                                (),
-                            )
-                            .map_err(|e| be(&e))?;
-                    }
+                    claim_keys(&w, &tenant, &case, &keys)?;
 
                     w.open_table(CASES_OPEN)
                         .map_err(|e| be(&e))?
@@ -722,7 +758,10 @@ impl CaseStore for RedbStore {
                 kind,
                 status: status_from(&status)?,
                 correlation,
-                state: serde_json::from_str(&state).unwrap_or(Value::Null),
+                state: serde_json::from_str(&state).map_err(|e| StoreError::Corrupt {
+                    seq: 0,
+                    detail: format!("case {id} holds a state that is not JSON: {e}"),
+                })?,
                 version: CaseVersion(version),
                 opened_at: from_ts(opened)?,
                 runs,
@@ -783,9 +822,11 @@ impl CaseStore for RedbStore {
         case: &Case,
         deadlines: &[Deadline],
         blobs: &[Digest],
+        unnoted: &[String],
     ) -> Result<(), StoreError> {
         let tenant = self.tenant_name();
         let case = case.clone();
+        let unnoted = unnoted.to_vec();
         let deadlines = deadlines.to_vec();
         let blobs = blobs.to_vec();
         self.with_db(move |db| {
@@ -930,6 +971,12 @@ impl CaseStore for RedbStore {
                     )?;
                 }
 
+                let mut owed = w.open_table(DEADLINES_UNNOTED).map_err(|e| be(&e))?;
+                for name in &unnoted {
+                    owed.insert((tenant.as_str(), key.as_str(), name.as_str()), ())
+                        .map_err(|e| be(&e))?;
+                }
+
                 // Blob links. The export carries digests without their link
                 // timestamps, so these are stamped from `opened_at` plus an
                 // ordinal — the key needs uniqueness and erasure needs
@@ -961,12 +1008,17 @@ impl CaseStore for RedbStore {
         self.with_db(move |db| {
             let w = begin_write(db)?;
             {
+                let status = status_in(&w, &tenant, &c)?;
                 let mut seen = w.open_table(CASE_RUN_SEEN).map_err(|e| be(&e))?;
                 if seen
                     .get((tenant.as_str(), c.as_str(), r.as_str()))
                     .map_err(|e| be(&e))?
                     .is_none()
                 {
+                    refuse_erased(&w, &tenant, &c)?;
+                    if status.is_closed() {
+                        return Err(StoreError::CaseClosed { case: c });
+                    }
                     let mut runs = w.open_table(CASE_RUNS).map_err(|e| be(&e))?;
                     // Zero-based, matching `import_case`'s enumeration and the
                     // SQL backend — one rule for what position the first run
@@ -1004,6 +1056,8 @@ impl CaseStore for RedbStore {
         let bytes = digest.as_bytes().to_vec();
         self.with_db(move |db| {
             let w = begin_write(db)?;
+            status_in(&w, &tenant, &key)?;
+            refuse_erased(&w, &tenant, &key)?;
             {
                 w.open_table(CASE_BLOBS)
                     .map_err(|e| be(&e))?
@@ -1267,13 +1321,7 @@ impl CaseStore for RedbStore {
                 // Read inside the write transaction, which is what makes this
                 // and `close` decide one at a time: redb admits one writer, so
                 // the status this reads cannot change before the insert lands.
-                let closed = w
-                    .open_table(CASES)
-                    .map_err(|e| be(&e))?
-                    .get((tenant.as_str(), case.as_str()))
-                    .map_err(|e| be(&e))?
-                    .is_some_and(|v| v.value().1 == CaseStatus::Closed.as_str());
-                if closed {
+                if status_in(&w, &tenant, &case)?.is_closed() {
                     return Err(StoreError::CaseClosed { case });
                 }
                 let (has_ack, ack_at, by, note) = ack_columns(ack.as_ref())?;
@@ -1924,76 +1972,57 @@ impl CaseStore for RedbStore {
 
     async fn holds(
         &self,
-        after: Option<CaseId>,
+        after: Option<HeldCase>,
         limit: usize,
-    ) -> Result<Vec<(CaseId, LegalHold)>, StoreError> {
+    ) -> Result<Vec<(HeldCase, LegalHold)>, StoreError> {
         let tenant = self.tenant_name();
-        // Resuming needs the cursor's own instant, because the index is ordered
-        // by time and a case id alone does not locate a position in it.
-        let from = match after {
-            Some(c) => match self.hold(c).await? {
-                Some(h) => Some((ts(h.placed_at), c.to_string())),
-                // A cursor whose hold was lifted mid-page: start again rather
-                // than silently returning the whole listing as if no cursor was
-                // given, which would repeat a page the caller already had.
-                None => return Ok(Vec::new()),
-            },
-            None => None,
-        };
-        let rows = self
-            .with_db(move |db| {
-                let r = db.begin_read().map_err(|e| be(&e))?;
-                let t = r.open_table(CASE_HOLDS_BY_TIME).map_err(|e| be(&e))?;
-                let lo = match &from {
-                    Some((at, id)) => (tenant.as_str(), *at, id.as_str()),
-                    None => (tenant.as_str(), i64::MIN, ""),
-                };
-                let mut out = Vec::new();
-                for e in t
-                    .range(lo..=(tenant.as_str(), i64::MAX, MAX_STR))
-                    .map_err(|e| be(&e))?
-                {
-                    if out.len() >= limit {
-                        break;
-                    }
-                    let (k, _) = e.map_err(|e| be(&e))?;
-                    let (_, at, id) = k.value();
-                    // The cursor row itself is the exclusive bound.
-                    if from
-                        .as_ref()
-                        .is_some_and(|(fat, fid)| *fat == at && fid == id)
-                    {
-                        continue;
-                    }
-                    out.push((at, id.to_owned()));
+        // The position travels in the cursor, so a hold released since the
+        // caller read it still locates where to resume.
+        let from = after.map(|c| (ts(c.placed_at), c.case.to_string()));
+        self.with_db(move |db| {
+            let r = db.begin_read().map_err(|e| be(&e))?;
+            let by_time = r.open_table(CASE_HOLDS_BY_TIME).map_err(|e| be(&e))?;
+            let holds = r.open_table(CASE_HOLDS).map_err(|e| be(&e))?;
+            let lo = match &from {
+                Some((at, id)) => (tenant.as_str(), *at, id.as_str()),
+                None => (tenant.as_str(), i64::MIN, ""),
+            };
+            let mut out = Vec::new();
+            for e in by_time
+                .range(lo..=(tenant.as_str(), i64::MAX, MAX_STR))
+                .map_err(|e| be(&e))?
+            {
+                if out.len() >= limit {
+                    break;
                 }
-                Ok(out)
-            })
-            .await?;
-
-        let mut held = Vec::with_capacity(rows.len());
-        for (at, id) in rows {
-            let reason = self
-                .with_db({
-                    let tenant = self.tenant_name();
-                    let id = id.clone();
-                    move |db| {
-                        let r = db.begin_read().map_err(|e| be(&e))?;
-                        let t = r.open_table(CASE_HOLDS).map_err(|e| be(&e))?;
-                        Ok(t.get((tenant.as_str(), id.as_str()))
-                            .map_err(|e| be(&e))?
-                            .map(|v| v.value().1.to_owned()))
-                    }
-                })
-                .await?;
-            if let Some(row) = reason {
-                held.push((
-                    parse_case_id(&id)?,
-                    super::hold_from_row(from_ts(at)?, decode_hold(&row)?),
+                let (k, _) = e.map_err(|e| be(&e))?;
+                let (_, at, id) = k.value();
+                // The cursor row itself is the exclusive bound.
+                if from
+                    .as_ref()
+                    .is_some_and(|(from_at, from_id)| *from_at == at && from_id == id)
+                {
+                    continue;
+                }
+                let row = holds
+                    .get((tenant.as_str(), id))
+                    .map_err(|e| be(&e))?
+                    .ok_or_else(|| StoreError::Corrupt {
+                        seq: 0,
+                        detail: format!("the hold index names case {id}, which has no hold row"),
+                    })?;
+                let placed_at = from_ts(at)?;
+                out.push((
+                    HeldCase {
+                        placed_at,
+                        case: parse_case_id(id)?,
+                    },
+                    super::hold_from_row(placed_at, decode_hold(row.value().1)?),
                 ));
             }
-        }
-        Ok(held)
+            Ok(out)
+        })
+        .await
     }
 
     async fn by_status(&self, status: CaseStatus, limit: usize) -> Result<Vec<Case>, StoreError> {
@@ -2073,6 +2102,38 @@ fn reindex_status(
 #[cfg(test)]
 mod codec_tests {
     use super::*;
+
+    /// **A case whose stored state is not JSON is corrupt, not empty.** Read
+    /// as `null`, the next run would write its answer over what is there.
+    #[tokio::test]
+    async fn an_unreadable_case_state_is_corrupt_rather_than_null() {
+        let store = RedbStore::open_in_memory().expect("store");
+        let at = from_ts(1_000).expect("instant");
+        let case = store
+            .correlate_or_open("matter", &[CorrelationKey::new("doc", "D-1")], at)
+            .await
+            .expect("open")
+            .case_id();
+        let (tenant, key) = (store.tenant_name(), case.to_string());
+        store
+            .with_db(move |db| {
+                let w = begin_write(db)?;
+                w.open_table(CASES)
+                    .map_err(|e| be(&e))?
+                    .insert(
+                        (tenant.as_str(), key.as_str()),
+                        ("matter", CaseStatus::Open.as_str(), "{half", 1u64, 1_000i64),
+                    )
+                    .map_err(|e| be(&e))?;
+                w.commit().map_err(|e| be(&e))
+            })
+            .await
+            .expect("write the damaged row");
+        assert!(matches!(
+            store.case(case).await,
+            Err(StoreError::Corrupt { .. })
+        ));
+    }
 
     /// Every string this store writes is one it reads back as the same value.
     #[test]

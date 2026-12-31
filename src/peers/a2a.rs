@@ -665,6 +665,16 @@ fn classify_status(peer: &PeerId, status: reqwest::StatusCode) -> PeerError {
             ),
         };
     }
+    if status.is_success() {
+        // Accepted, and the answer is severed, over the ceiling or not JSON.
+        // The peer may have acted before any of those.
+        return PeerError::InDoubt {
+            peer: peer.clone(),
+            detail: format!(
+                "the peer answered HTTP {status} with a body this plane could not read"
+            ),
+        };
+    }
     PeerError::Refused {
         peer: peer.clone(),
         detail: format!("HTTP {status}"),

@@ -23,7 +23,8 @@ use std::sync::{Arc, Mutex};
 use agentplane::case::{CaseStore, EventStore, TaskStore};
 use agentplane::core::{
     Compensation, CorrelationKey, DeadlineSpec, Effect, EffectDescriptor, EffectError,
-    Justification, Outcome, Recovery, RunId, Skill, SkillDescriptor, SkillError, Tainted, TaskSpec,
+    Justification, Outcome, Recovery, RunId, Skill, SkillDescriptor, SkillError, StopMode, Tainted,
+    TaskSpec,
 };
 use agentplane::journal::{JournalStore, RecordKind};
 use agentplane::runtime::{Mode, RunStatus, RunTerms, Runtime, StepCtx};
@@ -183,7 +184,7 @@ async fn a_caseless_plane_records_a_stop_for_a_case_bound_run() {
         .request_cancel(run, &operator("ops-carol"), "withdrawn")
         .await
         .expect("the stop is recorded and left to the plane with the case store");
-    assert!(fresh);
+    assert!(fresh.recorded);
     assert!(
         f.rt.recorded_outcome(run)
             .await
@@ -214,7 +215,10 @@ async fn stopping_a_suspended_run_undoes_what_it_did() {
         )
         .await
         .unwrap();
-    assert!(fresh, "the first stop request must be the one recorded");
+    assert!(
+        fresh.recorded,
+        "the first stop request must be the one recorded"
+    );
 
     // The run is over, and the posting was reversed. A stop that leaves the
     // money where it is has not stopped anything.
@@ -261,7 +265,7 @@ async fn the_intervention_is_on_the_record() {
     let cancelled = records
         .iter()
         .find_map(|r| match r.kind() {
-            RecordKind::RunCancelled { actor, reason } => Some((actor.clone(), reason.clone())),
+            RecordKind::RunCancelled { actor, reason, .. } => Some((actor.clone(), reason.clone())),
             _ => None,
         })
         .expect("the stop must be journaled, not only requested");
@@ -275,6 +279,898 @@ async fn the_intervention_is_on_the_record() {
         .expect("chain intact");
 }
 
+// ── Stopping and keeping ────────────────────────────────────────────────────
+
+/// One plane over `store`, always the same deployment slot, so a second one
+/// takes over a crashed run without waiting for its lease.
+#[cfg(feature = "testkit")]
+fn slot<S: Skill + 'static>(
+    db: &Arc<RedbStore>,
+    journal: Arc<dyn JournalStore>,
+    skill: S,
+) -> Arc<Runtime> {
+    Runtime::builder(journal)
+        .owner("slot-a")
+        .lease_ttl(agentplane::runtime::MIN_LEASE_TTL)
+        .cases(db.clone() as Arc<dyn CaseStore>)
+        .events(db.clone() as Arc<dyn EventStore>)
+        .tasks(db.clone() as Arc<dyn TaskStore>)
+        .skill(skill)
+        .build()
+}
+
+fn stops(records: &[agentplane::journal::Record]) -> Vec<(String, StopMode)> {
+    records
+        .iter()
+        .filter_map(|r| match r.kind() {
+            RecordKind::RunCancelled { actor, mode, .. } => Some((actor.actor().to_owned(), *mode)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// **The mode is stored with the person and replayed from the record.** A plane
+/// that never heard the request reads it back and undoes nothing.
+#[tokio::test]
+async fn a_stop_carries_its_mode_across_a_restart() {
+    let f = fixture(PostsThenWaits);
+    let run = suspended_run(&f, "demo.post").await;
+    // Recorded by a plane that cannot drive the run, then picked up elsewhere.
+    let caseless = Runtime::builder(f.store.clone() as Arc<dyn JournalStore>)
+        .skill(PostsThenWaits)
+        .build();
+    let receipt = caseless
+        .request_keep(run, &operator("ops-carol"), "the posting is right")
+        .await
+        .unwrap();
+    assert!(receipt.recorded);
+    assert_eq!(receipt.standing.mode, StopMode::Keep);
+
+    f.rt.replay(run, Mode::Resume).await.unwrap();
+    let records = f.store.read(run, 1).await.unwrap();
+    assert_eq!(
+        stops(&records),
+        vec![("ops-carol".to_owned(), StopMode::Keep)]
+    );
+    assert_eq!(*f.world.lock().unwrap(), vec!["posted".to_owned()]);
+    let ended = f.rt.recorded_outcome(run).await.unwrap().unwrap().status;
+    assert!(
+        matches!(
+            ended,
+            RunStatus::Cancelled {
+                mode: StopMode::Keep,
+                ..
+            }
+        ),
+        "{ended:?}"
+    );
+
+    // A request that names no mode undoes.
+    let other = fixture(PostsThenWaits);
+    let run = suspended_run(&other, "demo.post").await;
+    let receipt = other
+        .rt
+        .request_cancel(run, &operator("ops"), "withdrawn")
+        .await
+        .unwrap();
+    assert_eq!(receipt.standing.mode, StopMode::Undo);
+}
+
+/// Posts, declares no way back, then waits: the run whose stop could only be
+/// quarantined.
+#[cfg(feature = "testkit")]
+#[derive(Debug)]
+struct PostsForGood;
+
+#[cfg(feature = "testkit")]
+#[async_trait::async_trait]
+impl Skill for PostsForGood {
+    fn descriptor(&self) -> SkillDescriptor {
+        SkillDescriptor::new("posts-for-good").provides("demo.post")
+    }
+
+    async fn invoke(
+        &self,
+        cx: &mut StepCtx<'_>,
+        input: Tainted<Value>,
+    ) -> Result<Outcome, SkillError> {
+        PostsThenWaits.invoke(cx, input).await
+    }
+}
+
+/// Run `at` for every append in `appends`, each on a thread of its own so the
+/// waits for a dead pass's lease overlap, and count the ones that crashed.
+#[cfg(feature = "testkit")]
+// Every thread starts before the first is waited for.
+#[allow(clippy::needless_collect)]
+fn at_every_append<F, Fut>(appends: std::ops::Range<u64>, at: F) -> usize
+where
+    F: Fn(u64) -> Fut + Sync,
+    Fut: Future<Output = bool>,
+{
+    std::thread::scope(|scope| {
+        let at = &at;
+        let running: Vec<_> = appends
+            .map(|n| {
+                scope.spawn(move || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(at(n))
+                })
+            })
+            .collect();
+        running
+            .into_iter()
+            .map(|r| usize::from(r.join().expect("a crash point failed")))
+            .sum()
+    })
+}
+
+/// Resume `run` once the pass that died on it no longer holds its lease.
+#[cfg(feature = "testkit")]
+async fn resumed(rt: &Arc<Runtime>, run: RunId) -> RunStatus {
+    let resumed = async {
+        loop {
+            match rt.replay(run, Mode::Resume).await {
+                Err(agentplane::core::RuntimeError::LeaseHeld { .. }) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                Err(e) => panic!("the resume failed: {e}"),
+                Ok(_) => break rt.recorded_outcome(run).await.unwrap().unwrap().status,
+            }
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), resumed)
+        .await
+        .expect("the lease never lapsed")
+}
+
+/// **A kept stop sends nothing more and reverses nothing**, whichever append
+/// the plane dies at, and the run is closed over what stands.
+#[cfg(feature = "testkit")]
+#[test]
+fn a_kept_stop_sends_and_reverses_nothing() {
+    use agentplane::testkit::{Fault, Faulty, Schedule};
+
+    let crashed = at_every_append(1..6, |at| async move {
+        let world: World = Arc::default();
+        WORLD.with(|w| *w.borrow_mut() = Some(Arc::clone(&world)));
+        let db = Arc::new(RedbStore::open_in_memory().unwrap());
+        let healthy = slot(&db, db.clone() as Arc<dyn JournalStore>, PostsForGood);
+        let run = healthy
+            .start("demo.post", Tainted::trusted(json!({})))
+            .terms(RunTerms::default().correlated("dispute", &[key("INV-1")]))
+            .run()
+            .await
+            .unwrap()
+            .run_id;
+
+        let faulty = Arc::new(Faulty::new(
+            db.clone() as Arc<dyn JournalStore>,
+            Schedule::healthy().at(at, Fault::FailedClean),
+        ));
+        let stopping = slot(&db, faulty.clone() as Arc<dyn JournalStore>, PostsForGood);
+        let asked = stopping
+            .request_keep(run, &operator("ops"), "the posting is right")
+            .await;
+        let crashed = !faulty.injected().is_empty();
+        assert_eq!(asked.is_err(), crashed, "append {at}: {asked:?}");
+
+        // Nobody asks again: the stop that stands carries its mode.
+        let ended = resumed(&healthy, run).await;
+        assert!(
+            matches!(
+                ended,
+                RunStatus::Cancelled {
+                    mode: StopMode::Keep,
+                    ..
+                }
+            ),
+            "append {at}: {ended:?}"
+        );
+        assert_eq!(
+            *world.lock().unwrap(),
+            vec!["posted".to_owned()],
+            "append {at}"
+        );
+        let records = db.read(run, 1).await.unwrap();
+        assert_eq!(stops(&records).len(), 1, "one stop, one record");
+        let standing: Vec<_> = agentplane::journal::standing_effects(&records)
+            .into_iter()
+            .map(|s| s.kind)
+            .collect();
+        assert_eq!(standing, vec!["ledger.post".to_owned()]);
+        (db.clone() as Arc<dyn JournalStore>)
+            .verify(run)
+            .await
+            .expect("chain intact");
+        crashed
+    });
+    assert!(crashed >= 2, "only {crashed} appends were crashed");
+}
+
+/// **A second asker reads the first one's stop**, and changes nothing by asking
+/// for the other mode — while the stop is pending and once the run has ended.
+#[tokio::test]
+async fn a_second_asker_reads_the_first_word() {
+    // A plane that cannot drive the run, so the first stop is still pending.
+    let f = fixture(PostsThenWaits);
+    let run = suspended_run(&f, "demo.post").await;
+    let caseless = Runtime::builder(f.store.clone() as Arc<dyn JournalStore>)
+        .skill(PostsThenWaits)
+        .build();
+    let first = caseless
+        .request_keep(run, &operator("alice"), "it is right")
+        .await
+        .unwrap();
+    let second = caseless
+        .request_cancel(run, &operator("bob"), "undo it")
+        .await
+        .unwrap();
+    assert!(!second.recorded);
+    assert_eq!(second.standing, first.standing);
+
+    let f = fixture(PostsThenWaits);
+    let run = suspended_run(&f, "demo.post").await;
+    f.rt.request_cancel(run, &operator("alice"), "withdrawn")
+        .await
+        .unwrap();
+
+    let second =
+        f.rt.request_keep(run, &operator("bob"), "no, keep it")
+            .await
+            .unwrap();
+    assert!(!second.recorded);
+    assert_eq!(second.standing.actor, operator("alice"));
+    assert_eq!(second.standing.reason, "withdrawn");
+    assert_eq!(second.standing.mode, StopMode::Undo);
+    assert_eq!(
+        f.rt.cancellation(run).await.unwrap().unwrap(),
+        second.standing
+    );
+}
+
+/// Charges, then fails; undoing the charge waits for a person.
+#[derive(Debug)]
+struct UndoesWithApproval;
+
+#[async_trait::async_trait]
+impl Skill for UndoesWithApproval {
+    fn descriptor(&self) -> SkillDescriptor {
+        SkillDescriptor::new("undoes-with-approval").provides("demo.approved-undo")
+    }
+
+    fn compensation(&self) -> Compensation {
+        Compensation::Compensatable
+    }
+
+    async fn invoke(
+        &self,
+        cx: &mut StepCtx<'_>,
+        input: Tainted<Value>,
+    ) -> Result<Outcome, SkillError> {
+        Charges.invoke(cx, input).await
+    }
+
+    async fn compensate(
+        &self,
+        cx: &mut StepCtx<'_>,
+        _out: &Tainted<Value>,
+    ) -> Result<(), SkillError> {
+        let world = world_of(cx);
+        cx.effect(Ledger {
+            world,
+            what: "reversal announced",
+        })
+        .await?;
+        cx.deadline("approval", &DeadlineSpec::days(2), None)
+            .await?;
+        let spec = TaskSpec::new(
+            "refund",
+            Justification::new(Tainted::trusted("four eyes".to_owned()), json!({})),
+            "approval",
+        )
+        .role("officer");
+        cx.task(&spec).await?;
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct Refuses;
+
+#[async_trait::async_trait]
+impl Skill for Refuses {
+    fn descriptor(&self) -> SkillDescriptor {
+        SkillDescriptor::new("refuses").provides("demo.refuse")
+    }
+
+    async fn invoke(
+        &self,
+        _cx: &mut StepCtx<'_>,
+        _input: Tainted<Value>,
+    ) -> Result<Outcome, SkillError> {
+        Err(SkillError::Other("the shop is closed".to_owned()))
+    }
+}
+
+/// **A run already being unwound is not kept.** Part of its work is reversed,
+/// so ending it as kept would describe a state nobody chose.
+#[tokio::test]
+async fn a_half_unwound_run_is_not_kept() {
+    use agentplane::core::{ArgSource, PlanIR, PlanNode, StepId};
+
+    let world: World = Arc::default();
+    WORLD.with(|w| *w.borrow_mut() = Some(Arc::clone(&world)));
+    let store = Arc::new(RedbStore::open_in_memory().unwrap());
+    let rt = Runtime::builder(store.clone() as Arc<dyn JournalStore>)
+        .cases(store.clone() as Arc<dyn CaseStore>)
+        .events(store.clone() as Arc<dyn EventStore>)
+        .tasks(store.clone() as Arc<dyn TaskStore>)
+        .skill(UndoesWithApproval)
+        .skill(Refuses)
+        .build();
+    let plan = PlanIR::new(vec![
+        PlanNode::new(1, "demo.approved-undo").arg("input", ArgSource::run_input()),
+        PlanNode::new(2, "demo.refuse")
+            .arg("x", ArgSource::node(StepId(1)))
+            .terminal(),
+    ]);
+    let out = rt
+        .start(plan, Tainted::trusted(json!({})))
+        .terms(RunTerms::default().correlated("dispute", &[key("INV-6")]))
+        .run()
+        .await
+        .unwrap();
+    assert!(out.status.is_suspended(), "got {:?}", out.status);
+
+    rt.request_keep(out.run_id, &operator("ops"), "leave it")
+        .await
+        .unwrap();
+    let ended = rt
+        .recorded_outcome(out.run_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .status;
+    assert!(
+        matches!(&ended, RunStatus::Quarantined(why) if why.contains("already being unwound")),
+        "{ended:?}"
+    );
+}
+
+/// Places a hold inside a group, waits, and would commit the booking last.
+#[cfg(feature = "testkit")]
+#[derive(Debug)]
+struct HoldsThenWaits {
+    /// Whether the step carries on past the refusal with an error of its own.
+    swallows: bool,
+    /// Stops the run between the group's two members instead of at the wait.
+    stop: Option<Arc<RedbStore>>,
+}
+
+#[cfg(feature = "testkit")]
+#[async_trait::async_trait]
+impl Skill for HoldsThenWaits {
+    fn descriptor(&self) -> SkillDescriptor {
+        SkillDescriptor::new("holds-then-waits").provides("demo.post")
+    }
+
+    async fn invoke(
+        &self,
+        cx: &mut StepCtx<'_>,
+        _input: Tainted<Value>,
+    ) -> Result<Outcome, SkillError> {
+        let world = world_of(cx);
+        let stopping = (!cx.replaying()).then(|| cx.run_id());
+        let mut group = cx.group("booking", ["ledger"]).await?;
+        let undo = Arc::clone(&world);
+        group
+            .reversible(
+                "ledger",
+                Ledger {
+                    world: Arc::clone(&world),
+                    what: "held",
+                },
+                move |_| Ledger {
+                    world: undo,
+                    what: "released",
+                },
+            )
+            .await?;
+        if let Some((store, run)) = self.stop.as_ref().zip(stopping) {
+            store
+                .request_cancel(
+                    run,
+                    &agentplane::journal::Cancellation {
+                        actor: operator("ops"),
+                        reason: "keep it".to_owned(),
+                        mode: StopMode::Keep,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        if self.stop.is_some() {
+            let undo = Arc::clone(&world);
+            let sent = group
+                .reversible(
+                    "ledger",
+                    Ledger {
+                        world,
+                        what: "held after the stop",
+                    },
+                    move |_| Ledger {
+                        world: undo,
+                        what: "released",
+                    },
+                )
+                .await;
+            assert!(
+                matches!(sent, Err(agentplane::core::StepError::Cancelled { .. })),
+                "a stopped run dispatched another call"
+            );
+            if self.swallows {
+                return Err(SkillError::Other("carried on regardless".to_owned()));
+            }
+            sent?;
+        }
+        cx.deadline("approval", &DeadlineSpec::days(2), None)
+            .await?;
+        let spec = TaskSpec::new(
+            "release",
+            Justification::new(Tainted::trusted("needs a person".to_owned()), json!({})),
+            "approval",
+        )
+        .role("officer");
+        cx.task(&spec).await?;
+        Ok(Outcome::done(Tainted::trusted(json!({ "ok": true }))))
+    }
+}
+
+/// **What is not finished work is not kept.** A group only some of whose
+/// members landed, and a call nobody can account for, quarantine the run under
+/// a stop that keeps, and neither is reversed.
+#[cfg(feature = "testkit")]
+#[tokio::test]
+async fn an_open_group_or_doubt_is_not_kept() {
+    use agentplane::testkit::{Fault, Faulty, Schedule};
+
+    // Stopped while the step that holds the group waits.
+    let f = fixture(HoldsThenWaits {
+        swallows: false,
+        stop: None,
+    });
+    let run = suspended_run(&f, "demo.post").await;
+    f.rt.request_keep(run, &operator("ops"), "keep it")
+        .await
+        .unwrap();
+    let ended = f.rt.recorded_outcome(run).await.unwrap().unwrap().status;
+    assert!(
+        matches!(&ended, RunStatus::Quarantined(why) if why.contains("booking")),
+        "{ended:?}"
+    );
+    assert_eq!(*f.world.lock().unwrap(), vec!["held".to_owned()]);
+
+    // Stopped inside the group, whether or not the skill lets the stop out.
+    for swallows in [false, true] {
+        let world: World = Arc::default();
+        WORLD.with(|w| *w.borrow_mut() = Some(Arc::clone(&world)));
+        let db = Arc::new(RedbStore::open_in_memory().unwrap());
+        let rt = slot(
+            &db,
+            db.clone() as Arc<dyn JournalStore>,
+            HoldsThenWaits {
+                swallows,
+                stop: Some(db.clone()),
+            },
+        );
+        let out = rt
+            .start("demo.post", Tainted::trusted(json!({})))
+            .terms(RunTerms::default().correlated("dispute", &[key("INV-3")]))
+            .run()
+            .await
+            .unwrap();
+        assert!(out.status.is_quarantined(), "{:?}", out.status);
+        assert_eq!(
+            *world.lock().unwrap(),
+            vec!["held".to_owned()],
+            "a stop that keeps the work reversed it (swallowed: {swallows})"
+        );
+        // The stop is part of the step's own history, so a strict replay
+        // reaches the same ending.
+        let verdict = rt.verify(out.run_id).await.unwrap();
+        assert!(
+            matches!(
+                verdict.finding,
+                agentplane::runtime::Finding::Verified { .. }
+            ),
+            "{verdict}"
+        );
+    }
+
+    // Doubt: the call ran and its answer never reached the journal.
+    let world: World = Arc::default();
+    WORLD.with(|w| *w.borrow_mut() = Some(Arc::clone(&world)));
+    let db = Arc::new(RedbStore::open_in_memory().unwrap());
+    let faulty = Arc::new(Faulty::new(
+        db.clone() as Arc<dyn JournalStore>,
+        Schedule::healthy().on_kind("EffectDone", Fault::FailedClean),
+    ));
+    let _ = slot(&db, faulty.clone() as Arc<dyn JournalStore>, PostsForGood)
+        .start("demo.post", Tainted::trusted(json!({})))
+        .terms(RunTerms::default().correlated("dispute", &[key("INV-2")]))
+        .run()
+        .await;
+    let run = faulty.runs()[0];
+    let rt = slot(&db, db.clone() as Arc<dyn JournalStore>, PostsForGood);
+    rt.request_keep(run, &operator("ops"), "keep it")
+        .await
+        .unwrap();
+    let ended = resumed(&rt, run).await;
+    assert!(
+        matches!(&ended, RunStatus::Quarantined(why) if why.contains("outcome is unknown")),
+        "{ended:?}"
+    );
+    assert_eq!(rt.undecided(run).await.unwrap().len(), 1);
+}
+
+// ── The runs a stopped run commissioned ─────────────────────────────────────
+
+/// Posts once per call it is allowed, until it is told to finish.
+#[derive(Debug)]
+struct Worker;
+
+#[async_trait::async_trait]
+impl Skill for Worker {
+    fn descriptor(&self) -> SkillDescriptor {
+        SkillDescriptor::new("worker").provides("demo.work")
+    }
+
+    fn compensation(&self) -> Compensation {
+        Compensation::Compensatable
+    }
+
+    async fn invoke(
+        &self,
+        cx: &mut StepCtx<'_>,
+        _input: Tainted<Value>,
+    ) -> Result<Outcome, SkillError> {
+        for _ in 0..400 {
+            let world = world_of(cx);
+            cx.effect(Ledger {
+                world,
+                what: "worked",
+            })
+            .await?;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        Ok(Outcome::done(Tainted::trusted(json!({ "worked": true }))))
+    }
+
+    async fn compensate(
+        &self,
+        cx: &mut StepCtx<'_>,
+        _out: &Tainted<Value>,
+    ) -> Result<(), SkillError> {
+        let world = world_of(cx);
+        cx.effect(Ledger {
+            world,
+            what: "worker reversed",
+        })
+        .await?;
+        Ok(())
+    }
+}
+
+/// Posts, commissions two workers and waits: on the second one, or for a person
+/// with neither ever awaited.
+#[derive(Debug)]
+struct Commissions {
+    awaits: bool,
+}
+
+#[async_trait::async_trait]
+impl Skill for Commissions {
+    fn descriptor(&self) -> SkillDescriptor {
+        SkillDescriptor::new("commissions").provides("demo.lead")
+    }
+
+    fn compensation(&self) -> Compensation {
+        Compensation::Compensatable
+    }
+
+    async fn invoke(
+        &self,
+        cx: &mut StepCtx<'_>,
+        _input: Tainted<Value>,
+    ) -> Result<Outcome, SkillError> {
+        let world = world_of(cx);
+        cx.effect(Ledger { world, what: "led" }).await?;
+        cx.start_commission("demo.work", Tainted::trusted(json!({ "n": 1 })))
+            .await?;
+        let second = cx
+            .start_commission("demo.work", Tainted::trusted(json!({ "n": 2 })))
+            .await?;
+        if self.awaits {
+            cx.await_commission(&second).await?;
+            return Ok(Outcome::done(Tainted::trusted(json!({ "ok": true }))));
+        }
+        cx.deadline("approval", &DeadlineSpec::days(2), None)
+            .await?;
+        let spec = TaskSpec::new(
+            "release",
+            Justification::new(Tainted::trusted("needs a person".to_owned()), json!({})),
+            "approval",
+        )
+        .role("officer");
+        cx.task(&spec).await?;
+        Ok(Outcome::done(Tainted::trusted(json!({ "ok": true }))))
+    }
+
+    async fn compensate(
+        &self,
+        cx: &mut StepCtx<'_>,
+        _out: &Tainted<Value>,
+    ) -> Result<(), SkillError> {
+        let world = world_of(cx);
+        cx.effect(Ledger {
+            world,
+            what: "lead reversed",
+        })
+        .await?;
+        Ok(())
+    }
+}
+
+/// How a run ended, once it did.
+async fn ending(rt: &Arc<Runtime>, run: RunId) -> RunStatus {
+    let ended = async {
+        loop {
+            if let Some(out) = rt.recorded_outcome(run).await.unwrap()
+                && !out.status.is_suspended()
+            {
+                break out.status;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), ended)
+        .await
+        .expect("the run never ended")
+}
+
+/// The runs `parent`'s journal names as commissioned.
+async fn children(db: &RedbStore, parent: RunId) -> Vec<RunId> {
+    db.read(parent, 1)
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|r| match r.kind() {
+            RecordKind::EffectDone { output, .. } => output
+                .get("run")
+                .and_then(Value::as_str)
+                .and_then(|r| RunId::parse(r).ok()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// **A stop reaches the runs it commissioned**, under its own mode, awaited or
+/// not, and an undoing parent reverses nothing before its children rested.
+#[tokio::test]
+async fn a_stop_reaches_the_runs_it_commissioned() {
+    for (awaits, mode) in [
+        (true, StopMode::Undo),
+        (true, StopMode::Keep),
+        (false, StopMode::Undo),
+        (false, StopMode::Keep),
+    ] {
+        let case = format!("awaits: {awaits}, mode: {mode}");
+        let world: World = Arc::default();
+        WORLD.with(|w| *w.borrow_mut() = Some(Arc::clone(&world)));
+        let db = Arc::new(RedbStore::open_in_memory().unwrap());
+        let rt = Runtime::builder(db.clone() as Arc<dyn JournalStore>)
+            .cases(db.clone() as Arc<dyn CaseStore>)
+            .events(db.clone() as Arc<dyn EventStore>)
+            .tasks(db.clone() as Arc<dyn TaskStore>)
+            .skill(Commissions { awaits })
+            .skill(Worker)
+            .build();
+        let parent = rt
+            .start("demo.lead", Tainted::trusted(json!({})))
+            .terms(RunTerms::default().correlated("dispute", &[key("INV-4")]))
+            .spawn()
+            .await
+            .unwrap();
+        // Both workers are at it.
+        while children(&db, parent).await.len() < 2
+            || world
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|w| *w == "worked")
+                .count()
+                < 4
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        let who = operator("ops");
+        match mode {
+            StopMode::Undo => rt.request_cancel(parent, &who, "wrong customer").await,
+            StopMode::Keep => rt.request_keep(parent, &who, "enough").await,
+        }
+        .unwrap();
+        let ended = ending(&rt, parent).await;
+        assert!(
+            matches!(&ended, RunStatus::Cancelled { mode: m, .. } if *m == mode),
+            "{case}: {ended:?}"
+        );
+
+        let children = children(&db, parent).await;
+        assert_eq!(children.len(), 2, "{case}");
+        for child in children {
+            let ended = ending(&rt, child).await;
+            assert!(
+                matches!(
+                    &ended,
+                    RunStatus::Cancelled { actor, reason, mode: m }
+                        if *m == mode && *actor == who && reason.contains(&parent.to_string())
+                ),
+                "{case}: a commissioned run ended {ended:?}"
+            );
+        }
+        let world = world.lock().unwrap().clone();
+        let last_work = world.iter().rposition(|w| w == "worked").unwrap();
+        match mode {
+            StopMode::Undo => {
+                assert_eq!(world.last().unwrap(), "lead reversed", "{case}: {world:?}");
+                assert_eq!(
+                    world.iter().filter(|w| *w == "worker reversed").count(),
+                    2,
+                    "{case}: {world:?}"
+                );
+                assert!(last_work < world.len() - 1, "{case}");
+            }
+            StopMode::Keep => assert!(
+                !world.iter().any(|w| w.ends_with("reversed")),
+                "{case}: {world:?}"
+            ),
+        }
+    }
+}
+
+/// Copy `records` of `run` into `store`, leaving it idle: the state a crash
+/// just after the last of them leaves behind.
+#[cfg(feature = "testkit")]
+async fn copied(store: &RedbStore, run: RunId, records: &[agentplane::journal::Record]) {
+    let lease = store
+        .acquire(run, "copy", std::time::Duration::from_mins(5))
+        .await
+        .unwrap();
+    for r in records {
+        let mut a = agentplane::journal::Append::new(run, r.kind().clone()).phase(r.body.phase);
+        if let Some(step) = r.body.step {
+            a = a.step(step);
+        }
+        if let Some(key) = r.effect_key() {
+            a = a.effect(key);
+        }
+        store.append(lease.epoch, vec![a]).await.unwrap();
+    }
+    store.release_lease(run, lease.epoch).await.unwrap();
+}
+
+/// **A stop that dies between two commissioned runs reaches both**, the one the
+/// parent's journal never named included: the parent crashed after its second
+/// start admitted a run and before it wrote which.
+#[cfg(feature = "testkit")]
+#[test]
+fn a_stop_that_dies_half_way_reaches_every_commissioned_run() {
+    use agentplane::testkit::{Fault, Faulty, Schedule};
+
+    let crashed = at_every_append(1..12, |at| async move {
+        let world: World = Arc::default();
+        WORLD.with(|w| *w.borrow_mut() = Some(Arc::clone(&world)));
+        let plane = |db: &Arc<RedbStore>, journal: Arc<dyn JournalStore>| {
+            Runtime::builder(journal)
+                .owner("slot-a")
+                .lease_ttl(agentplane::runtime::MIN_LEASE_TTL)
+                .cases(db.clone() as Arc<dyn CaseStore>)
+                .events(db.clone() as Arc<dyn EventStore>)
+                .tasks(db.clone() as Arc<dyn TaskStore>)
+                .skill(Commissions { awaits: false })
+                .skill(Worker)
+                .build()
+        };
+        let before = Arc::new(RedbStore::open_in_memory().unwrap());
+        let parent = plane(&before, before.clone() as Arc<dyn JournalStore>)
+            .start("demo.lead", Tainted::trusted(json!({})))
+            .run()
+            .await
+            .unwrap()
+            .run_id;
+        let workers = children(&before, parent).await;
+        assert_eq!(workers.len(), 2);
+        while workers.len() > {
+            let mut at_it = 0;
+            for w in &workers {
+                at_it += usize::from(before.read(*w, 1).await.unwrap().len() > 8);
+            }
+            at_it
+        } {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        // The parent dies with its second start announced and unanswered, each
+        // worker after its first call.
+        let db = Arc::new(RedbStore::open_in_memory().unwrap());
+        for worker in &workers {
+            let records = before.read(*worker, 1).await.unwrap();
+            let done = records
+                .iter()
+                .position(|r| matches!(r.kind(), RecordKind::EffectDone { .. }))
+                .unwrap();
+            copied(&db, *worker, &records[..=done]).await;
+        }
+        let records = before.read(parent, 1).await.unwrap();
+        let second = records
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                matches!(r.kind(), RecordKind::EffectStarted { descriptor, .. }
+                    if descriptor.kind == "agent.commission")
+            })
+            .nth(1)
+            .unwrap()
+            .0;
+        copied(&db, parent, &records[..=second]).await;
+        assert_eq!(children(&db, parent).await.len(), 1);
+
+        let faulty = Arc::new(Faulty::new(
+            db.clone() as Arc<dyn JournalStore>,
+            Schedule::healthy().at(at, Fault::FailedClean),
+        ));
+        let _ = plane(&db, faulty.clone() as Arc<dyn JournalStore>)
+            .request_keep(parent, &operator("ops"), "enough")
+            .await;
+        let healthy = plane(&db, db.clone() as Arc<dyn JournalStore>);
+        for run in [parent, workers[0], workers[1]] {
+            // Finishing the parent's stop asks the workers to stop.
+            if run != parent {
+                assert!(
+                    healthy.cancellation(run).await.unwrap().is_some(),
+                    "append {at}: the stop never reached a commissioned run"
+                );
+            }
+            let ended = resumed(&healthy, run).await;
+            assert!(
+                matches!(
+                    ended,
+                    RunStatus::Cancelled {
+                        mode: StopMode::Keep,
+                        ..
+                    }
+                ),
+                "append {at}: {ended:?}"
+            );
+            assert_eq!(stops(&db.read(run, 1).await.unwrap()).len(), 1);
+        }
+        assert!(
+            !world
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|w| w.ends_with("reversed"))
+        );
+        !faulty.injected().is_empty()
+    });
+    assert!(crashed >= 4, "only {crashed} appends were crashed");
+}
+
 /// A second asker does not take the first one's place.
 #[tokio::test]
 async fn the_first_asker_owns_the_intervention() {
@@ -285,12 +1181,14 @@ async fn the_first_asker_owns_the_intervention() {
         f.rt.request_cancel(run, &operator("alice"), "first")
             .await
             .unwrap()
+            .recorded
     );
     assert!(
         !f.rt
             .request_cancel(run, &operator("bob"), "second")
             .await
-            .unwrap(),
+            .unwrap()
+            .recorded,
         "a second request reported itself as the intervention of record"
     );
 
@@ -580,7 +1478,7 @@ async fn cancelling_a_running_run_acknowledges_and_lands_at_the_boundary() {
         .request_cancel(run, &operator("ops"), "stop it")
         .await
         .unwrap();
-    assert!(fresh, "the first stop request records");
+    assert!(fresh.recorded, "the first stop request records");
 
     // The owner reaches its next boundary and observes the stop.
     proceed.store(true, Ordering::SeqCst);
@@ -590,6 +1488,121 @@ async fn cancelling_a_running_run_acknowledges_and_lands_at_the_boundary() {
         "the running owner did not observe the durable stop at its boundary: {:?}",
         out.status
     );
+}
+
+/// **A stop pressed during a pass's last call is acted on.**
+///
+/// The step waits next, and a wait dispatches nothing, so the pass that owns
+/// the run never asks again; and the caller who pressed the stop found the
+/// lease held. The run would rest with its posting standing until the wait
+/// ended.
+#[tokio::test]
+async fn a_stop_pressed_during_the_last_call_before_a_wait_is_acted_on() {
+    use tokio::sync::Semaphore;
+
+    #[derive(Debug)]
+    struct SlowPost {
+        world: World,
+        sent: Arc<Semaphore>,
+        answered: Arc<Semaphore>,
+    }
+
+    #[async_trait::async_trait]
+    impl Effect for SlowPost {
+        type Output = Value;
+        fn descriptor(&self) -> EffectDescriptor {
+            EffectDescriptor::new("ledger.post", json!({ "what": "posted" }))
+        }
+        async fn perform(&self) -> Result<Value, EffectError> {
+            self.sent.add_permits(1);
+            self.answered.acquire().await.expect("open").forget();
+            self.world.lock().unwrap().push("posted".into());
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    #[derive(Debug)]
+    struct PostsSlowlyThenWaits {
+        run: Arc<Mutex<Option<RunId>>>,
+        world: World,
+        sent: Arc<Semaphore>,
+        answered: Arc<Semaphore>,
+    }
+
+    #[async_trait::async_trait]
+    impl Skill for PostsSlowlyThenWaits {
+        fn descriptor(&self) -> SkillDescriptor {
+            SkillDescriptor::new("slow-post").provides("demo.slow-post")
+        }
+        fn compensation(&self) -> Compensation {
+            Compensation::Compensatable
+        }
+        async fn invoke(
+            &self,
+            cx: &mut StepCtx<'_>,
+            _input: Tainted<Value>,
+        ) -> Result<Outcome, SkillError> {
+            *self.run.lock().unwrap() = Some(cx.run_id());
+            cx.deadline("reply-by", &DeadlineSpec::days(1), None)
+                .await?;
+            cx.effect(SlowPost {
+                world: Arc::clone(&self.world),
+                sent: Arc::clone(&self.sent),
+                answered: Arc::clone(&self.answered),
+            })
+            .await?;
+            cx.await_event(&agentplane::core::AwaitSpec::new("reply", "reply-by"))
+                .await?;
+            unreachable!("nobody replies")
+        }
+        async fn compensate(
+            &self,
+            cx: &mut StepCtx<'_>,
+            _out: &Tainted<Value>,
+        ) -> Result<(), SkillError> {
+            cx.effect(Ledger {
+                world: Arc::clone(&self.world),
+                what: "reversed",
+            })
+            .await?;
+            Ok(())
+        }
+    }
+
+    let sent = Arc::new(Semaphore::new(0));
+    let answered = Arc::new(Semaphore::new(0));
+    let world: World = Arc::default();
+    let running_as = Arc::new(Mutex::new(None));
+    let f = fixture(PostsSlowlyThenWaits {
+        run: Arc::clone(&running_as),
+        world: Arc::clone(&world),
+        sent: Arc::clone(&sent),
+        answered: Arc::clone(&answered),
+    });
+    let rt = Arc::clone(&f.rt);
+    let running = tokio::spawn(async move {
+        rt.start("demo.slow-post", Tainted::trusted(json!({})))
+            .terms(RunTerms::default().correlated("dispute", &[key("INV-1")]))
+            .run()
+            .await
+    });
+    sent.acquire().await.unwrap().forget();
+    let run = running_as.lock().unwrap().expect("the step began");
+    assert!(
+        f.rt.request_cancel(run, &operator("ops"), "stop it")
+            .await
+            .unwrap()
+            .recorded
+    );
+    answered.add_permits(1);
+
+    let out = running.await.unwrap().unwrap();
+    assert!(
+        matches!(out.status, RunStatus::Cancelled { ref actor, .. } if actor.actor() == "ops"),
+        "the stop was read by nobody: {:?}",
+        out.status
+    );
+    assert_eq!(*world.lock().unwrap(), vec!["posted", "reversed"]);
 }
 
 /// **One sentence, one record.**
@@ -637,7 +1650,7 @@ async fn the_conclusion_does_not_repeat_a_reason_its_own_record_holds() {
             .unwrap()
             .expect("concluded");
     match status.status {
-        RunStatus::Cancelled { actor, reason } => {
+        RunStatus::Cancelled { actor, reason, .. } => {
             assert_eq!(actor, operator("ops-carol"));
             assert_eq!(reason, "counterparty withdrew");
         }
@@ -923,7 +1936,7 @@ spec:
             .unwrap();
 
         assert!(
-            matches!(&out.status, RunStatus::Cancelled { actor, reason }
+            matches!(&out.status, RunStatus::Cancelled { actor, reason, .. }
                 if actor.actor() == "ops" && reason == "pressed stop"),
             "{:?}",
             out.status
@@ -1105,6 +2118,113 @@ spec:
             vec!["first".to_owned(), "reversed".to_owned()],
             "the second post was sent, or the first was not undone"
         );
+    }
+
+    /// What a skill makes of the refusal its second call got.
+    #[derive(Debug, Clone, Copy)]
+    enum Swallows {
+        IntoAnError,
+        IntoAnAnswer,
+    }
+
+    /// Posts, is stopped, and carries on as if the refusal were its own affair.
+    #[derive(Debug)]
+    struct CarriesOn {
+        plane: Plane,
+        world: World,
+        swallows: Swallows,
+    }
+
+    #[async_trait::async_trait]
+    impl Skill for CarriesOn {
+        fn descriptor(&self) -> SkillDescriptor {
+            SkillDescriptor::new("carries-on").provides("demo.carries")
+        }
+        fn compensation(&self) -> Compensation {
+            Compensation::Compensatable
+        }
+        async fn invoke(
+            &self,
+            cx: &mut StepCtx<'_>,
+            _input: Tainted<Value>,
+        ) -> Result<Outcome, SkillError> {
+            let run = cx.run_id();
+            cx.effect(PostsFirst {
+                world: Arc::clone(&self.world),
+            })
+            .await?;
+            press_stop(&self.plane, run).await;
+            let refused = cx
+                .effect(Ledger {
+                    world: Arc::clone(&self.world),
+                    what: "second",
+                })
+                .await;
+            assert!(refused.is_err());
+            match self.swallows {
+                Swallows::IntoAnError => Err(SkillError::Other("my own affair".to_owned())),
+                Swallows::IntoAnAnswer => {
+                    Ok(Outcome::done(Tainted::trusted(json!({ "ok": true }))))
+                }
+            }
+        }
+        async fn compensate(
+            &self,
+            cx: &mut StepCtx<'_>,
+            _out: &Tainted<Value>,
+        ) -> Result<(), SkillError> {
+            cx.effect(Ledger {
+                world: Arc::clone(&self.world),
+                what: "reversed",
+            })
+            .await?;
+            Ok(())
+        }
+    }
+
+    /// **A step that met a stop ends with it**, whatever the skill made of the
+    /// refusal, and a strict replay reaches the same ending.
+    #[tokio::test]
+    async fn a_skill_cannot_swallow_a_stop() {
+        for swallows in [Swallows::IntoAnError, Swallows::IntoAnAnswer] {
+            let plane: Plane = Arc::default();
+            let world: World = Arc::default();
+            let store = Arc::new(RedbStore::open_in_memory().unwrap());
+            let rt = Runtime::builder(Arc::clone(&store) as Arc<dyn JournalStore>)
+                .skill(CarriesOn {
+                    plane: Arc::clone(&plane),
+                    world: Arc::clone(&world),
+                    swallows,
+                })
+                .build();
+            plane.set(Arc::clone(&rt)).unwrap();
+            let out = rt
+                .start("demo.carries", Tainted::trusted(json!({})))
+                .run()
+                .await
+                .unwrap();
+            assert!(out.status.is_cancelled(), "{swallows:?}: {:?}", out.status);
+            assert_eq!(
+                *world.lock().unwrap(),
+                vec!["first".to_owned(), "reversed".to_owned()],
+                "{swallows:?}"
+            );
+            let steps: Vec<_> = store
+                .read(out.run_id, 1)
+                .await
+                .unwrap()
+                .iter()
+                .filter_map(|r| match r.kind() {
+                    RecordKind::StepFinished { outcome } if r.body.phase.is_forward() => {
+                        Some(outcome.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(steps, ["cancelled"], "{swallows:?}");
+            let verdict = rt.verify(out.run_id).await.unwrap();
+            assert!(verdict.is_verified(), "{swallows:?}: {verdict}");
+        }
     }
 
     /// Posts once.

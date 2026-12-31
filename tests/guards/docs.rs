@@ -1,14 +1,4 @@
-//! Guards over the *published* documentation.
-//!
-//! Everything else in `tests/guards` checks the code against itself. This file
-//! checks the code against what the site tells the world about it, which is a
-//! different failure and a worse one: a wrong claim on a documentation site is
-//! read by people deciding whether to trust the project, and nothing in a
-//! normal test run touches it.
-//!
-//! It is here rather than in a shell script because a doc claim that drifts is
-//! caught in the same `cargo test` an ordinary change already runs, and a check
-//! nobody runs is not a check.
+//! Check published claims against the implementation during `cargo test`.
 
 use std::path::Path;
 
@@ -111,15 +101,19 @@ fn the_documented_module_layout_names_nothing_that_is_gone() {
     );
 }
 
-/// The feature table lists every optional feature.
-///
-/// A feature that exists and is undocumented is a capability nobody switches
-/// on; a documented feature that does not exist is a build error the reader
-/// blames on themselves.
+/// The feature table and Cargo.toml must agree in both directions.
 #[test]
 fn the_documented_feature_table_matches_cargo_toml() {
     let manifest = read("Cargo.toml");
     let doc = read("site/content/docs/getting-started.md");
+    // Other tables use inline code in the first column for errors and commands.
+    let table = doc
+        .split_once("| Cargo feature |")
+        .expect("getting-started has a Cargo feature table")
+        .1
+        .split("\n\n")
+        .next()
+        .unwrap();
 
     let features = manifest
         .split("\n[features]")
@@ -145,7 +139,7 @@ fn the_documented_feature_table_matches_cargo_toml() {
 
     let undocumented: Vec<&&str> = names
         .iter()
-        .filter(|f| !doc.contains(&format!("| `{f}`")))
+        .filter(|f| !table.contains(&format!("| `{f}`")))
         .collect();
 
     assert!(
@@ -154,19 +148,14 @@ fn the_documented_feature_table_matches_cargo_toml() {
          site/content/docs/getting-started.md: {undocumented:?}"
     );
 
-    // The reverse direction, which this guard's own doc comment always
-    // promised and the test did not check: a table row for a feature that no
-    // longer exists reads as a capability, and the reader who enables it gets
-    // a build error they blame on themselves. Rows are `| `name` |` lines in
-    // the feature table.
-    let phantom: Vec<&str> = doc
+    let phantom: Vec<&str> = table
         .lines()
         .filter_map(|l| {
             let row = l.strip_prefix("| `")?;
             let (name, _) = row.split_once('`')?;
             Some(name)
         })
-        .filter(|row| !row.contains(' ') && !names.contains(row))
+        .filter(|row| !names.contains(row))
         .collect();
     assert!(
         phantom.is_empty(),
@@ -951,21 +940,32 @@ fn the_internal_reference_detectors_recognise_what_they_are_for() {
 /// test guarding an empty set.
 #[test]
 fn nothing_a_reader_sees_cites_an_internal_section_number() {
-    // `src` is what reaches docs.rs, but the repository is public and an
-    // evaluator reads `tests` and `examples` to see what the crate can do. A
-    // pointer into a document they do not have is the same dead reference
-    // wherever it sits, so all three are scanned. Markdown is covered too: the
-    // site and the README are the first thing anyone reads.
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
-    for dir in ["src", "tests", "examples", "site/content"] {
+    for dir in [
+        "src",
+        "tests",
+        "examples",
+        "site/content",
+        "site/templates",
+        "site/sass",
+    ] {
         files.extend(walk(&root.join(dir)));
     }
-    files.push(root.join("README.md"));
-    files.push(root.join("CONTRIBUTING.md"));
-    // Ships *inside the crate tarball*, so a dead reference here travels
-    // further than one on the site and was the file this scan did not read.
-    files.push(root.join("CHANGELOG.md"));
+    for file in [
+        "README.md",
+        "CONTRIBUTING.md",
+        "SECURITY.md",
+        "CHANGELOG.md",
+        "python/README.md",
+        "deploy/helm/agentplane/README.md",
+        "tla/README.md",
+        "site/static/llms.txt",
+        "site/static/search.js",
+        "site/static/site.js",
+    ] {
+        files.push(root.join(file));
+    }
     assert!(
         files.len() > 60,
         "the scan found only {} files — this guard is now inert",
@@ -2479,12 +2479,8 @@ fn the_landing_pages_proof_figures_are_the_real_ones() {
         .filter(|e| e.path().extension().is_some_and(|x| x == "tla"))
         .count() as u64;
 
-    // One table entry per line, `    "Name": (` — the same shape both tables use
-    // and the same one `mutants.py --check` walks.
-    // Bounded to the mutation table itself. The file also holds the map from
-    // each invariant to the rows that pin it, whose entries are the same shape
-    // — and counting those as mutations overstated the figure by fourteen on
-    // the one page arguing the project does not overstate.
+    // Count tuple keys in the first dictionary, including single-line
+    // entries. Later dictionaries map invariants to existing mutations.
     let rows = |table: &str| -> u64 {
         let text = read(table);
         let text = text
@@ -2495,7 +2491,7 @@ fn the_landing_pages_proof_figures_are_the_real_ones() {
             .filter(|l| {
                 let t = l.trim_start();
                 l.starts_with("    \"")
-                    && t.ends_with("\": (")
+                    && t.contains("\": (")
                     && t.trim_start_matches('"')
                         .chars()
                         .next()
@@ -2904,6 +2900,46 @@ fn the_readme_links_every_documentation_page() {
     }
 }
 
+/// **The index for language models lists every page as the page describes
+/// itself.** It is read instead of the site, so a missing or stale line is an
+/// answer about something else.
+#[test]
+fn the_llms_index_lists_every_documentation_page() {
+    let index = read("site/static/llms.txt");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("site/content/docs");
+    let mut pages = 0;
+    for entry in std::fs::read_dir(&root).expect("read site/content/docs") {
+        let path = entry.expect("a readable entry").path();
+        let stem = path.file_stem().expect("a named page").to_string_lossy();
+        if stem == "_index" || path.extension().is_none_or(|x| x != "md") {
+            continue;
+        }
+        let page = std::fs::read_to_string(&path).expect("a readable page");
+        let field = |name: &str| {
+            page.lines()
+                .find_map(|l| l.strip_prefix(&format!("{name} = \""))?.strip_suffix('"'))
+                .unwrap_or_else(|| panic!("{stem}.md declares no {name}"))
+                .to_owned()
+        };
+        let line = format!(
+            "- [{}](https://hupe1980.github.io/agentplane/docs/{stem}/): {}",
+            field("title"),
+            field("description")
+        );
+        assert!(
+            index.lines().any(|l| l == line),
+            "site/static/llms.txt lacks this line:\n{line}"
+        );
+        pages += 1;
+    }
+    assert!(pages > 10, "read {pages} pages");
+    assert_eq!(
+        index.matches("/agentplane/docs/").count(),
+        pages,
+        "site/static/llms.txt lists a page that is not published"
+    );
+}
+
 /// **Every published page belongs to a navigation group somebody declared.**
 ///
 /// The sidebar and the documentation hub are built by walking
@@ -2994,6 +3030,10 @@ fn every_recipe_ci_runs_is_in_the_local_gate() {
         (
             "dev-page-smoke",
             "needs a Chromium; in `ci-full` and its own job",
+        ),
+        (
+            "agui-smoke",
+            "needs Node and npm; in `ci-full` and its own job",
         ),
         ("test-postgres", "needs a PostgreSQL container"),
         ("test-vault", "needs a Vault container"),

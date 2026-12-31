@@ -1,26 +1,21 @@
-# 🤝 Contributing
+# Contributing to agentplane
 
-Thanks for looking. This project has an unusual amount of machinery aimed at one
-question — *can this guarantee actually fail a test?* — so the useful thing to
-know before changing anything is how that machinery works and what it will ask of
-you.
+Start with the [architecture guide](https://hupe1980.github.io/agentplane/docs/architecture/) for the module layout and the [security model](https://hupe1980.github.io/agentplane/docs/security/) for trust boundaries. Include a regression test for behavior changes and update the corresponding guide.
 
----
+## Local checks
 
-## ⚡ The loop
+Install Rust, Python 3, [just](https://just.systems/) and [Zola](https://www.getzola.org/). Run `just` for the full recipe list. The local CI recipe and GitHub Actions share the same commands. Jobs that require separate infrastructure are listed in `tests/guards/docs.rs`.
 
-```sh
-just              # every recipe, with what it costs
-just anchors      # milliseconds — run this constantly
-just ci           # what CI runs, in one pass
-just ci-full      # release checks including TLA+ and browser tests
-```
-
-`just ci` runs the same commands CI runs, through the same recipes, so a check
-cannot drift between your machine and the pipeline. When they differ, the
-pipeline is right and you find out late; the justfile exists so they cannot, and
-a guard in `tests/guards/docs.rs` holds every recipe the workflows invoke to
-either `just ci` or a named exemption.
+| Command | When to run it |
+|---|---|
+| `just anchors` | After a refactor, to check that each mutation still matches its source |
+| `just test` | During development, to run the all-features test suite |
+| `just site` | After changing the site, examples or navigation |
+| `just ci` | Before pushing, to run the main CI checks |
+| `just ci-full` | Before release, to include TLA+, browser and AG-UI checks |
+| `just specs` | After changing a protocol in the [model index](tla/README.md) |
+| `just test-postgres` or `just test-vault` | After changing the corresponding backend, with Docker running |
+| `just test-live` | To exercise live model providers with credentials. These calls may incur charges. |
 
 Run `just python-bindings 3.10` to build the Python wheel and source distribution, install each outside the checkout, and check its public types. Qualified artifacts are written to `target/python-bindings-dist/` and are downloadable from each successful Python CI job. To choose another directory, run `python3 tools/python-bindings.py --python 3.10 --out-dir PATH`. Use `just python-bindings-audit` to scan the binding’s dependency lock.
 
@@ -33,24 +28,6 @@ specify extension add threatspec --from https://github.com/hupe1980/spec-kit-thr
 
 On an initialized checkout, use `specify integration install codex` and `specify integration use codex` to activate Codex. The local planning artifacts are gitignored. Run Spec Kit Analyze after generating tasks and ThreatSpec convergence against the implementation. [Spec Kit](https://github.com/github/spec-kit) · [ThreatSpec](https://github.com/hupe1980/spec-kit-threatspec)
 
-**Additional checks.** CI verifies TLA+ models separately. `just test-postgres` needs a PostgreSQL container and runs
-as its own CI job, so the local gate does not depend on Docker. `just test-vault`
-needs a Vault container and is not run by CI at all. Run `test-postgres` before
-touching a store backend and `test-vault` before touching the key ring. The full
-exemption list, each with its reason, is `OWN_JOB` in `tests/guards/docs.rs`.
-
-**What to run when:**
-
-| | cost | when |
-|---|---|---|
-| `just anchors` | milliseconds | constantly — after any refactor |
-| `just test` | seconds | while working |
-| `just audit` | seconds | before pushing; part of `just ci` |
-| `just ci` | ~5 minutes | before pushing |
-| `just mutants` | hours | optional, for testing changes to guarantees |
-| `just specs` | ~2 minutes | after changing anything [`tla/README.md`](tla/README.md) names a spec for |
-| `just test-live` | seconds, and real money | after touching a model driver or a schema this crate sends |
-
 `just audit` needs `cargo-audit` (`cargo install cargo-audit`, or
 `brew install cargo-audit`). Run it on the candidate lockfile. Inspect a finding with
 `cargo tree --locked --all-features -i <crate>` and verify the updated graph with
@@ -59,27 +36,14 @@ confirm every locked registry version, checksum and yank status against the publ
 index. Missing index data or a changed tag lockfile stops publication. Retry
 a source outage against the same commit once the source is available.
 
-`just site-check` needs [zola](https://www.getzola.org) (`brew install zola`),
-pinned in CI to the version the docs site deploys with — a heading's generated
-id is that version's slugification rule, so two versions would be two rules. It
-runs `zola check`, which refuses a broken internal link or anchor and also
-checks external links — so it needs network access, and an unreachable
-external site fails it.
-
 **Optional mutation tests.** Run `just mutants` for Rust or `just model-mutants` for TLA+.
 Use `MUTANTS_SHARD=1/14 just mutants` for one slice. To run both suites on GitHub,
 choose **Actions → Mutation tests → Run workflow**. Routine CI checks the mutation
 anchors and named tests without running the sweep.
 
-## 🧪 What a change is expected to come with
+## Regression tests and mutations
 
-**A test that could fail without it.** Not a test that passes — one that would
-*fail* if the change were reverted. If you cannot construct that, the change may
-not be doing what you think.
-
-**A mutation, if you added a guarantee.** `tools/mutants.py` holds a table: each
-row breaks one guarantee on purpose and names the **one** test that must fail.
-Add a row when you add a rule that could silently stop holding.
+A regression test should fail when the change is reverted. For a new guarantee, add a row in `tools/mutants.py` that removes the guarantee and names the test that must fail.
 
 ```python
 "YourGuaranteeIsGone": (
@@ -91,35 +55,13 @@ Add a row when you add a rule that could silently stop holding.
 ),
 ```
 
-Then check it actually bites:
+Use `--verify` to apply the mutation, run its named test and restore the file. The replacement must compile. After changing a signature, list affected mutations and verify them individually. `just anchors` only checks the text being replaced.
 
 ```sh
-python3 tools/mutants.py YourGuaranteeIsGone --apply
-cargo test --all-features --test <target> the_test_that_must_fail   # must FAIL
-python3 tools/mutants.py YourGuaranteeIsGone --revert
+python3 tools/mutants.py YourGuaranteeIsGone --verify
+python3 tools/mutants.py --affected
+python3 tools/mutants.py --affected HEAD~1
 ```
-
-Two outcomes are errors rather than skips, and both mean the row is testing
-nothing: an anchor that no longer matches, and a mutation that does not compile.
-The mutation has to *remove the guarantee*, not break the file.
-
-**After changing a function signature, check what it broke.** `just anchors`
-reads only the *find* half, so it cannot see a **replacement** that stopped
-compiling — and the replacement is the half that calls into the code. Add a
-parameter and every mutation whose replacement calls that function becomes an
-error: reported by a sweep as *not pinned*, which reads identically to a
-guarantee that genuinely lost its test, and invisible until the hour-long CI job.
-
-```sh
-python3 tools/mutants.py --affected          # against the working tree
-python3 tools/mutants.py --affected HEAD~1   # or since a commit
-```
-
-It lists rather than judges — a parameter count parsed out of Rust by regex
-would be a check that answers wrongly — so `--verify` what it names. It reads
-signature *spans*, not `fn` lines, so a parameter on a line of its own is seen.
-
-`just anchors` checks that each mutation matches its source exactly once. It exits 2 during an active sweep. Use `--verify` to run a mutation’s named test.
 
 **Examples and docs.** Run `just doc-examples` after changing the getting-started guide. It compiles and runs the example in a fresh crate. Update the relevant page in `site/content/docs/` when behavior changes.
 
@@ -129,7 +71,7 @@ signature *spans*, not `fn` lines, so a parameter on a line of its own is seen.
 
 Run `just audit` and `python3 tools/release/audit.py --deny` to apply the same reviewed lockfile policy as CI. A changed digest or version expires the exception. Plain `cargo deny check advisories` shows the unfiltered result. Generate the release inventory with `python3 tools/release/inventory.py`. It includes all packages in the root lockfile, including development, optional and build dependencies. It excludes Python and OS dependencies. CLI binary metadata describes the compiled graph.
 
-## 📦 Releases
+## Releases
 
 Tag a commit with `v<version>` after `just ci-full` passes. The release workflow publishes the crate, CLI archives, Homebrew formula, signed images and Python distributions. Both registries trust `hupe1980/agentplane` and `release.yml`. The crate uses the tag-restricted `crates-io` environment and Python uses `pypi`.
 
@@ -144,78 +86,33 @@ gh run rerun --job "$PREPARE_JOB_ID"
 
 Preparation checks the tag and compares the original four wheels and source archive with PyPI by filename and SHA-256. It stages the missing files. If all five match, the upload job is skipped. **verify-pypi** checks the resulting release. A yanked file, a different digest or an unexpected file blocks the handoff. If the original workflow artifacts have expired, use a new version for a new build.
 
-## 🚫 Things that will be pushed back on
+## Review checklist
 
-**Reading the clock, RNG, or generating an id directly.** These are denied
-crate-wide by `clippy.toml`. The runtime has three legitimate escapes, each
-carrying an explicit `#[allow]` and a comment naming what captures the value,
-and a guard counts them. A fourth needs to argue for itself — including for instrumentation, which
-is the most plausible-sounding reason to want one and would make a replayed run
-re-measure calls it never made.
+- Route clock, RNG and ID reads through the runtime. Document any Clippy exception and the record that captures its result.
+- Review any new `Trust::Trusted` effect against the taint, egress and replanning checks.
+- Assert the expected outcome and value. Check collection sizes before assertions that could pass on an empty set.
+- Surface budget limits, compensation failures, replay divergence and unmatched events where an operator can diagnose them.
 
-**A new `Trust::Trusted` effect.** A trusted effect opts out of the taint gate,
-the egress ceiling *and* the replan refusal at once, silently. There is a guard
-that counts them and fails the build when the count changes.
+## Documentation site
 
-**An assertion that accepts two outcomes.** `assert!(matches!(x, A(_)) || x.is_b())`
-passes while either half hides a bug. `||` between "right" and
-"also acceptable", `all()` over a possibly-empty slice, and `is_ok()` without
-checking the value are three ways to write a test that cannot fail.
+Zola builds `site/` for GitHub Pages under `/agentplane/`. CI and Pages pin the same version. The site build requires no JavaScript package manager.
 
-**Silent anything.** No silent truncation, plan repair, replay divergence, budget
-degradation, compensation failure, or unmatched inbound event. Each is a loud,
-typed, journaled event someone can be paged on. If your change makes something
-fail quietly, it will be asked to fail loudly instead.
+```sh
+just site-serve                         # live preview
+just site-check                         # internal and external links
+just site                               # check, build and verify rendered HTML
+(cd site && zola check --skip-external-links)  # offline editing
+```
 
-## 🖼️ The site
+1. Edit guides in `site/content/docs/`. Give each a descriptive title, a short answer in `description`, a unique weight and a navigation group from `site/config.toml`. Keep the weights in group order for adjacent-page navigation.
+2. Use `@/docs/filename.md` for Markdown links and `get_url` in templates. Preserve existing anchor IDs when changing headings. Add new guides to the README and mirror titles and descriptions in `site/static/llms.txt`.
+3. Check light and dark modes, keyboard navigation and a narrow viewport. Give meaningful SVG diagrams a title and description. Zola generates syntax themes at build time.
+4. After changing `site/assets/og.svg`, run `just og` with librsvg installed and include `site/static/og.png` in the change. Leave the generated `site/public/` directory out of version control.
 
-`just site` builds it; `just site-serve` runs it with reload. Two things are
-generated rather than committed by hand:
+## Reporting issues
 
-- `site/static/og.png` — the social card, rasterised from `site/assets/og.svg`
-  by `just og`. The SVG is the source, so the card is reviewable in a diff
-  rather than an opaque binary.
+For a bug, include the build, expected behavior, observed result and a minimal reproduction. Report security issues privately using [SECURITY.md](SECURITY.md). See the [security scope](https://hupe1980.github.io/agentplane/docs/security/#what-is-not-covered).
 
-  The PNG is **committed** rather than built in CI, because the pipeline has no
-  rasteriser and a social card is not worth adding one for. That does make it a
-  second copy: **edit the SVG and it is stale until you run `just og`.** Nothing
-  checks this, so it is on you.
-- `site/public/` — the build output.
+## License
 
-Diagrams are **hand-authored inline SVG**, not a diagram-as-code toolchain.
-A few diagrams do not justify a Node build step, and inline SVG inherits the
-page's colours through `currentColor`, so it themes for free and costs nothing
-at runtime. Every one needs `<title>` and `<desc>` — a diagram a screen reader
-cannot read is decoration.
-
-`just site` runs `zola check`, which fails on a broken internal link *or
-anchor* — the check the prose most often gets wrong.
-
-## 🧭 Finding your way
-
-| | |
-|---|---|
-| 🧠 | [Concepts](site/content/docs/concepts.md) — read this first |
-| 🏗️ | [Architecture](site/content/docs/architecture.md) — how each mechanism works |
-| 🔐 | [Security model](site/content/docs/security.md) — the trust boundary and its limits |
-| 📋 | [Status](site/content/docs/status.md) — what will move, and what is deliberately not built |
-
-The module layout, and the one discipline that matters (`core/` has zero I/O
-dependencies, enforced by a test), is in
-[architecture](site/content/docs/architecture.md#module-layout).
-
-## 🐛 Reporting something
-
-**A bug in a guarantee** is the most valuable thing you can report — that a
-mechanism does not do what the docs say. Include what you expected, from which
-document, and what happened. If a mutation survives that shouldn't, say which.
-
-**Report security issues privately** using [SECURITY.md](SECURITY.md). The threat model, including
-what is deliberately *not* covered, is in [security](site/content/docs/security.md#what-is-not-covered)
-— please check there first, since several gaps are known and recorded rather than
-undiscovered.
-
-## 📄 License
-
-By contributing you agree that your work is licensed under MIT OR Apache-2.0, the
-same terms as the project.
+Contributions use the project’s MIT OR Apache-2.0 license.

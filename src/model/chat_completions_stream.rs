@@ -220,6 +220,12 @@ impl Accumulator {
         self.done
     }
 
+    /// The usage object as last reported.
+    #[must_use]
+    pub const fn usage(&self) -> Option<&Value> {
+        self.usage.as_ref()
+    }
+
     /// The reassembled answer, in the exact envelope a buffered call returns —
     /// so the driver reuses one parser and one interpretation for both paths.
     #[must_use]

@@ -18,8 +18,7 @@ const REPLAY_LIMIT: usize = 1_000;
 /// Everything a rebuild wires besides the manifests.
 pub(super) struct Wiring {
     pub(super) file: String,
-    pub(super) mcp: Vec<String>,
-    pub(super) peer: Vec<String>,
+    pub(super) transports: super::Transports,
     /// The subject `--acting-as` names; its chain is scoped to the file as
     /// each rebuild reads it.
     pub(super) acting_as: Option<String>,
@@ -85,14 +84,13 @@ impl Bench {
         let chain = wiring
             .acting_as
             .as_deref()
-            .map(|subject| super::chain_for(subject, manifests, &wiring.peer))
+            .map(|subject| super::chain_for(subject, manifests, &wiring.transports.peer))
             .transpose()
             .map_err(super::usage)?;
         super::build_plane(
             backend,
             manifests,
-            &wiring.mcp,
-            &wiring.peer,
+            &wiring.transports,
             chain,
             Some(Arc::clone(&wiring.policy)),
             Some(Arc::clone(streams) as Arc<dyn agentplane::runtime::RunStreamObserver>),
@@ -166,10 +164,17 @@ impl Workbench for Bench {
             refused: held.refused.clone(),
             live: self
                 .wiring
+                .transports
                 .mcp
                 .iter()
                 .map(|m| format!("--mcp {m}"))
-                .chain(self.wiring.peer.iter().map(|p| format!("--peer {p}")))
+                .chain(
+                    self.wiring
+                        .transports
+                        .peer
+                        .iter()
+                        .map(|p| format!("--peer {p}")),
+                )
                 .collect(),
         }
     }

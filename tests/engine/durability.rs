@@ -1,12 +1,4 @@
-//! The properties the runtime exists to provide.
-//!
-//! Each test here corresponds to a claim that would otherwise be marketing.
-//! If one of these regresses, the value proposition is gone regardless of what
-//! else still works.
-
-// These exercise the runtime end to end, which needs a store. Gated so
-// `--no-default-features` still builds and tests cleanly: an embedder who
-// brings their own backend must not be forced to compile SQLite.
+//! End-to-end tests for replay, recovery and divergence using the redb store.
 #![cfg(feature = "redb")]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1042,6 +1034,7 @@ async fn history_under_an_older_canonicalization_rule_is_unverifiable_not_diverg
                     admitted_by: None,
                     served_unchained: false,
                     plane_chain: false,
+                    conversation: None,
                 },
             )],
         )

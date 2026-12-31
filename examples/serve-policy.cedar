@@ -49,6 +49,12 @@
 //   a2a:task.cancel   a2a:task.push   a2a:card.extended
 //   a2a:event.deliver
 //
+// Asked by the AG-UI surface (`--agui-addr`), for a person at a web page:
+//   agui:thread.run
+//
+// Asked by the webhook surface (`--webhook-addr`), for a sender that signs:
+//   webhook:event.deliver   webhook:event.start
+//
 // Asked by the MCP surface (`--mcp-addr`), for a framework calling tools:
 //   mcp:tool.list     mcp:tool.call   mcp:task.read   mcp:task.cancel
 //   mcp:prompt.read   mcp:resource.read
@@ -59,7 +65,8 @@
 //   api:run.read      api:run.list    api:run.history api:run.live
 //   api:run.output    api:run.assess  api:run.assessments
 //   api:capability.track
-//   api:run.waiting   api:run.cancel  api:run.reopen  api:run.abandon
+//   api:run.waiting   api:run.message api:run.cancel  api:run.keep    api:run.reopen
+//   api:run.abandon
 //   api:attention     api:drill.read  api:effect.reconcile
 //   api:task.list     api:task.read   api:task.claim  api:task.release
 //   api:task.takeover api:task.decide
@@ -67,7 +74,7 @@
 //   api:obligation.list                api:obligation.acknowledge
 //   api:hold.list     api:hold.place  api:hold.release
 //   api:halt.list     api:halt.place  api:halt.lift
-//   api:event.deliver api:deadletter.list
+//   api:event.deliver api:event.start   api:deadletter.list
 //   api:push.list     api:push.rearm
 
 // A peer may ask this agent to do work, and read back what it asked for.
@@ -169,8 +176,8 @@ permit(
 
 // An operator may stop what is running and settle what it left behind. These
 // are the verbs an incident needs, granted before it rather than discovered
-// missing during it: halt the plane or one agent, cancel or abandon a run,
-// settle an effect whose outcome is unknown, and hold or release a case.
+// missing during it: halt the plane or one agent, cancel a run and undo or
+// keep its work, abandon one, settle an effect whose outcome is unknown, and hold or release a case.
 @id("on-call verbs")
 permit(
     principal,
@@ -178,6 +185,7 @@ permit(
         Action::"api:halt.place",
         Action::"api:halt.lift",
         Action::"api:run.cancel",
+        Action::"api:run.keep",
         Action::"api:run.abandon",
         Action::"api:effect.reconcile",
         Action::"api:hold.place",

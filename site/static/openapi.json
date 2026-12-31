@@ -518,13 +518,13 @@
           "recorded": {
             "type": "boolean"
           },
-          "requested_by": {
-            "type": "string"
+          "stop": {
+            "$ref": "#/components/schemas/StopView"
           }
         },
         "required": [
-          "requested_by",
-          "recorded"
+          "recorded",
+          "stop"
         ],
         "type": "object"
       },
@@ -726,6 +726,44 @@
           "subjects",
           "unlisted",
           "remedy"
+        ],
+        "type": "object"
+      },
+      "ConversationView": {
+        "properties": {
+          "closed_because": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Ending"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "floor": {
+            "$ref": "#/components/schemas/FloorView"
+          },
+          "lines": {
+            "items": {
+              "$ref": "#/components/schemas/LineView"
+            },
+            "type": "array"
+          },
+          "run": {
+            "type": "string"
+          },
+          "until": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "run",
+          "lines",
+          "floor"
         ],
         "type": "object"
       },
@@ -959,6 +997,7 @@
           "delivery": {
             "enum": [
               "resumed",
+              "started",
               "buffered",
               "duplicate"
             ],
@@ -1054,6 +1093,26 @@
         "pattern": "^[0-9a-f]{64}$",
         "type": "string"
       },
+      "Ending": {
+        "oneOf": [
+          {
+            "const": "idle",
+            "type": "string"
+          },
+          {
+            "const": "asked",
+            "type": "string"
+          },
+          {
+            "const": "full",
+            "type": "string"
+          },
+          {
+            "const": "stopped",
+            "type": "string"
+          }
+        ]
+      },
       "ErrorBody": {
         "additionalProperties": false,
         "properties": {
@@ -1065,6 +1124,22 @@
           "error"
         ],
         "type": "object"
+      },
+      "FloorView": {
+        "oneOf": [
+          {
+            "const": "agent",
+            "type": "string"
+          },
+          {
+            "const": "person",
+            "type": "string"
+          },
+          {
+            "const": "closed",
+            "type": "string"
+          }
+        ]
       },
       "HaltLiftView": {
         "additionalProperties": false,
@@ -1409,6 +1484,33 @@
         ],
         "type": "object"
       },
+      "LineView": {
+        "properties": {
+          "by": {
+            "$ref": "#/components/schemas/Speaker"
+          },
+          "content": {
+            "description": "The message as it was sent, or the answer as the agent gave it."
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seq": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "by",
+          "seq",
+          "content"
+        ],
+        "type": "object"
+      },
       "LiveRunView": {
         "additionalProperties": false,
         "properties": {
@@ -1459,6 +1561,22 @@
         "required": [
           "runs",
           "truncated"
+        ],
+        "type": "object"
+      },
+      "MessageRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "content": {
+            "description": "What to say: a string is read as text, and any other JSON as it is."
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "content"
         ],
         "type": "object"
       },
@@ -2088,16 +2206,6 @@
       "RunView": {
         "additionalProperties": false,
         "properties": {
-          "cancellation_requested_by": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ActorView"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "case": {
             "type": [
               "string",
@@ -2141,9 +2249,25 @@
           "sealed": {
             "type": "boolean"
           },
+          "standing": {
+            "items": {
+              "$ref": "#/components/schemas/Standing"
+            },
+            "type": "array"
+          },
           "status": {
             "description": "`running`, `suspended`, or the status the run concluded with, as `GET /runs?outcome=` takes it.",
             "type": "string"
+          },
+          "stop": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StopView"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "undecided": {
             "items": {
@@ -2189,10 +2313,74 @@
         ],
         "type": "string"
       },
+      "Speaker": {
+        "oneOf": [
+          {
+            "const": "person",
+            "type": "string"
+          },
+          {
+            "const": "agent",
+            "type": "string"
+          }
+        ]
+      },
+      "Standing": {
+        "additionalProperties": false,
+        "properties": {
+          "effect": {
+            "$ref": "#/components/schemas/EffectKey"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "step": {
+            "$ref": "#/components/schemas/StepId"
+          }
+        },
+        "required": [
+          "effect",
+          "step",
+          "kind"
+        ],
+        "type": "object"
+      },
       "StepId": {
         "format": "uint32",
         "minimum": 0,
         "type": "integer"
+      },
+      "StopMode": {
+        "oneOf": [
+          {
+            "const": "undo",
+            "type": "string"
+          },
+          {
+            "const": "keep",
+            "type": "string"
+          }
+        ]
+      },
+      "StopView": {
+        "additionalProperties": false,
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/StopMode"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "requested_by": {
+            "$ref": "#/components/schemas/ActorView"
+          }
+        },
+        "required": [
+          "requested_by",
+          "reason",
+          "mode"
+        ],
+        "type": "object"
       },
       "SuspendReason": {
         "oneOf": [
@@ -2549,7 +2737,7 @@
   "info": {
     "description": "The operator API of an agentplane plane: the routes a person or their tooling uses to see what a plane is doing and to intervene — runs, tasks, cases, obligations, holds, halts, events and dead letters.\n\n**Scope.** This document describes the operator API only. The A2A surface is described by its own protocol and the Agent Card it serves; the MCP server by the tool listing MCP defines. Neither is here.\n\n**Tenant.** The tenant a request reaches comes from its credential, never from a path, query or body member; no operation takes one.\n\n**Refusals.** Every non-success answer is `{\"error\": \"<sentence>\"}`.\n\n**Compatibility.** This document is outside the project's compatibility promise, like the Rust API: an operation, a member or a status can change in any release. Pin the version your client was generated from.",
     "title": "agentplane operator API",
-    "version": "0.66.0"
+    "version": "0.67.0"
   },
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "openapi": "3.1.0",
@@ -3071,6 +3259,26 @@
             },
             "description": "The body is larger than this surface reads."
           },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The body is JSON but not this operation's shape, or the plane cannot act on it."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "This sender started as many runs as its window allows; see Retry-After."
+          },
           "500": {
             "content": {
               "application/json": {
@@ -3099,10 +3307,10 @@
                 }
               }
             },
-            "description": "The store failed during delivery; retry."
+            "description": "The store failed, or the plane is full, halted or shutting down; see Retry-After."
           }
         },
-        "summary": "Deliver an inbound message to whichever run waits for it.",
+        "summary": "Deliver an inbound message to the run that waits for it, or start the agent that declares it.",
         "x-agentplane-action": "api:event.deliver"
       }
     },
@@ -4841,8 +5049,97 @@
             "description": "The store failed, or the policy set could not be evaluated."
           }
         },
-        "summary": "Stop a run before its next effect.",
+        "summary": "Stop a run before its next effect and undo what it did.",
         "x-agentplane-action": "api:run.cancel"
+      }
+    },
+    "/runs/{run}/end": {
+      "post": {
+        "operationId": "end_conversation",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConversationView"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "An identifier does not parse, the request's content is wrong, or the body is not JSON."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No credential, or one the authenticator refused."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The policy refused, or the caller's tenant has no plane here."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The named thing does not exist."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The named thing's state refuses the request."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The store failed, or the policy set could not be evaluated."
+          }
+        },
+        "summary": "End a conversation the caller started. It succeeds with its last answer.",
+        "x-agentplane-action": "api:run.message"
       }
     },
     "/runs/{run}/history": {
@@ -4935,6 +5232,351 @@
         },
         "summary": "One run's journal, a page at a time from a sequence.",
         "x-agentplane-action": "api:run.history"
+      }
+    },
+    "/runs/{run}/keep": {
+      "post": {
+        "operationId": "keep_run",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CancelRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelAnswer"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "An identifier does not parse, the request's content is wrong, or the body is not JSON."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No credential, or one the authenticator refused."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The policy refused, or the caller's tenant has no plane here."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The named thing does not exist."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The named thing's state refuses the request."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The body is larger than this surface reads."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The body was not sent as application/json."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The body is JSON but not this operation's shape, or the plane cannot act on it."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The store failed, or the policy set could not be evaluated."
+          }
+        },
+        "summary": "Stop a run before its next effect and keep the work it finished.",
+        "x-agentplane-action": "api:run.keep"
+      }
+    },
+    "/runs/{run}/messages": {
+      "get": {
+        "operationId": "run_messages",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConversationView"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "An identifier does not parse, the request's content is wrong, or the body is not JSON."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No credential, or one the authenticator refused."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The policy refused, or the caller's tenant has no plane here."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The named thing does not exist."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The named thing's state refuses the request."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The store failed, or the policy set could not be evaluated."
+          }
+        },
+        "summary": "What was said in a conversation the caller started, and whose turn it is.",
+        "x-agentplane-action": "api:run.message"
+      },
+      "post": {
+        "operationId": "say",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MessageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConversationView"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "An identifier does not parse, the request's content is wrong, or the body is not JSON."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No credential, or one the authenticator refused."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The policy refused, or the caller's tenant has no plane here."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The named thing does not exist."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The named thing's state refuses the request."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The body is larger than this surface reads."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The body was not sent as application/json."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The body is JSON but not this operation's shape, or the plane cannot act on it."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The store failed, or the policy set could not be evaluated."
+          }
+        },
+        "summary": "Send the next message to a conversation the caller started, and wait for the answer.",
+        "x-agentplane-action": "api:run.message"
       }
     },
     "/runs/{run}/output": {

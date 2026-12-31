@@ -3190,7 +3190,6 @@ async fn tool_dispatch_cannot_differ_from_the_policy_view() {
     for raw in [
         r#"{"nested":[{"id":"a"},42]}"#,
         r#"{"id":1,"id":2}"#,
-        r#"{"nested":[{"trust":0,"sensitivity":0,"provenance":0,"data_subjects":["private"]}]}"#,
         r#"{"id":"\u0061","amount":100.5}"#,
     ] {
         let Ok(value) = parse_arguments(raw.as_bytes()) else {

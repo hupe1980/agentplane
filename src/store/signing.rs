@@ -10,49 +10,60 @@ pub(super) enum Signing {
     #[default]
     Unsigned,
     Plane(Key),
-    Agents(Arc<BTreeMap<Digest, Key>>),
+    /// Each agent's own key for its runs, and the plane's for the records no
+    /// agent writes.
+    Agents {
+        plane: Key,
+        agents: Arc<BTreeMap<Digest, Key>>,
+    },
 }
 
 impl Signing {
-    pub(super) fn agents(keys: BTreeMap<Digest, Key>) -> Result<Self, StoreError> {
+    pub(super) fn agents(plane: Key, agents: BTreeMap<Digest, Key>) -> Result<Self, StoreError> {
         let mut ids = BTreeSet::new();
-        if keys.is_empty()
-            || keys.values().any(|k| {
+        if agents.is_empty()
+            || std::iter::once(&plane).chain(agents.values()).any(|k| {
                 let id = k.key_id();
                 id.trim().is_empty() || !ids.insert(id)
             })
         {
             return Err(StoreError::Backend(
-                "provide a distinct signing key ID for each manifest digest".into(),
+                "provide a signing key for each manifest digest, and a key ID the plane and \
+                 every agent hold alone"
+                    .into(),
             ));
         }
-        Ok(Self::Agents(Arc::new(keys)))
+        Ok(Self::Agents {
+            plane,
+            agents: Arc::new(agents),
+        })
     }
 
-    pub(super) fn needs_admission(&self, seq: u64) -> bool {
-        seq != 0 && matches!(self, Self::Agents(_))
+    pub(super) const fn needs_admission(&self, seq: u64) -> bool {
+        seq != 0 && matches!(self, Self::Agents { .. })
     }
 
-    pub(super) fn select(&self, body: &RecordBody) -> Result<Option<Key>, StoreError> {
+    /// The key for a run, chosen by its first record.
+    pub(super) fn select(&self, first: &RecordBody) -> Result<Option<Key>, StoreError> {
         match self {
             Self::Unsigned => Ok(None),
             Self::Plane(key) => Ok(Some(key.clone())),
-            Self::Agents(keys) => {
-                if let RecordKind::RunAdmitted {
-                    governed_by: Some(agent),
-                    ..
-                } = &body.kind
-                    && body.seq == 1
-                    && let Some(key) = keys.get(&agent.digest)
-                {
-                    return Ok(Some(key.clone()));
-                }
-                Err(StoreError::Corrupt {
-                    seq: body.seq,
-                    detail: "agent signing requires admission with a registered manifest digest"
-                        .into(),
-                })
-            }
+            Self::Agents { plane, agents } => match &first.kind {
+                RecordKind::RunAdmitted { governed_by, .. } => governed_by
+                    .as_ref()
+                    .and_then(|agent| agents.get(&agent.digest))
+                    .cloned()
+                    .map(Some)
+                    .ok_or_else(|| StoreError::Corrupt {
+                        seq: first.seq,
+                        detail: "agent signing admits only a run under a registered manifest \
+                                 digest"
+                            .into(),
+                    }),
+                // A sweep, a lifted halt, a released hold, an assessment: the
+                // plane's own act, in a run of its own.
+                _ => Ok(Some(plane.clone())),
+            },
         }
     }
 }

@@ -22,6 +22,7 @@ light_theme = "github-light"
 dark_theme = "github-dark"
 
 [search]
+index_format = "fuse_json"
 include_title = true
 include_description = true
 include_path = true
@@ -34,10 +35,3 @@ docsrs = "https://docs.rs/agentplane"
 
 # Shared navigation order for the docs index and sidebar.
 doc_groups = ["Start here", "Build", "How it works", "Trust", "Operate"]
-
-[extra.doc_group_lede]
-"Start here" = "Run your first agent and inspect its journal."
-"Build" = "Declare capabilities, connect tools and test an agent."
-"How it works" = "Understand effects, recovery and the journal format."
-"Trust" = "Check permissions, verify evidence and manage encryption keys."
-"Operate" = "Deploy a build, diagnose a stopped run and upgrade a store."

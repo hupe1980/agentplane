@@ -1,9 +1,10 @@
 +++
 title = "Upgrading"
-description = "What a hard cut means before the format freeze, and the procedure for moving a plane from one agentplane build to the next."
-weight = 20
+description = "Plan a build change, verify exported records and prepare a rollback before replacing a store."
+weight = 24
 
 [extra]
+search_title = "Upgrade the runtime and verify stored runs"
 group = "Operate"
 +++
 

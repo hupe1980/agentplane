@@ -20,13 +20,14 @@
 #![allow(clippy::disallowed_methods)]
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use agentplane::core::{
     ArgSource, Compensation, Effect, EffectDescriptor, EffectError, Outcome, PlanIR, PlanNode,
-    Recovery, RetryPolicy, Skill, SkillDescriptor, SkillError, Tainted,
+    Recovery, RetryPolicy, RunId, RuntimeError, Skill, SkillDescriptor, SkillError, Tainted,
 };
 use agentplane::journal::{JournalStore, RecordKind};
-use agentplane::runtime::{Mode, RunStatus, Runtime};
+use agentplane::runtime::{Mode, RunOutcome, RunStatus, Runtime};
 use agentplane::store::RedbStore;
 use agentplane::testkit::{Fault, Faulty, Schedule, assert_replay_was_not_backstopped};
 use serde_json::{Value, json};
@@ -114,10 +115,25 @@ fn store() -> Arc<RedbStore> {
 fn runtime(store: Arc<dyn JournalStore>, world: &World) -> Arc<Runtime> {
     Runtime::builder(store)
         .owner("faults")
+        .lease_ttl(Duration::from_secs(2))
         .skill(Charger {
             world: Arc::clone(world),
         })
         .build()
+}
+
+/// Resume a run whose pass ended on an outage: it still holds its lease, as a
+/// crashed one would, so the resume waits it out.
+async fn resume_once_unowned(rt: &Runtime, run: RunId) -> RunOutcome {
+    for _ in 0..100 {
+        match rt.replay(run, Mode::Resume).await {
+            Err(RuntimeError::LeaseHeld { .. }) => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            other => return other.expect("the resume runs"),
+        }
+    }
+    panic!("the lease never lapsed");
 }
 
 /// The cardinal case: the record of a performed effect is durable, and the
@@ -231,10 +247,8 @@ async fn a_committed_but_lost_announcement_leaves_a_resolvable_orphan() {
     // An orphan: started, never finished, world state unknown to the runtime.
     // `Recovery::Retry` declares repeating safe, so resume completes it — and
     // exactly once.
-    let resumed = runtime(Arc::clone(&db) as Arc<dyn JournalStore>, &world)
-        .replay(run, Mode::Resume)
-        .await
-        .expect("an orphan declared safe to repeat must be resolvable");
+    let rt = runtime(Arc::clone(&db) as Arc<dyn JournalStore>, &world);
+    let resumed = resume_once_unowned(&rt, run).await;
 
     assert!(
         matches!(resumed.status, RunStatus::Succeeded),
@@ -286,14 +300,87 @@ async fn a_clean_append_failure_leaves_no_trace() {
     );
     assert!(world.lock().unwrap().is_empty());
 
-    let resumed = runtime(Arc::clone(&db) as Arc<dyn JournalStore>, &world)
-        .replay(run, Mode::Resume)
-        .await
-        .expect("nothing was written, so there is nothing to be confused by");
+    let rt = runtime(Arc::clone(&db) as Arc<dyn JournalStore>, &world);
+    let resumed = resume_once_unowned(&rt, run).await;
 
     assert!(matches!(resumed.status, RunStatus::Succeeded));
     assert_eq!(*world.lock().unwrap(), vec!["charged".to_string()]);
     db.verify(run).await.expect("chain intact");
+}
+
+/// **A store that stops answering is not the agent's failure.**
+///
+/// The step swallows the first refusal and goes on. Nothing further is sent —
+/// a later call would be recorded without the one before it — and the run is
+/// given no ending, so the next resume does the work instead of finding a
+/// failure nobody made.
+#[tokio::test]
+async fn an_outage_ends_the_pass_and_not_the_run() {
+    #[derive(Debug)]
+    struct Swallows(World);
+
+    #[async_trait::async_trait]
+    impl Skill for Swallows {
+        fn descriptor(&self) -> SkillDescriptor {
+            SkillDescriptor::new("charge").provides("charge")
+        }
+        async fn invoke(
+            &self,
+            cx: &mut agentplane::runtime::StepCtx<'_>,
+            _i: Tainted<Value>,
+        ) -> Result<Outcome, SkillError> {
+            for _ in 0..2 {
+                let _ = cx
+                    .effect(Charge {
+                        world: Arc::clone(&self.0),
+                    })
+                    .await;
+            }
+            Ok(Outcome::done(Tainted::trusted(json!({ "charged": true }))))
+        }
+    }
+    let plane = |store: Arc<dyn JournalStore>, world: &World| {
+        Runtime::builder(store)
+            .lease_ttl(Duration::from_secs(2))
+            .skill(Swallows(Arc::clone(world)))
+            .build()
+    };
+
+    let db = store();
+    let world: World = Arc::default();
+    let faulty = Arc::new(Faulty::new(
+        Arc::clone(&db) as Arc<dyn JournalStore>,
+        Schedule::healthy().on_kind("EffectStarted", Fault::FailedClean),
+    ));
+    let first = plane(Arc::clone(&faulty) as Arc<dyn JournalStore>, &world)
+        .start(plan(), Tainted::trusted(json!({})))
+        .run()
+        .await;
+    assert!(
+        matches!(first, Err(RuntimeError::Store(_))),
+        "an outage was reported as the run's own outcome: {first:?}"
+    );
+    assert_eq!(
+        faulty.injected().len(),
+        1,
+        "the step went on announcing calls after the journal stopped answering"
+    );
+    assert!(world.lock().unwrap().is_empty());
+
+    let run = faulty.runs()[0];
+    let records = db.read(run, 1).await.unwrap();
+    assert!(
+        !records.iter().any(|r| matches!(
+            r.kind(),
+            RecordKind::StepFinished { .. } | RecordKind::RunConcluded { .. }
+        )),
+        "the outage was journaled as an ending"
+    );
+
+    let rt = plane(Arc::clone(&db) as Arc<dyn JournalStore>, &world);
+    let resumed = resume_once_unowned(&rt, run).await;
+    assert_eq!(resumed.status, RunStatus::Succeeded);
+    assert_eq!(world.lock().unwrap().len(), 2, "both calls went out once");
 }
 
 /// A fenced writer must not be able to keep appending.

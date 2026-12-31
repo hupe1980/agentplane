@@ -1,14 +1,4 @@
-# Every check this project runs, in one place.
-#
-# CI calls these recipes rather than repeating their flags, so a command cannot
-# drift between what a contributor runs locally and what the pipeline runs. When
-# they differ, the pipeline is right and the contributor finds out late — which
-# is the failure this file exists to prevent.
-#
-#   just            list everything
-#   just ci         what CI runs, in one pass
-#   just anchors    milliseconds; run this constantly
-#   just mutants    optional code mutation sweep
+# CI and contributors share the same recipes. Run `just` to list them.
 
 _default:
     @just --list --unsorted
@@ -19,19 +9,7 @@ _default:
 fmt:
     cargo fmt --all
 
-# `--all-targets`: a lint that only runs over the library is a lint the tests
-# and examples are exempt from, and those are where fixtures rot.
-
-# fmt + clippy across all three feature configurations
-# `-D warnings` here, not only in CI. The pipeline sets it globally, so without
-# it locally `just ci` passes on a tree the pipeline rejects — which is exactly
-# the drift this file exists to prevent, and it happened: fifteen lints and a
-# feature-combination error reached CI green from here.
-#
-# `--all-features` cannot see a lint that only fires when a feature is OFF, so
-# the seam configurations below are not redundant with the first line.
-#
-# fmt + clippy across all three feature configurations
+# Lint feature combinations that expose different conditional code.
 lint:
     cargo fmt --all -- --check
     cargo fmt --manifest-path python/Cargo.toml -- --check
@@ -41,24 +19,7 @@ lint:
     RUSTFLAGS="-D warnings" cargo clippy --no-default-features
     RUSTFLAGS="-D warnings" cargo clippy --all-targets --features postgres,testkit
 
-# Every optional feature, compiled on its own.
-#
-# `--all-features` cannot see this and neither can a curated combination: a
-# feature that uses a module it never declared builds perfectly as long as
-# something else in the set happens to enable that module. `a2a-server` did
-# exactly that with `push` — it had never once been compiled alone.
-#
-# Cheap because the dependency graph is shared: after the first, each is a
-# handful of crates.
-#
-# `clippy` rather than `check`, because `lint` runs four curated configurations
-# and a feature enabled outside all of them is linted by nothing: a
-# `clippy::unused_self` in the push delivery path sat in `push`-without-`testkit`
-# for as long as that combination existed, invisible to every gate. Compiling a
-# feature alone proves it builds; linting it alone is what the rest of the
-# codebase is held to.
-#
-# every optional feature lints on its own, one at a time
+# Check each feature in isolation so another feature cannot mask missing dependencies.
 features:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -284,7 +245,7 @@ examples:
     cargo build --quiet --examples
     cargo build --quiet --examples --features {{EXAMPLE_FEATURES}}
     for ex in \
-        hello_skill durable_pipeline clearing_case plan_graph governed_transfer \
+        first_tool hello_skill durable_pipeline clearing_case plan_graph governed_transfer \
         saga_checkout effect_group tool_loop approved_call planned_run sealed_run \
         model_run media_run memory_run batch_run budget_pause answered_doubt \
         operator_stop recovered_run manifest_run mcp_tools serve_mcp blog_room \
@@ -295,7 +256,7 @@ examples:
         ./target/debug/examples/"$ex"
     done
 
-FULL_FEATURES := "cli,mcp,mcp-stdio,mcp-http,mcp-server-http,a2a,a2a-server,http,cedar,keyring,media,opendal,signing,witness-http,postgres,push"
+FULL_FEATURES := "cli-full"
 
 # what an effect costs, so a performance claim can carry a number
 #
@@ -323,6 +284,14 @@ client-check:
 # the generated client against `agentplane serve` on a real socket
 client-smoke:
     tools/client-smoke.sh
+
+# the guide's schedule against `agentplane serve`: signed, retried, restarted
+events-smoke:
+    tools/events-smoke.sh
+
+# the published AG-UI client against `agentplane serve`; needs node and npm
+agui-smoke:
+    tools/agui-smoke.sh
 
 # the container image: builds it, then proves it does what it exists for
 #
@@ -359,12 +328,7 @@ docker:
 
 # build the rustdoc a reader would land on
 #
-# `-D warnings` because a broken intra-doc link is invisible otherwise: two
-# references to `TursoStore` survived the move to redb — one of them in the
-# crate-level docs, which is the first thing a reader sees — and nothing in the
-# gate said a word. Clippy does not check doc links; only rustdoc does.
-#
-# build the rustdoc a reader would land on
+# Build the Rust API reference and fail on broken intra-doc links.
 docs:
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 
@@ -394,13 +358,7 @@ og:
 doc-examples:
     tools/check-doc-examples.sh
 
-# In `ci`, and the same check the Pages workflow runs, external links
-# included: `docs.rs/…/latest` serves the last *published* crate, so a link to
-# anything added since resolves to a 404 that only the network can see. That
-# makes a green gate depend on the network, which is the price of catching it
-# before a push. ~5 s.
-#
-# the site's links, internal and external, as the deploy job checks them
+# Check internal anchors and external links against published destinations.
 site-check:
     cd site && zola check
 
@@ -414,6 +372,7 @@ _concepts-check:
 # build the docs site into site/public
 site: site-check
     cd site && zola build
+    python3 tools/check-site.py
 
 # serve the docs site locally with live reload
 site-serve:
@@ -514,7 +473,7 @@ python-bindings-audit:
 seams: test-mcp test-http test-attestation test-drivers test-embed
 
 # standard checks
-ci: lint features anchors verify-golden release-check audit python-bindings-audit test test-default test-minimal seams examples cli-smoke client-check client-smoke doc-examples docs site-check package
+ci: lint features anchors verify-golden release-check audit python-bindings-audit test test-default test-minimal seams examples cli-smoke client-check client-smoke events-smoke doc-examples docs site package
 
 # release checks, including TLA+ and browser verification
-ci-full: ci specs dev-page-smoke
+ci-full: ci specs dev-page-smoke agui-smoke

@@ -67,7 +67,7 @@ mod bedrock_stream;
 pub(crate) fn canned_http(
     status: u16,
     content_type: Option<&'static str>,
-    body: &'static str,
+    body: impl Into<Vec<u8>>,
 ) -> aws_smithy_runtime_api::client::http::SharedHttpClient {
     use aws_smithy_runtime_api::client::http::{
         HttpConnector, HttpConnectorFuture, SharedHttpConnector, http_client_fn,
@@ -79,7 +79,7 @@ pub(crate) fn canned_http(
     struct Canned {
         status: u16,
         content_type: Option<&'static str>,
-        body: &'static str,
+        body: Vec<u8>,
     }
 
     impl HttpConnector for Canned {
@@ -91,7 +91,7 @@ pub(crate) fn canned_http(
                 .status
                 .try_into()
                 .expect("a test's own status code is in range");
-            let mut response = HttpResponse::new(status, SdkBody::from(self.body));
+            let mut response = HttpResponse::new(status, SdkBody::from(self.body.clone()));
             if let Some(kind) = self.content_type {
                 response.headers_mut().insert("content-type", kind);
             }
@@ -99,11 +99,12 @@ pub(crate) fn canned_http(
         }
     }
 
+    let body = body.into();
     http_client_fn(move |_settings, _components| {
         SharedHttpConnector::new(Canned {
             status,
             content_type,
-            body,
+            body: body.clone(),
         })
     })
 }
@@ -2178,6 +2179,7 @@ impl ModelCall {
     }
 
     /// The plane's observer, when it has one and the call has none of its own.
+    #[cfg(feature = "manifest")]
     #[must_use]
     pub(crate) fn observed_by(mut self, observer: Option<Arc<dyn ModelStreamObserver>>) -> Self {
         if self.stream.is_none() {

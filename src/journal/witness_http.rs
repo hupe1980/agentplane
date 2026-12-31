@@ -622,79 +622,6 @@ fn verify_cosignature(
     )))
 }
 
-#[cfg(test)]
-mod codec_tests {
-    use super::*;
-
-    /// The checkpoint note from `tlog-cosignature`'s worked example, and the
-    /// witness line published beside it.
-    const EXAMPLE_NOTE: &str =
-        "example.com/behind-the-sofa\n20852163\nCsUYapGGPo4dkMgIAUqom/Xajj7h2fB2MPA3j2jxq2I=\n";
-    const EXAMPLE_LINE_PAYLOAD: &str = "jWbPPwAAAABkGFDLEZMHwSRaJNiIDoe9DYn/zXcrtPHeolMI5OWXEhZCB9dlrDJsX3b2oyin1nPZqhf5nNo0xUe+mbIUBkBIfZ+qnA==";
-
-    /// **The signed message and the payload layout, against the spec's own
-    /// example — not against a round trip.** A round trip proves the verifier
-    /// agrees with this crate's signer, which it would even if both were
-    /// wrong; only published bytes break that tie.
-    #[test]
-    fn the_spec_worked_example_is_reproduced() {
-        assert_eq!(
-            cosignature_message(1_679_315_147, EXAMPLE_NOTE),
-            "cosignature/v1\ntime 1679315147\n\
-             example.com/behind-the-sofa\n20852163\n\
-             CsUYapGGPo4dkMgIAUqom/Xajj7h2fB2MPA3j2jxq2I=\n",
-            "the message is two newline-terminated lines followed by the note \
-             body, signature lines excluded"
-        );
-
-        let payload = super::super::note::unb64(EXAMPLE_LINE_PAYLOAD)
-            .expect("the spec's example line is valid base64");
-        // A note line's payload is `key_id ‖ timestamped_signature`.
-        assert_eq!(payload.len(), 4 + 8 + 64);
-        assert_eq!(
-            payload[..4],
-            [0x8d, 0x66, 0xcf, 0x3f],
-            "the four-byte key id of the example witness"
-        );
-        let (timestamp, sig) =
-            cosignature_payload(&payload[4..]).expect("eight bytes of timestamp, then a signature");
-        assert_eq!(
-            timestamp, 1_679_315_147,
-            "the timestamp is big-endian and sits before the signature"
-        );
-        assert_eq!(sig.len(), 64);
-    }
-
-    /// A payload of the wrong length is not a cosignature — in particular, a
-    /// bare 64-byte signature must not be read as one with no timestamp, which
-    /// would verify it over a message nobody signed.
-    #[test]
-    fn a_payload_without_a_timestamp_is_not_a_cosignature() {
-        assert!(cosignature_payload(&[0u8; 64]).is_none());
-        assert!(cosignature_payload(&[0u8; 73]).is_none());
-        assert!(cosignature_payload(&[]).is_none());
-        assert!(cosignature_payload(&[0u8; 72]).is_some());
-    }
-
-    /// `tlog-cosignature` bounds the timestamp at 2^63 − 1: a payload whose
-    /// eight bytes read higher is not a cosignature, whatever it signs.
-    #[test]
-    fn a_timestamp_past_two_to_the_sixty_three_is_not_a_cosignature() {
-        let payload = |stamp: u64| {
-            let mut blob = stamp.to_be_bytes().to_vec();
-            blob.extend_from_slice(&[0u8; 64]);
-            blob
-        };
-        assert!(cosignature_payload(&payload(1 << 63)).is_none());
-        assert!(cosignature_payload(&payload(u64::MAX)).is_none());
-        assert_eq!(
-            cosignature_payload(&payload(i64::MAX.cast_unsigned())).map(|(t, _)| t),
-            Some(i64::MAX.cast_unsigned()),
-            "the largest timestamp the spec allows is still one"
-        );
-    }
-}
-
 /// What a witness holds about a log, read by somebody who is not the log.
 ///
 /// Its own type rather than a method on [`Witness`], because reading is a
@@ -836,5 +763,78 @@ impl WitnessReader {
             checkpoint,
             cosignatures,
         }))
+    }
+}
+
+#[cfg(test)]
+mod codec_tests {
+    use super::*;
+
+    /// The checkpoint note from `tlog-cosignature`'s worked example, and the
+    /// witness line published beside it.
+    const EXAMPLE_NOTE: &str =
+        "example.com/behind-the-sofa\n20852163\nCsUYapGGPo4dkMgIAUqom/Xajj7h2fB2MPA3j2jxq2I=\n";
+    const EXAMPLE_LINE_PAYLOAD: &str = "jWbPPwAAAABkGFDLEZMHwSRaJNiIDoe9DYn/zXcrtPHeolMI5OWXEhZCB9dlrDJsX3b2oyin1nPZqhf5nNo0xUe+mbIUBkBIfZ+qnA==";
+
+    /// **The signed message and the payload layout, against the spec's own
+    /// example — not against a round trip.** A round trip proves the verifier
+    /// agrees with this crate's signer, which it would even if both were
+    /// wrong; only published bytes break that tie.
+    #[test]
+    fn the_spec_worked_example_is_reproduced() {
+        assert_eq!(
+            cosignature_message(1_679_315_147, EXAMPLE_NOTE),
+            "cosignature/v1\ntime 1679315147\n\
+             example.com/behind-the-sofa\n20852163\n\
+             CsUYapGGPo4dkMgIAUqom/Xajj7h2fB2MPA3j2jxq2I=\n",
+            "the message is two newline-terminated lines followed by the note \
+             body, signature lines excluded"
+        );
+
+        let payload = super::super::note::unb64(EXAMPLE_LINE_PAYLOAD)
+            .expect("the spec's example line is valid base64");
+        // A note line's payload is `key_id ‖ timestamped_signature`.
+        assert_eq!(payload.len(), 4 + 8 + 64);
+        assert_eq!(
+            payload[..4],
+            [0x8d, 0x66, 0xcf, 0x3f],
+            "the four-byte key id of the example witness"
+        );
+        let (timestamp, sig) =
+            cosignature_payload(&payload[4..]).expect("eight bytes of timestamp, then a signature");
+        assert_eq!(
+            timestamp, 1_679_315_147,
+            "the timestamp is big-endian and sits before the signature"
+        );
+        assert_eq!(sig.len(), 64);
+    }
+
+    /// A payload of the wrong length is not a cosignature — in particular, a
+    /// bare 64-byte signature must not be read as one with no timestamp, which
+    /// would verify it over a message nobody signed.
+    #[test]
+    fn a_payload_without_a_timestamp_is_not_a_cosignature() {
+        assert!(cosignature_payload(&[0u8; 64]).is_none());
+        assert!(cosignature_payload(&[0u8; 73]).is_none());
+        assert!(cosignature_payload(&[]).is_none());
+        assert!(cosignature_payload(&[0u8; 72]).is_some());
+    }
+
+    /// `tlog-cosignature` bounds the timestamp at 2^63 − 1: a payload whose
+    /// eight bytes read higher is not a cosignature, whatever it signs.
+    #[test]
+    fn a_timestamp_past_two_to_the_sixty_three_is_not_a_cosignature() {
+        let payload = |stamp: u64| {
+            let mut blob = stamp.to_be_bytes().to_vec();
+            blob.extend_from_slice(&[0u8; 64]);
+            blob
+        };
+        assert!(cosignature_payload(&payload(1 << 63)).is_none());
+        assert!(cosignature_payload(&payload(u64::MAX)).is_none());
+        assert_eq!(
+            cosignature_payload(&payload(i64::MAX.cast_unsigned())).map(|(t, _)| t),
+            Some(i64::MAX.cast_unsigned()),
+            "the largest timestamp the spec allows is still one"
+        );
     }
 }

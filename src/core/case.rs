@@ -46,6 +46,27 @@ impl CorrelationKey {
             value: value.into(),
         }
     }
+
+    /// One key for an identity only its parts together name, such as a case
+    /// number within one agent.
+    ///
+    /// Keys join a case one at a time, so the parts passed as separate keys
+    /// would each claim to be the matter. The value is the parts as a JSON
+    /// array, so `["a/b", "c"]` and `["a", "b/c"]` stay two identities.
+    ///
+    /// ```
+    /// use agentplane::core::CorrelationKey;
+    ///
+    /// let key = CorrelationKey::composed("agent-case", ["agent-7", "CASE-1"]);
+    /// assert_eq!(key.value, r#"["agent-7","CASE-1"]"#);
+    /// ```
+    pub fn composed<P: Into<String>>(
+        namespace: impl Into<String>,
+        parts: impl IntoIterator<Item = P>,
+    ) -> Self {
+        let parts: Vec<Value> = parts.into_iter().map(|p| Value::String(p.into())).collect();
+        Self::new(namespace, Value::Array(parts).to_string())
+    }
 }
 
 impl std::fmt::Display for CorrelationKey {
@@ -150,7 +171,7 @@ pub struct LegalHold {
 
 /// A long-lived, correlated business fact.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct Case {
     pub id: CaseId,
     /// Opaque to the engine — `"gpke.supplier-switch"` means nothing here.
@@ -398,7 +419,7 @@ impl DeadlineState {
 ///
 /// [`CaseStore::breached`]: crate::case::CaseStore::breached
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct BreachNote {
     /// Who accounted for it, and what established the name — an
     /// authenticated credential, or an assertion by whoever could open the
@@ -424,7 +445,7 @@ pub struct BreachNote {
 /// `calendar_digest` records which calendar version produced it, so a shifted
 /// rule is *visible* rather than retroactive.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct Deadline {
     pub case: CaseId,
     /// Unique within the case.

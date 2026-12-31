@@ -454,7 +454,9 @@ impl McpServer {
     /// The run a task id names, if this asker admitted it.
     ///
     /// A run another surface or another caller admitted — a peer's A2A task,
-    /// the embedder's own — answers exactly as one that does not exist.
+    /// the embedder's own — answers exactly as one that does not exist. The
+    /// history handed back stops at the run's first ending, so a task reported
+    /// finished stays as it was reported whatever an operator resumes later.
     ///
     /// **Over stdio, not bound to the admitting session.** No host is
     /// authenticated there, and a task outlives its session by design — a
@@ -483,7 +485,7 @@ impl McpServer {
         {
             return Err(McpError::invalid_params("no such task", None));
         }
-        Ok((run, records))
+        Ok((run, crate::runtime::until_first_ending(records)))
     }
 }
 
@@ -566,17 +568,17 @@ fn declined() -> CallToolResult {
     )])
 }
 
+/// A call no run was admitted for: a tool error the model reads, not a
+/// protocol fault its host retries.
+fn refused(why: &str) -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(format!(
+        "The goal was not reached: {why}."
+    ))])
+}
+
 /// The URI an agent's declaration is served at.
 fn manifest_uri(agent: &str) -> String {
     format!("agentplane://manifest/{agent}")
-}
-
-/// A JSON-RPC error object for a task that did not complete.
-fn error_object(message: &str) -> rmcp::model::JsonObject {
-    let mut out = serde_json::Map::new();
-    out.insert("code".to_owned(), serde_json::json!(-32603));
-    out.insert("message".to_owned(), serde_json::json!(message));
-    out
 }
 
 /// The wall clock, for the protocol's own timestamps.
@@ -771,6 +773,22 @@ impl ServerHandler for McpServer {
             Err(RuntimeError::PolicyDenied(_) | RuntimeError::Delegation(_)) => {
                 return Ok(declined().into());
             }
+            // Nor is a plane that will not take the call now: the model is
+            // told whether trying again can help, and never the arithmetic.
+            Err(RuntimeError::QuotaExceeded(crate::quota::QuotaError::Halted { .. })) => {
+                return Ok(refused(crate::quota::HALTED_MESSAGE).into());
+            }
+            Err(RuntimeError::QuotaExceeded(_)) => {
+                return Ok(refused(crate::quota::QUOTA_EXHAUSTED_MESSAGE).into());
+            }
+            Err(RuntimeError::Draining) => {
+                return Ok(refused(crate::quota::DRAINING_MESSAGE).into());
+            }
+            // The arguments lack what the agent declares it reads. The error
+            // names the binding, never a subject, and the model can correct it.
+            Err(e @ RuntimeError::SubjectUnbound { .. }) => {
+                return Ok(refused(&e.to_string()).into());
+            }
             Err(e) => return Err(internal("admitting a tool call", &e)),
         };
 
@@ -804,14 +822,21 @@ impl ServerHandler for McpServer {
         };
 
         Ok(match outcome.status {
-            RunStatus::Suspended(_) if !tasks => waiting_without_tasks(outcome.run_id).into(),
-            // A suspension is a task, and the id is the run's own — never a
+            RunStatus::Suspended(_) | RunStatus::Withheld { .. } if !tasks => {
+                waiting_without_tasks(outcome.run_id).into()
+            }
+            // A pause is a task, and the id is the run's own — never a
             // generated handle. See `get_task` for what that buys.
-            RunStatus::Suspended(ref why) => {
+            ref paused @ (RunStatus::Suspended(_) | RunStatus::Withheld { .. }) => {
                 let now = protocol_now();
+                let why = match paused {
+                    RunStatus::Suspended(why) => why.to_string(),
+                    // Whose authority, and why, are the operator's.
+                    _ => "paused until this deployment restores the agent's authority".to_owned(),
+                };
                 CreateTaskResult::new(
                     Task::new(outcome.run_id.to_string(), TaskStatus::Working, &now, &now)
-                        .with_status_message(why.to_string()),
+                        .with_status_message(why),
                 )
                 .into()
             }
@@ -964,46 +989,33 @@ impl ServerHandler for McpServer {
         // *in flight*, not *unknown*: the records exist, so the run does.
         let status = crate::runtime::observed_status(&records);
         let payload = match &status {
-            // The call's own result, as `tools/call` would have answered it:
-            // a completed task that hands back an empty object has lost the
-            // answer the host suspended for. Recovered by strict replay — the
-            // output is a projection of the journal, and nothing is re-run.
-            Some(RunStatus::Succeeded) => {
-                let output = self
-                    .runtime
-                    .succeeded_output(run)
-                    .await
-                    .map_err(|e| internal("replaying a completed task", &e))?;
-                let result =
-                    serde_json::to_value(finished(run, &RunStatus::Succeeded, output.as_ref()))
-                        .map_err(|e| internal("encoding a task's result", &e))?;
+            Some(RunStatus::Cancelled { .. }) => TaskPayload::Cancelled,
+            // A pause is not a conclusion. The run is parked on a timer, an
+            // event, somebody's decision or a withdrawn authority, and
+            // *working* is what that is to a caller polling it.
+            Some(RunStatus::Suspended(_) | RunStatus::Withheld { .. }) | None => {
+                TaskPayload::Working
+            }
+            // The call's own result, exactly as `tools/call` would have
+            // answered it — for a run that did not succeed too. The extension
+            // keeps `failed` for a call that ended in a JSON-RPC error, and a
+            // goal not reached is an `isError` result on both doors. A success
+            // is recovered by strict replay; nothing is re-run.
+            Some(ended) => {
+                let output = if matches!(ended, RunStatus::Succeeded) {
+                    self.runtime
+                        .succeeded_output(run)
+                        .await
+                        .map_err(|e| internal("replaying a completed task", &e))?
+                } else {
+                    None
+                };
+                let result = serde_json::to_value(finished(run, ended, output.as_ref()))
+                    .map_err(|e| internal("encoding a task's result", &e))?;
                 TaskPayload::Completed {
                     result: result.as_object().cloned().unwrap_or_default(),
                 }
             }
-            Some(RunStatus::Cancelled { .. }) => TaskPayload::Cancelled,
-            // A suspension is not a conclusion. The run is parked on a timer,
-            // an event or somebody's decision, and *working* is what that is to
-            // a caller polling it — the alternative reports a run that will
-            // finish as one that failed.
-            //
-            // A withheld run is the same kind of pause — its authority was
-            // withdrawn and it continues when the halt is lifted — so it is
-            // working too, never a failure that later turns into a result.
-            Some(RunStatus::Suspended(_) | RunStatus::Withheld { .. }) | None => {
-                TaskPayload::Working
-            }
-            // Everything else that has concluded is a failure *to the caller* —
-            // exhausted, quarantined, abandoned and failed are four different
-            // facts to an operator and one fact to a model: it did not happen.
-            // The distinction is not lost, it is in the journal, which is where
-            // somebody who can act on it looks.
-            Some(other) => TaskPayload::Failed {
-                error: error_object(&format!(
-                    "The goal was not reached. The run did not succeed: {}",
-                    other.as_str()
-                )),
-            },
         };
         let now = protocol_now();
         Ok(GetTaskResult::new(DetailedTask::new(
@@ -1022,8 +1034,19 @@ impl ServerHandler for McpServer {
         context: RequestContext<RoleServer>,
     ) -> Result<(), McpError> {
         let asker = self.asker(&context)?;
-        let (run, _) = self.our_run(&asker, &request.task_id).await?;
+        let (run, records) = self.our_run(&asker, &request.task_id).await?;
         self.gate(&asker, action::TASK_CANCEL, &request.task_id)?;
+        // A finished task has nothing left to cancel. The run behind it may
+        // still be the operator's to unwind, over the operator API.
+        if records
+            .last()
+            .is_some_and(crate::runtime::ends_for_its_caller)
+        {
+            return Err(McpError::invalid_params(
+                "this task has already finished",
+                None,
+            ));
+        }
         // An authenticated caller is named as such. Over stdio the actor is the
         // *channel*: a host is identified by the connection this runtime
         // accepted and nothing else, so a reader is not told a credential

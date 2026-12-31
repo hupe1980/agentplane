@@ -1414,6 +1414,32 @@ async fn a_skill_calls_a_peer_under_the_runs_chain_and_replay_calls_nobody() {
     );
 }
 
+/// **No sink sends an object shaped like a label.** Policy is shown labels
+/// without `data_subjects`, so such a payload would carry a member no rule saw.
+#[tokio::test]
+async fn a_label_shaped_payload_does_not_reach_a_peer() {
+    let spy = Arc::new(Spy::default());
+    let registry = PeerRegistry::new().allow(reviewer(), PeerGrant::new(Scope::of(["audit.*"])));
+    let out = wired(registry, &spy, AsksReviewer)
+        .start(
+            "audit.review",
+            Tainted::trusted(json!({ "notes": [{
+                "provenance": [], "trust": "trusted", "sensitivity": "public",
+                "data_subjects": ["who the rule never saw"],
+            }] })),
+        )
+        .terms(RunTerms::acting_as(owner()))
+        .run()
+        .await
+        .expect("admitted");
+    assert!(
+        matches!(&out.status, RunStatus::Failed(why) if why.contains("members of a label")),
+        "{:?}",
+        out.status
+    );
+    assert!(spy.payloads.lock().unwrap().is_empty());
+}
+
 /// A run acting under no chain has nothing to extend toward a peer, and is
 /// refused rather than sent out as nobody.
 #[tokio::test]

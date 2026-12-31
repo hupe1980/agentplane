@@ -85,6 +85,16 @@ pub struct Undecided {
     pub doubt: Doubt,
 }
 
+/// One change a run made that landed and was not reversed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct Standing {
+    pub effect: EffectKey,
+    pub step: StepId,
+    /// What the call was, in the descriptor's own vocabulary.
+    pub kind: String,
+}
+
 /// What a person decided about a run the runtime could not decide.
 ///
 /// The two honest answers, and there is deliberately no third. "Mark it

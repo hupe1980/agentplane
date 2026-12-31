@@ -1,38 +1,40 @@
-<!-- Source for static/og.png. Authored as SVG so the social card is reviewable
-     in a diff rather than an opaque binary; `just og` rasterises it. -->
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <title>agentplane — Durable runtime for AI agents in Rust and Python</title>
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#0d1117"/>
-      <stop offset="1" stop-color="#161d27"/>
+    <pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse">
+      <circle cx="14" cy="14" r="1.6" fill="#484663"/>
+    </pattern>
+    <linearGradient id="top" x1="0" y1="1" x2="1" y2="0">
+      <stop stop-color="#4020e2"/><stop offset="1" stop-color="#a497ff"/>
     </linearGradient>
+    <path id="layer" d="M-199-10-19-103Q0-113 19-103L199-10Q219 0 199 10L19 103Q0 113-19 103L-199 10Q-219 0-199-10Z"/>
+    <g id="plane">
+      <path d="M1 14 35 2 23 35l-7-13 12-13-15 11z"/>
+      <path fill="#c6bdff" d="m13 20 15-11-12 13-3 9z"/>
+      <path fill="#9682ff" d="m13 31 3-9 3 6z"/>
+    </g>
   </defs>
-
-  <rect width="1200" height="630" fill="url(#bg)"/>
-  <rect x="0" y="0" width="1200" height="7" fill="#ff7b50"/>
-
-  <g transform="translate(88, 132)">
-    <rect x="0" y="0" width="46" height="46" rx="11" fill="#ff7b50"/>
-    <text x="70" y="35" font-family="Helvetica, Arial, sans-serif" font-size="40"
-          font-weight="700" fill="#e6edf3">agentplane</text>
+  <rect width="1200" height="630" fill="#101119"/>
+  <rect x="660" width="540" height="630" fill="url(#grid)"/>
+  <use href="#plane" transform="translate(78 84) scale(1.45)" fill="#7355ff"/>
+  <g font-family="Helvetica, Arial, sans-serif" fill="#fcfcff">
+    <text x="146" y="126" font-size="46" font-weight="700" letter-spacing="-2">agentplane</text>
+    <g font-size="78" font-weight="700" letter-spacing="-3">
+      <text x="78" y="285">Durable runtime</text>
+      <text x="78" y="375">for <tspan fill="#afa2ff">AI agents.</tspan></text>
+    </g>
+    <text x="80" y="475" font-size="33" fill="#cdcde1">Build in Rust and Python.</text>
+    <text x="80" y="525" font-size="33" fill="#cdcde1">Recover runs and replay offline.</text>
   </g>
-
-  <text x="88" y="290" font-family="Helvetica, Arial, sans-serif" font-size="62"
-        font-weight="700" fill="#e6edf3">The journal <tspan fill="#ff7b50">is</tspan> the</text>
-  <text x="88" y="362" font-family="Helvetica, Arial, sans-serif" font-size="62"
-        font-weight="700" fill="#e6edf3">plan of record.</text>
-
-  <text x="88" y="428" font-family="Helvetica, Arial, sans-serif" font-size="27"
-        fill="#9aa4b2">A durable, replayable, policy-governed agent runtime in Rust.</text>
-
-  <g font-family="Helvetica, Arial, sans-serif" font-size="21" fill="#9aa4b2">
-    <text x="88"  y="524">Crash mid-run and resume</text>
-    <text x="440" y="524">Replay and perform nothing</text>
-    <text x="836" y="524">Prove what happened</text>
-  </g>
-  <g fill="#ff7b50">
-    <rect x="88"  y="546" width="34" height="4" rx="2"/>
-    <rect x="440" y="546" width="34" height="4" rx="2"/>
-    <rect x="836" y="546" width="34" height="4" rx="2"/>
+  <g transform="translate(930 200)">
+    <g stroke="#c1b6ff" stroke-width="2">
+      <use href="#layer" y="237" fill="#332571"/>
+      <use href="#layer" y="222" fill="#6554b8"/>
+      <use href="#layer" y="126" fill="#4a3da3"/>
+      <use href="#layer" y="111" fill="#aaa0f5"/>
+      <use href="#layer" y="15" fill="#3919bd"/>
+      <use href="#layer" fill="url(#top)"/>
+    </g>
+    <use href="#plane" transform="translate(-85 -61) scale(4.6 3.4)" fill="white"/>
   </g>
 </svg>

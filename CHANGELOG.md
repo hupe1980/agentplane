@@ -4,6 +4,72 @@ Release notes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). P
 
 `Assurance` covers changes to verification. `Known` lists shipped limitations. Entries for 0.1.0–0.9.0 were reconstructed from tags and commit history.
 
+## [0.67.0] — 2026-12-31
+
+### Added
+
+- `agentplane mcp check` compares an MCP server's tool listing with a manifest's grants and calls no tool. It exits nonzero on a mismatch or an incomplete listing.
+- `cargo install agentplane --features cli-full` installs every CLI transport, surface and store. It is the feature set of the `:full` image.
+- `examples/first_tool.rs` runs one Rust tool behind one grant with no model, network or key.
+- A run can be stopped with its finished work left standing: `Runtime::request_keep`, `POST /runs/{run}/keep` under its own policy action `api:run.keep`, and `agentplane cancel --keep`. A call with an unknown outcome or an unfinished effect group still quarantines the run.
+- `spec.conversation` lets a declared agent hold a conversation in one run, until nobody writes for `idle_seconds` or `max_messages` is reached. Continue it with `agentplane run --chat`, an A2A `taskId`, `/runs/{run}/messages` (`api:run.message`) or `Runtime::say`. Only the caller who started it can. [Chat](https://hupe1980.github.io/agentplane/docs/chat/)
+- `agentplane serve --agui-addr` serves conversations to web pages over AG-UI 1.0 and asks the policy for `agui:thread.run`. A page that reloads, or a server that restarts, continues the thread. In Rust, use `api::agui::AgUiServer` under the `ag-ui` feature. [Chat page](https://hupe1980.github.io/agentplane/docs/web-chat/)
+- `spec.triggers` starts an agent with an event: once per event however often it is delivered, after any run that waits for it, and within a rate limit per sender. `POST /events` answers `started` with the run, under its own policy action `api:event.start`. [Events](https://hupe1980.github.io/agentplane/docs/events/)
+- `agentplane serve --webhook-addr --webhook NAME` takes signed Standard Webhooks at `/webhooks/{name}`, asked as `webhook:event.deliver` and `webhook:event.start`. In Rust, use `api::webhook::WebhookServer` under the `push` feature.
+- `agentplane serve` needs no `--url` when it listens on loopback.
+- `journal::standing_effects`, and `standing` on `GET /runs/{run}`, list the changes a run made that landed and were not reversed.
+
+### Changed
+
+- **BREAKING** `RunStreamObserver` receives only the calls that write a run's answer. A plan, a quarantined extraction, a compaction and memory formation are no longer forwarded.
+- **BREAKING** An MCP server started by `--mcp` inherits no credential. Name each variable it needs with `--mcp-env SERVER=VAR`.
+- **BREAKING** A plane with a `reviewed_authority` pin builds only when `RuntimeBuilder::tool_listing` supplies a listing that verifies it. The pin is refused on agents and A2A peers.
+- **BREAKING** `McpClient::discover` returns `DiscoverError` and never a partial listing.
+- **BREAKING** A run whose correlation keys name two open cases, or a case of another kind, is refused at admission. A case learns every key it is joined by. `CorrelationKey::composed` makes one key of several parts.
+- **BREAKING** A run cannot be attached to a closed or erased case, nor a blob linked to an erased one.
+- **BREAKING** `CaseStore::import_case` takes the breaches whose account is still owed, and `CaseStore::holds` pages by `HeldCase`.
+- **BREAKING** An A2A or MCP task stays at its run's first ending. An operator can still recover the run, but polls, listings, subscriptions, pushes, cancellations and retransmissions keep answering as they did when the task ended.
+- **BREAKING** `signing_by_agent(plane, agents)` takes a signing key for the plane as well as one per agent. The plane signs its own runs, such as sweeps and halt lifts. Every key id must differ, and a manifest without a key is refused.
+- **BREAKING** A store that stops answering ends the pass with `RuntimeError::Store` and leaves the run open. It no longer concludes the run as failed or starts compensating it. Resume the run once the store is back.
+- **BREAKING** Stopping a run also stops every run it commissioned that has not ended, and an undoing parent waits for them before it reverses anything.
+- **BREAKING** `Runtime::request_cancel` answers a `StopReceipt` with the stop that stands. `JournalStore::request_cancel` takes a `Cancellation`. `RunCancelled`, `RunStatus::Cancelled` and `StepError::Cancelled` carry a `mode`, and `run_cancel` stores it.
+- **BREAKING** `POST /runs/{run}/cancel` answers `recorded` and `stop`, and `GET /runs/{run}` answers `stop` in place of `cancellation_requested_by`. `agentplane cancel` prints the stop that stands.
+- **BREAKING** `EventStore` gains `claim_start`, `conclude_start` and `pending_starts`, and `Delivery` gains `Started`.
+- `POST /events` to a halted, draining or fully loaded plane answers `503` with `Retry-After`.
+- An MCP call to a halted, draining or fully loaded plane returns a tool result with `isError` instead of JSON-RPC error `-32603`.
+- A blocking A2A retransmission waits for the run it finds and takes one of the caller's stream slots.
+- Each runtime has its own policy workers. A burst waits for a free one within the two-second limit instead of being refused.
+
+### Fixed
+
+- A client that disconnects no longer cuts off the call its run has in flight.
+- A stop requested during the last call before a wait is acted on when the run suspends.
+- A skill that swallows a stop, or fails while one is pending, no longer concludes the run as something else.
+- A refused atomic transaction is recorded for every member, so replay repeats the refusal instead of sending the work.
+- A replay divergence or a cancellation inside a group no longer compensates the group.
+- A label-shaped payload is refused for peers and events as well as tools.
+- `Record::verify_agent` checks the stored bytes, so opening a sealed payload does not break verification.
+- Floating-point numbers read back from the journal exactly as written in every feature combination.
+- A streamed Bedrock call reports the same usage as a buffered one, one-hour cache writes included.
+- A stream event that cannot be read keeps the usage the provider had already reported.
+- A successful peer answer that cannot be read is in doubt instead of refused, so the call is not repeated.
+- The command printed for a suspended run repeats its `--mcp`, `--mcp-env` and `--peer` wiring.
+- A push token that cannot be sent as a header is refused when it is registered.
+- PostgreSQL fills a reviewer's worklist page with tasks their roles may take. A page of other people's tasks used to hide them.
+- On PostgreSQL a wait being matched to one message no longer takes a second one that no run would read.
+- On PostgreSQL an obligation that has already warned no longer crowds a pending one out of the deadline sweep.
+- Erasing a message a run had claimed reopens only the wait that message was for.
+- `agentplane restore` refuses a file with a malformed or missing case block, and finds a case the target already holds before it writes anything.
+- A restore keeps breaches whose account was still owed. Its report names the halts, pending cancellations, manifests and disclosure register it does not carry.
+- An export writes an erased case's instant as RFC 3339, so the independent reader accepts it. Both readers accept and refuse the same case blocks and say that nothing authenticates them.
+- A damaged case state is reported instead of read as empty, and a listing of legal holds continues past a hold released meanwhile.
+- A run whose case closed before the run was attached is quarantined instead of retried by every sweep.
+- Release verification tells a rejected artifact from an attestation service it could not reach.
+
+### Security
+
+- Renew the [chrono exception](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) for the reviewed 0.67.0 lockfile only. Cedar and the A2A test SDK still depend on it.
+
 ## [0.66.0] — 2026-12-18
 
 ### Added

@@ -1,51 +1,18 @@
-//! Run an agent that is only a file.
+//! Run, serve and inspect agents declared in YAML.
+//!
+//! A manifest with `spec.execution` can run without a Rust skill. Separate
+//! multiple manifests with `---` to package a room. Each keeps its own digest.
+//! Bind external transports and credentials at deployment time.
 //!
 //! ```sh
-//! agentplane run agent.yaml --input '{"ticket": "printer on fire"}'
-//! agentplane run room.yaml  --input '{"topic": "durable execution"}'
-//! echo '{"ticket": "…"}' | agentplane run agent.yaml --input -
-//! agentplane replay 01J… --store runs.redb --manifest agent.yaml --strict
-//! agentplane card agent.yaml --url https://agents.example.com
-//! agentplane validate room.yaml
-//! agentplane digest room.yaml
+//! agentplane validate agent.yaml
+//! agentplane run agent.yaml --input '{"ticket": "printer offline"}' --store runs.redb
+//! agentplane replay "$RUN_ID" --store runs.redb --manifest agent.yaml --strict
 //! ```
 //!
-//! A file may hold **several** manifests separated by `---`, the Kubernetes
-//! packaging convention — so a multi-agent room deploys as one file with no
-//! Rust anywhere. The file is packaging: each agent keeps its own digest.
-//!
-//! This binary completes the declarative tier. A manifest with
-//! `spec.execution` needs no skill, and this is the `main` that builds a
-//! runtime and hands it a driver — Rust being the thing the tier exists to
-//! remove. A YAML file and an API key are the whole agent.
-//!
-//! That is also what makes the digest claim exact rather than nearly true:
-//! everything the agent does is in the file, so there is no accompanying program
-//! that could diverge from it.
-//!
-//! # Why the arguments are parsed by a derive
-//!
-//! A hand-rolled parser reads one flag table for every verb, so a flag
-//! belonging to one is **silently accepted** by another:
-//!
-//! ```sh
-//! agentplane run agent.yaml --push-host evil.example.com --tokens /nonexistent
-//! # both flags do nothing, and one of them is a security control
-//! ```
-//!
-//! That is a declaration that does nothing, at the command line, and a declared
-//! control must be enforced or rejected by the parser rather than accepted and
-//! ignored. A derive makes the bad state unrepresentable: a flag lives on its
-//! subcommand's struct, so `run --push-host` fails to parse by construction, and
-//! `--strict` belongs to `replay` and fails on `run` the same way. `--help` is
-//! generated from the structs that enforce the flags rather than being prose
-//! that can describe an option nobody implemented.
-//!
-//! It costs crates on `cli` and **nothing on the library**, which is what
-//! settles the trade: `cli` produces a binary and already carries hundreds.
-//! Count them with `cargo tree --no-default-features --features cli -e normal
-//! --prefix none | sort -u | wc -l` rather than reading a figure here — a number
-//! in a comment is one nobody re-derives.
+//! Each subcommand derives its flags and help from the same argument struct.
+//! Keep flags on the commands that enforce them so unsupported options fail
+//! during parsing.
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -290,9 +257,11 @@ fn compiled_features() -> Vec<&'static str> {
         ("a2a", cfg!(feature = "a2a")),
         ("a2a-server", cfg!(feature = "a2a-server")),
         ("acp", cfg!(feature = "acp")),
+        ("ag-ui", cfg!(feature = "ag-ui")),
         ("bedrock", cfg!(feature = "bedrock")),
         ("cedar", cfg!(feature = "cedar")),
         ("cli", cfg!(feature = "cli")),
+        ("cli-full", cfg!(feature = "cli-full")),
         ("default", cfg!(feature = "default")),
         ("dev", cfg!(feature = "dev")),
         ("embed", cfg!(feature = "embed")),
@@ -380,6 +349,8 @@ enum Verb {
     Policy(PolicyArgs),
     /// Try a manifest's content rules on a value, offline.
     Content(ContentArgs),
+    /// Hold an MCP server's tool listing to the reviewed grants.
+    Mcp(McpArgs),
     /// Report the tool grants an export shows no run used, with a narrower proposal.
     Grants(GrantsArgs),
     /// Report where a subject's data went, and what the report cannot trace.
@@ -413,7 +384,7 @@ enum Verb {
     /// Re-arm a push registration that was parked after a failed delivery.
     #[cfg(feature = "push")]
     Rearm(RearmArgs),
-    /// Stop a run and unwind what it did.
+    /// Stop a run: undo what it did, or leave it standing with --keep.
     Cancel(CancelArgs),
     /// Print one run's journal as a timeline, record by record.
     History(HistoryArgs),
@@ -593,6 +564,15 @@ struct DevArgs {
     #[arg(long, value_name = "NAME=COMMAND_OR_URL")]
     mcp: Vec<String>,
 
+    /// Pass one environment variable to a `--mcp` command, by name. Repeatable.
+    ///
+    /// A child starts with PATH, HOME, locale and temporary-directory settings
+    /// and nothing else, so a credential reaches it only when named here. The
+    /// value is read from this process's environment, never from the command
+    /// line.
+    #[arg(long, value_name = "SERVER=VAR")]
+    mcp_env: Vec<String>,
+
     /// Reach an A2A peer at URL as `tool://NAME/...`. Needs `--allow-live` and
     /// `--acting-as`.
     #[arg(long, value_name = "NAME=URL", requires = "acting_as")]
@@ -703,6 +683,11 @@ struct CancelArgs {
     /// to read this run is somebody else.
     #[arg(long)]
     reason: String,
+
+    /// Leave the finished work standing instead of undoing it. Nothing more is
+    /// sent and nothing is reversed.
+    #[arg(long)]
+    keep: bool,
 
     #[command(flatten)]
     who: ActingAs,
@@ -1409,6 +1394,13 @@ struct RunArgs {
     #[arg(long)]
     input_file: Option<String>,
 
+    /// Talk to the agent: each line of standard input is a message.
+    ///
+    /// Needs `spec.conversation` in the manifest. `--input` is then the first
+    /// message. End with Ctrl-D.
+    #[arg(long)]
+    chat: bool,
+
     /// Which capability to run. Optional when the file leaves no doubt.
     #[arg(long)]
     capability: Option<String>,
@@ -1425,6 +1417,15 @@ struct RunArgs {
     /// Commands need `mcp-stdio`. URLs use `mcp-http` and an optional bearer in `AGENTPLANE_MCP_TOKEN_<NAME>`.
     #[arg(long, value_name = "NAME=COMMAND_OR_URL")]
     mcp: Vec<String>,
+
+    /// Pass one environment variable to a `--mcp` command, by name. Repeatable.
+    ///
+    /// A child starts with PATH, HOME, locale and temporary-directory settings
+    /// and nothing else, so a credential reaches it only when named here. The
+    /// value is read from this process's environment, never from the command
+    /// line.
+    #[arg(long, value_name = "SERVER=VAR")]
+    mcp_env: Vec<String>,
 
     /// Reach an A2A peer at URL as `tool://NAME/...`.
     ///
@@ -1451,7 +1452,8 @@ struct RunArgs {
     /// `$correlation/<namespace>` memory subjects all live on one. Without this
     /// the run gets a case of its own, keyed `invocation=<fresh id>`; name a
     /// key (`--correlate customer=C-7`) to join the open case that key already
-    /// belongs to, or to resolve a `$correlation/customer` subject.
+    /// belongs to, or to resolve a `$correlation/customer` subject. Keys that
+    /// belong to two open cases are refused.
     #[arg(long, value_name = "NAMESPACE=VALUE")]
     correlate: Vec<String>,
 
@@ -1511,6 +1513,15 @@ struct ReplayArgs {
     /// Refused with `--strict`, which dispatches nothing.
     #[arg(long, value_name = "NAME=COMMAND_OR_URL")]
     mcp: Vec<String>,
+
+    /// Pass one environment variable to a `--mcp` command, by name. Repeatable.
+    ///
+    /// A child starts with PATH, HOME, locale and temporary-directory settings
+    /// and nothing else, so a credential reaches it only when named here. The
+    /// value is read from this process's environment, never from the command
+    /// line.
+    #[arg(long, value_name = "SERVER=VAR")]
+    mcp_env: Vec<String>,
 
     /// Reach an A2A peer, as `run` takes it. Refused with `--strict`.
     #[arg(long, value_name = "NAME=URL")]
@@ -1576,6 +1587,51 @@ enum PolicyAct {
     /// Rebuild every gated request an export records and evaluate it offline.
     Check(PolicyCheckArgs),
 }
+
+/// MCP servers, before an agent is started.
+#[derive(clap::Args, Debug)]
+struct McpArgs {
+    #[command(subcommand)]
+    act: McpAct,
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum McpAct {
+    /// Compare one server's listing with every grant the manifest makes on it.
+    Check(McpCheckArgs),
+}
+
+/// Compare one server's listing with every grant the manifest makes on it.
+///
+/// Initializes the connection and lists tools. It calls no tool, opens no store
+/// and changes no grant. The report holds local references and fixed codes,
+/// never the server's own text, and covers this one observation: a server can
+/// change afterwards.
+#[derive(clap::Args, Debug)]
+#[command(after_help = MCP_CHECK_EXIT_HELP)]
+struct McpCheckArgs {
+    /// The manifest, or a `---`-separated file of them.
+    manifest: String,
+
+    /// The server to check, by command or HTTP(S) endpoint, as `run` takes it.
+    /// NAME must be a server some grant names.
+    #[arg(long, value_name = "NAME=COMMAND_OR_URL")]
+    mcp: String,
+
+    /// Pass one environment variable to the server's command, as `run` takes it.
+    #[arg(long, value_name = "SERVER=VAR")]
+    mcp_env: Vec<String>,
+
+    /// Emit the report as JSON on stdout.
+    #[arg(long)]
+    json: bool,
+}
+
+/// What `mcp check` exits with.
+const MCP_CHECK_EXIT_HELP: &str = "Exit status:
+  0  a complete listing matches everything the grants pin
+  1  mismatch, or incomplete: the server or its listing could not be read
+  2  usage: no grant names the server, or a flag this binary refuses";
 
 /// Re-derive recorded verdicts from an export.
 ///
@@ -1697,6 +1753,29 @@ struct ServeArgs {
     #[arg(long, env = "AGENTPLANE_OPERATOR_ADDR")]
     operator_addr: Option<String>,
 
+    /// Also serve every agent in the file that declares `spec.conversation` to
+    /// web pages, over AG-UI at `/agents/<name>` on its own listener — under
+    /// the same `--policy` and `--tokens`, asked as `agui:thread.run`.
+    #[arg(long, env = "AGENTPLANE_AGUI_ADDR")]
+    agui_addr: Option<String>,
+
+    /// A web page's origin that may call the AG-UI listener from a browser, as
+    /// `scheme://host[:port]`. Repeatable. Without it only a page's own backend
+    /// can.
+    #[arg(long, value_name = "ORIGIN")]
+    agui_origin: Vec<String>,
+
+    /// Also take signed webhooks (Standard Webhooks) at `/webhooks/<name>` on
+    /// its own listener, one per `--webhook` — under the same `--policy`,
+    /// asked as `webhook:event.deliver` and `webhook:event.start`.
+    #[arg(long, env = "AGENTPLANE_WEBHOOK_ADDR")]
+    webhook_addr: Option<String>,
+
+    /// A sender whose webhooks are taken. Its signing secret (`whsec_…`) comes
+    /// from `AGENTPLANE_WEBHOOK_SECRET_<NAME>`. Repeatable.
+    #[arg(long, value_name = "NAME")]
+    webhook: Vec<String>,
+
     /// Also serve every agent in the file as MCP tools, over Streamable HTTP
     /// at `/mcp` on its own listener — under the same `--policy` and
     /// `--tokens`, asked as `mcp:*` actions.
@@ -1754,6 +1833,15 @@ struct ServeArgs {
     #[arg(long, env = "AGENTPLANE_MCP", value_name = "NAME=COMMAND_OR_URL")]
     mcp: Vec<String>,
 
+    /// Pass one environment variable to a `--mcp` command, by name. Repeatable.
+    ///
+    /// A child starts with PATH, HOME, locale and temporary-directory settings
+    /// and nothing else, so a credential reaches it only when named here. The
+    /// value is read from this process's environment, never from the command
+    /// line.
+    #[arg(long, value_name = "SERVER=VAR")]
+    mcp_env: Vec<String>,
+
     /// Reach an A2A peer at URL as `tool://NAME/...`, as `run` takes it.
     #[arg(long, value_name = "NAME=URL")]
     peer: Vec<String>,
@@ -1783,23 +1871,14 @@ struct ServeArgs {
     #[arg(long = "witness-interval", value_name = "SECS")]
     witness_interval: Option<u64>,
 
-    /// How long to keep working after a stop signal, in seconds.
+    /// Seconds to drain active work after SIGTERM or SIGINT.
     ///
-    /// On `SIGTERM` or `SIGINT` this process stops accepting connections,
-    /// finishes the requests already in hand, lets the periodic passes complete
-    /// the tick they are in, and waits this long for the runs it started in the
-    /// background to reach a journaled resting point.
+    /// The server stops accepting connections and gives active requests,
+    /// periodic tasks and background runs a shared deadline. Set the
+    /// supervisor's shutdown timeout higher so it does not kill a worker
+    /// mid-call. An interrupted call can require operator reconciliation.
     ///
-    /// **It has to fit inside the supervisor's own grace period**, which is what
-    /// sends `SIGKILL` afterwards — 30 seconds on Kubernetes and Docker unless
-    /// raised. The default leaves margin under that. `0` exits as soon as the
-    /// listeners are closed.
-    ///
-    /// What it buys: a run killed inside a tool call leaves an announced effect
-    /// with no outcome, and no later reader can tell whether that call reached
-    /// the world — so the effect's declared recovery decides, which for anything
-    /// not safe to repeat means waiting for a person. Draining turns the
-    /// ordinary case of a deploy back into an ordinary conclusion.
+    /// Set to 0 to exit as soon as the listeners close.
     #[arg(
         long,
         value_name = "SECS",
@@ -3577,7 +3656,7 @@ fn acknowledge_verb(opts: &AcknowledgeArgs) -> Result<ExitCode, Fault> {
     })
 }
 
-/// Stop a run, and unwind what it did.
+/// Stop a run, and undo what it did or keep it.
 ///
 /// The remedy for the two conclusions a quarantine decision cannot answer: an
 /// exhausted run whose ceiling nobody will raise, and a run paused under a
@@ -3593,19 +3672,24 @@ fn cancel_verb(opts: &CancelArgs) -> Result<ExitCode, Fault> {
     blocking(async move {
         let backend = opts.at.open().await?;
         let plane = backend.plane().build();
-        let first = plane
-            .request_cancel(run, &by, &opts.reason)
-            .await
-            .map_err(runtime_fault)?;
+        let asked = if opts.keep {
+            plane.request_keep(run, &by, &opts.reason).await
+        } else {
+            plane.request_cancel(run, &by, &opts.reason).await
+        };
+        let receipt = asked.map_err(runtime_fault)?;
+        let standing = &receipt.standing;
         println!(
             "{}",
             serde_json::json!({
                 "run": run.to_string(),
-                "by": by.actor(),
-                "basis": by.basis().as_str(),
-                // A second asker does not take the first one's place, and must
-                // not be told they did.
-                "requested": first,
+                // The stop that stands: a second asker does not take the
+                // first one's place, and must not be told they did.
+                "requested": receipt.recorded,
+                "by": standing.actor.actor(),
+                "basis": standing.actor.basis().as_str(),
+                "reason": standing.reason,
+                "mode": standing.mode,
             })
         );
         Ok(ExitCode::SUCCESS)
@@ -3957,8 +4041,7 @@ fn dev_verb(opts: &DevArgs) -> Result<ExitCode, Fault> {
             backend,
             dev::Wiring {
                 file: opts.manifest.clone(),
-                mcp: opts.mcp.clone(),
-                peer: opts.peer.clone(),
+                transports: Transports::new(&opts.mcp, &opts.mcp_env, &opts.peer),
                 acting_as: opts.acting_as.clone(),
                 policy: Arc::new(agentplane::api::dev::DevPolicy::new(&actor)),
             },
@@ -4421,6 +4504,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Fault> {
         Verb::Content(ContentArgs {
             act: ContentAct::Check(a),
         }) => content_check_verb(&a),
+        Verb::Mcp(McpArgs {
+            act: McpAct::Check(a),
+        }) => mcp_check_verb(&a),
         Verb::Grants(a) => grants_verb(&a),
         Verb::Subject(a) => subject_verb(&a),
         Verb::Run(a) => {
@@ -4473,7 +4559,7 @@ spec:
 const STARTER_TOOLS: &str = r#"# yaml-language-server: $schema=https://hupe1980.github.io/agentplane/agent.schema.json
 #
 #   agentplane run FILE --input '{"ticket": "T-1"}' \
-#     --mcp "tickets=python3 examples/mcp-server.py"
+#     --mcp "tickets=<command-or-url>"
 apiVersion: agentplane.hupe1980.github.io/v1alpha1
 kind: Agent
 metadata: { name: NAME, version: "0.1.0" }
@@ -5470,7 +5556,11 @@ fn main() -> ExitCode {
         _ => (false, LogFormat::Text),
     };
     let verifying = matches!(&cli.verb, Verb::Replay(replay) if replay.strict);
-    install_tracing(metrics, verifying, format);
+    // `mcp check` prints fixed facts only, and the transport's own log lines
+    // quote the server.
+    if !matches!(cli.verb, Verb::Mcp(_)) {
+        install_tracing(metrics, verifying, format);
+    }
     match dispatch(cli) {
         Ok(code) => code,
         Err(fault) => {
@@ -5543,10 +5633,14 @@ fn serve(manifests: &[Manifest], opts: &ServeArgs) -> Result<ExitCode, Fault> {
 
     let manifest = a2a_agent(manifests)?;
     refuse_mcp_listener(opts)?;
+    refuse_agui_listener(opts)?;
+    let senders = webhook_senders(opts)?;
 
-    let url = opts.url.as_deref().ok_or_else(|| {
+    // On loopback the bind address is the only address there is.
+    let local = loopback_bind(&opts.addr).then(|| format!("http://{}/a2a", opts.addr));
+    let url = opts.url.as_deref().or(local.as_deref()).ok_or_else(|| {
         usage(
-            "`serve` needs --url: the A2A endpoint callers reach this plane at, `/a2a` under \
+            "`serve` needs --url when it does not listen on loopback: the A2A endpoint callers reach this plane at, `/a2a` under \
          its public address. It goes on the Agent Card, so it is the public URL rather \
          than what you bind — an agent's declaration must not change when its address does",
         )
@@ -5608,12 +5702,8 @@ fn serve(manifests: &[Manifest], opts: &ServeArgs) -> Result<ExitCode, Fault> {
         // task and then never make progress on any of them — a suspended run is
         // a row, and something has to come back for it.
         let mut builder = with_providers(backend.plane(), manifests).await?;
-        for (name, client) in connect_mcp_servers(&opts.mcp, manifests).await? {
-            builder = builder.tool_server(name, client);
-        }
-        if let Some((registry, client)) = connect_peers(&opts.peer, manifests).map_err(usage)? {
-            builder = builder.peers(registry, client);
-        }
+        let transports = Transports::new(&opts.mcp, &opts.mcp_env, &opts.peer);
+        builder = transports.wire(builder, manifests).await?;
         builder = builder.policy(Arc::new(policy) as Arc<dyn agentplane::core::PolicyEngine>);
         for m in manifests {
             builder = builder.agent(agentplane::runtime::Agent::new(m));
@@ -5626,12 +5716,20 @@ fn serve(manifests: &[Manifest], opts: &ServeArgs) -> Result<ExitCode, Fault> {
             builder = builder.push(backend.push());
         }
         let builder = with_submission_witnesses(builder, opts).map_err(usage)?;
+        #[cfg(feature = "ag-ui")]
+        let (builder, live) = {
+            let live = agentplane::api::agui::LiveText::new();
+            (builder.observe_model_streams(live.clone()), live)
+        };
         let runtime = builder
             .try_build()
             .map_err(|e| build_fault(&e, manifests))?;
 
         #[cfg(feature = "mcp-server-http")]
         let mcp = mcp_surface(&runtime, Arc::clone(&auth), manifests, opts)?;
+        #[cfg(feature = "ag-ui")]
+        let agui = agui_surface(&runtime, Arc::clone(&auth), manifests, live, opts)?;
+        let webhooks = webhook_surface(&runtime, senders, opts)?;
         let security = agentplane::peers::CardSecurity::bearer("bearer", Vec::<String>::new());
         let mut server = A2aServer::new(Arc::clone(&runtime), auth, &security, manifest, url)
             .map_err(|e| e.to_string())?;
@@ -5642,6 +5740,9 @@ fn serve(manifests: &[Manifest], opts: &ServeArgs) -> Result<ExitCode, Fault> {
             server,
             #[cfg(feature = "mcp-server-http")]
             mcp,
+            #[cfg(feature = "ag-ui")]
+            agui,
+            webhooks,
             operator_auth,
             opts,
             manifest,
@@ -5664,6 +5765,8 @@ async fn serve_until_stopped(
     runtime: &Arc<Runtime>,
     server: agentplane::api::a2a::A2aServer,
     #[cfg(feature = "mcp-server-http")] mcp: Option<McpSurface>,
+    #[cfg(feature = "ag-ui")] agui: Option<AgUiSurface>,
+    webhooks: Option<WebhookSurface>,
     operator_auth: Arc<dyn agentplane::api::Authenticator>,
     opts: &ServeArgs,
     manifest: &Manifest,
@@ -5704,6 +5807,13 @@ async fn serve_until_stopped(
     #[cfg(feature = "mcp-server-http")]
     if let Some(mcp) = mcp {
         background.push(spawn_mcp_surface(mcp, stop_rx.clone()).await?);
+    }
+    #[cfg(feature = "ag-ui")]
+    if let Some(agui) = agui {
+        background.push(spawn_agui_surface(agui, stop_rx.clone()).await?);
+    }
+    if let Some(webhooks) = webhooks {
+        background.push(spawn_webhook_surface(webhooks, stop_rx.clone()).await?);
     }
 
     let listener = tokio::net::TcpListener::bind(addr)
@@ -5788,7 +5898,7 @@ async fn stop_serving(
     ended
 }
 
-/// Say what the stop cost, and to whom.
+/// Report background runs left for another worker to recover.
 #[cfg(all(feature = "a2a-server", feature = "cedar"))]
 fn report_drain(report: &agentplane::runtime::DrainReport) {
     if report.is_complete() {
@@ -5798,11 +5908,7 @@ fn report_drain(report: &agentplane::runtime::DrainReport) {
         );
         return;
     }
-    // Named, at `warn`, and on stderr: these are runs whose leases this process
-    // is about to stop renewing, so each expires unreleased and the next
-    // instance's recovery sweep takes it over — the same path a crash takes.
-    // Nothing is lost, and the number is what an operator sizing `--drain-secs`
-    // against their supervisor's grace period has to see.
+    // Include run IDs so operators can track takeover after lease expiry.
     let unfinished: Vec<String> = report.unfinished.iter().map(ToString::to_string).collect();
     tracing::warn!(
         settled = report.settled(),
@@ -6114,6 +6220,204 @@ fn refuse_mcp_listener(opts: &ServeArgs) -> Result<(), Fault> {
         )));
     }
     Ok(())
+}
+
+/// The AG-UI listener's startup refusals, before anything is opened.
+#[cfg(all(feature = "a2a-server", feature = "cedar"))]
+fn refuse_agui_listener(opts: &ServeArgs) -> Result<(), Fault> {
+    let Some(addr) = opts.agui_addr.as_deref() else {
+        if opts.agui_origin.is_empty() {
+            return Ok(());
+        }
+        return Err(usage(
+            "--agui-origin names a page that may call the AG-UI listener, and no \
+             --agui-addr opens one",
+        ));
+    };
+    if !cfg!(feature = "ag-ui") {
+        return Err(usage(
+            "this build cannot serve AG-UI: `--agui-addr` needs the `ag-ui` feature. \
+             Reinstall with `--features cli,a2a-server,cedar,ag-ui`, or use the `:full` \
+             container image, which is built with it",
+        ));
+    }
+    let others = [
+        Some(opts.addr.as_str()),
+        opts.operator_addr.as_deref(),
+        opts.mcp_addr.as_deref(),
+        opts.webhook_addr.as_deref(),
+    ];
+    if others.contains(&Some(addr)) {
+        return Err(usage(format!(
+            "--agui-addr {addr} is another listener's address. Each surface has its own \
+             socket and its own action vocabulary — give AG-UI a port of its own"
+        )));
+    }
+    Ok(())
+}
+
+/// The AG-UI listener, built and not yet bound: the server and its address.
+#[cfg(all(feature = "a2a-server", feature = "cedar", feature = "ag-ui"))]
+type AgUiSurface = (agentplane::api::agui::AgUiServer, String);
+
+/// Every conversation in the file, behind the same tokens and policy as the
+/// other listeners.
+#[cfg(all(feature = "a2a-server", feature = "cedar", feature = "ag-ui"))]
+fn agui_surface(
+    runtime: &Arc<Runtime>,
+    auth: Arc<dyn agentplane::api::Authenticator>,
+    manifests: &[Manifest],
+    live: Arc<agentplane::api::agui::LiveText>,
+    opts: &ServeArgs,
+) -> Result<Option<AgUiSurface>, Fault> {
+    let Some(addr) = opts.agui_addr.clone() else {
+        return Ok(None);
+    };
+    let agents: Vec<&Manifest> = manifests.iter().collect();
+    let refused = |e| usage(format!("--agui-addr: {e}"));
+    let mut server = agentplane::api::agui::AgUiServer::new(Arc::clone(runtime), auth, &agents)
+        .map_err(refused)?
+        .live(live);
+    for origin in &opts.agui_origin {
+        server = server.allow_origin(origin).map_err(refused)?;
+    }
+    Ok(Some((server, addr)))
+}
+
+/// Bind the AG-UI listener and serve it until the stop signal. Its streams end
+/// by themselves once the plane drains.
+#[cfg(all(feature = "a2a-server", feature = "cedar", feature = "ag-ui"))]
+async fn spawn_agui_surface((agui, addr): AgUiSurface, stop: Stop) -> Result<Task, String> {
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .map_err(|e| format!("could not bind the AG-UI surface {addr}: {e}"))?;
+    for agent in agui.agents() {
+        eprintln!("  ag-ui: http://{addr}/agents/{agent}");
+    }
+    Ok(tokio::spawn(async move {
+        let served = axum::serve(listener, agui.router())
+            .with_graceful_shutdown(stopping(stop))
+            .await;
+        if let Err(error) = served {
+            tracing::error!(%error, "the AG-UI surface stopped");
+        }
+    }))
+}
+
+/// The senders `--webhook` names, each with the check its secret makes.
+#[cfg(all(feature = "a2a-server", feature = "cedar"))]
+type WebhookSenders = Vec<(String, agentplane::push::WebhookVerifier)>;
+
+/// The webhook listener's startup refusals, and its secrets, before anything
+/// is opened.
+#[cfg(all(feature = "a2a-server", feature = "cedar"))]
+fn webhook_senders(opts: &ServeArgs) -> Result<WebhookSenders, Fault> {
+    let Some(addr) = opts.webhook_addr.as_deref() else {
+        if opts.webhook.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err(usage(
+            "--webhook names a sender, and no --webhook-addr opens the listener it posts to",
+        ));
+    };
+    if opts.webhook.is_empty() {
+        return Err(usage(
+            "--webhook-addr opens a listener that accepts nobody — name a sender with \
+             --webhook <name>",
+        ));
+    }
+    let others = [
+        Some(opts.addr.as_str()),
+        opts.operator_addr.as_deref(),
+        opts.mcp_addr.as_deref(),
+    ];
+    if others.contains(&Some(addr)) {
+        return Err(usage(format!(
+            "--webhook-addr {addr} is another listener's address. Each surface has its own \
+             socket and its own action vocabulary — give webhooks a port of their own"
+        )));
+    }
+    let mut read: std::collections::BTreeMap<String, &str> = std::collections::BTreeMap::new();
+    let mut senders = Vec::new();
+    for name in &opts.webhook {
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err(usage(format!(
+                "--webhook `{name}`: a sender's name is part of its URL — use letters, digits, \
+                 `-`, `_` and `.`"
+            )));
+        }
+        let var = format!(
+            "AGENTPLANE_WEBHOOK_SECRET_{}",
+            name.to_ascii_uppercase().replace(['.', '-'], "_")
+        );
+        if let Some(earlier) = read.insert(var.clone(), name) {
+            return Err(usage(format!(
+                "--webhook `{earlier}` and --webhook `{name}` both read their secret from {var}, \
+                 so one could sign as the other — rename one of them"
+            )));
+        }
+        let secret = std::env::var(&var)
+            .ok()
+            .filter(|secret| !secret.is_empty())
+            .ok_or_else(|| {
+                usage(format!(
+                    "--webhook `{name}`: set {var} to the signing secret the sender shows, \
+                     usually `whsec_…`"
+                ))
+            })?;
+        let verifier =
+            agentplane::push::WebhookVerifier::new(&agentplane::core::Secret::new(secret))
+                .map_err(|why| usage(format!("{var}: {why}")))?;
+        senders.push((name.clone(), verifier));
+    }
+    Ok(senders)
+}
+
+/// The webhook listener, built and not yet bound: the server and its address.
+#[cfg(all(feature = "a2a-server", feature = "cedar"))]
+type WebhookSurface = (agentplane::api::webhook::WebhookServer, String);
+
+#[cfg(all(feature = "a2a-server", feature = "cedar"))]
+fn webhook_surface(
+    runtime: &Arc<Runtime>,
+    senders: WebhookSenders,
+    opts: &ServeArgs,
+) -> Result<Option<WebhookSurface>, Fault> {
+    let Some(addr) = opts.webhook_addr.clone() else {
+        return Ok(None);
+    };
+    let mut server = agentplane::api::webhook::WebhookServer::new(Arc::clone(runtime))
+        .map_err(|e| usage(format!("--webhook-addr: {e}")))?;
+    for (name, verifier) in senders {
+        server = server.sender(&name, verifier);
+    }
+    Ok(Some((server, addr)))
+}
+
+/// Bind the webhook listener and serve it until the stop signal.
+#[cfg(all(feature = "a2a-server", feature = "cedar"))]
+async fn spawn_webhook_surface(
+    (webhooks, addr): WebhookSurface,
+    stop: Stop,
+) -> Result<Task, String> {
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .map_err(|e| format!("could not bind the webhook surface {addr}: {e}"))?;
+    for sender in webhooks.senders() {
+        eprintln!("  webhook: http://{addr}/webhooks/{sender}");
+    }
+    Ok(tokio::spawn(async move {
+        let served = axum::serve(listener, webhooks.router())
+            .with_graceful_shutdown(stopping(stop))
+            .await;
+        if let Err(error) = served {
+            tracing::error!(%error, "the webhook surface stopped");
+        }
+    }))
 }
 
 /// Whether a bind address is reachable only from this host.
@@ -6653,36 +6957,94 @@ fn connect_peers(specs: &[String], _manifests: &[Manifest]) -> Result<Option<Wir
 /// `python server.py` and stops short of a shell: no globbing, no pipelines, no
 /// `$(...)`. A path containing spaces needs a wrapper script, and that is the
 /// right trade for not embedding a shell in a governed runtime.
+///
+/// **The child does not inherit this process's environment**, which holds model
+/// keys, peer tokens and a store URL. It gets [`inherited_by_a_child`] and what
+/// `--mcp-env` names.
 #[cfg(feature = "mcp-stdio")]
 async fn connect_mcp_child(
-    name: &str,
-    command: &str,
+    binding: &McpBinding<'_>,
+    announce: bool,
 ) -> Result<agentplane::tools::McpClient, String> {
-    let mut parts = command.split_whitespace();
+    let name = binding.name;
+    let mut parts = binding.endpoint.split_whitespace();
     let program = parts
         .next()
         .ok_or_else(|| format!("--mcp server `{name}` needs a command"))?;
     let mut process = tokio::process::Command::new(program);
-    process.args(parts);
-    for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("AGENTPLANE_MCP_TOKEN_") {
-            process.env_remove(key);
-        }
-    }
-    let transport = rmcp::transport::TokioChildProcess::new(process)
-        .map_err(|e| format!("could not start the MCP server `{name}` (`{command}`): {e}"))?;
+    process
+        .args(parts)
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(key, _)| {
+            key.to_str()
+                .is_some_and(|key| inherited_by_a_child(key) || binding.env.contains(&key))
+        }));
+    let (transport, _) = rmcp::transport::TokioChildProcess::builder(process)
+        .stderr(if announce {
+            std::process::Stdio::inherit()
+        } else {
+            std::process::Stdio::null()
+        })
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "could not start the MCP server `{name}` (`{}`): {e}",
+                binding.endpoint
+            )
+        })?;
     agentplane::tools::McpClient::connect(name, transport, agentplane::tools::Destination::Local)
         .await
         .map_err(|error| error.to_string())
 }
 
+/// Whether a variable is one a child needs to run at all, and no credential.
+#[cfg(feature = "mcp-stdio")]
+fn inherited_by_a_child(key: &str) -> bool {
+    const UNIX: &[&str] = &["PATH", "HOME", "USER", "LANG", "TMPDIR", "SHELL", "TERM"];
+    const WINDOWS: &[&str] = &[
+        "PATH",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "USERNAME",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROCESSOR_ARCHITECTURE",
+        "LANG",
+    ];
+    if cfg!(windows) {
+        WINDOWS.iter().any(|name| name.eq_ignore_ascii_case(key))
+    } else {
+        UNIX.contains(&key) || key.starts_with("LC_")
+    }
+}
+
+/// One `--mcp` flag, read before anything is started.
 #[cfg(any(feature = "mcp-stdio", feature = "mcp-http"))]
-async fn connect_mcp_servers(
-    specs: &[String],
-    manifests: &[Manifest],
-) -> Result<Vec<(String, Arc<dyn agentplane::tools::ToolClient>)>, String> {
+#[derive(Debug)]
+struct McpBinding<'a> {
+    name: &'a str,
+    endpoint: &'a str,
+    /// The endpoint is a URL rather than a command.
+    remote: bool,
+    /// Where a remote endpoint's bearer is read from.
+    token_var: String,
+    /// The variables `--mcp-env` names for this server.
+    #[cfg_attr(not(feature = "mcp-stdio"), allow(dead_code))]
+    env: Vec<&'a str>,
+}
+
+/// Read `--mcp` and `--mcp-env`, refusing what cannot be carried out.
+#[cfg(any(feature = "mcp-stdio", feature = "mcp-http"))]
+fn mcp_bindings<'a>(specs: &'a [String], env: &'a [String]) -> Result<Vec<McpBinding<'a>>, String> {
     let mut seen = std::collections::BTreeMap::new();
-    let mut endpoints = Vec::new();
+    let mut bindings = Vec::new();
     for spec in specs {
         let (name, endpoint) = spec
             .split_once('=')
@@ -6695,125 +7057,305 @@ async fn connect_mcp_servers(
         {
             return Err("--mcp needs a server name (letters, digits, dot, dash or underscore) and a command or URL".into());
         }
-        let var = transport_token_var("MCP", name);
-        if let Some(other) = seen.insert(var.clone(), name) {
+        let token_var = transport_token_var("MCP", name);
+        if let Some(other) = seen.insert(token_var.clone(), name) {
             return Err(format!(
-                "--mcp names `{other}` and `{name}` both map to {var}"
+                "--mcp names `{other}` and `{name}` both map to {token_var}"
             ));
         }
-        endpoints.push((name, endpoint, var));
+        bindings.push(McpBinding {
+            name,
+            endpoint,
+            remote: endpoint
+                .split_whitespace()
+                .next()
+                .is_some_and(|first| first.contains("://")),
+            token_var,
+            env: Vec::new(),
+        });
     }
-    let mut wired = Vec::with_capacity(endpoints.len());
-    for (name, command, var) in endpoints {
-        let remote = command
-            .split_whitespace()
-            .next()
-            .is_some_and(|first| first.contains("://"));
-        let client = if remote {
-            #[cfg(feature = "mcp-http")]
-            {
-                let bearer = match std::env::var(&var) {
-                    Ok(value) => Some(value),
-                    Err(std::env::VarError::NotPresent) => None,
-                    Err(std::env::VarError::NotUnicode(_)) => {
-                        return Err(format!("{var} must contain a text bearer token"));
-                    }
-                };
-                if bearer.is_none() {
-                    eprintln!("  mcp: {name}: no bearer configured in {var}");
+    for spec in env {
+        // The offending text is not quoted: a value typed where a name belongs
+        // may be the secret itself.
+        let (server, var) = spec
+            .split_once('=')
+            .ok_or("--mcp-env needs SERVER=VAR, naming a variable to pass on")?;
+        let binding = bindings
+            .iter_mut()
+            .find(|b| b.name == server)
+            .ok_or_else(|| format!("--mcp-env names `{server}`, and no --mcp wires it"))?;
+        if binding.remote {
+            return Err(format!(
+                "--mcp-env names `{server}`, which is a URL and reads no environment; its \
+                 bearer comes from {}",
+                binding.token_var
+            ));
+        }
+        let is_name = !var.is_empty()
+            && !var.starts_with(|c: char| c.is_ascii_digit())
+            && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !is_name {
+            return Err(format!(
+                "--mcp-env for `{server}` needs a variable's name, never its value"
+            ));
+        }
+        if std::env::var_os(var).is_none() {
+            return Err(format!(
+                "--mcp-env passes {var} to `{server}`, and {var} is not set"
+            ));
+        }
+        binding.env.push(var);
+    }
+    Ok(bindings)
+}
+
+/// Open one binding's connection.
+///
+/// `announce` lets the operator see the connection's own notes and the child's
+/// standard error. A report made of fixed facts leaves both out.
+#[cfg(any(feature = "mcp-stdio", feature = "mcp-http"))]
+async fn connect_mcp(
+    binding: &McpBinding<'_>,
+    announce: bool,
+) -> Result<agentplane::tools::McpClient, Fault> {
+    let name = binding.name;
+    if binding.remote {
+        #[cfg(feature = "mcp-http")]
+        {
+            let (url, var) = (binding.endpoint, &binding.token_var);
+            let bearer = match std::env::var(var) {
+                Ok(value) => Some(value),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err(usage(format!("{var} must contain a text bearer token")));
                 }
-                if command
+            };
+            if announce && bearer.is_none() {
+                eprintln!("  mcp: {name}: no bearer configured in {var}");
+                if url
                     .get(..7)
                     .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
-                    && bearer.is_none()
                 {
                     eprintln!("  mcp: {name}: using unencrypted HTTP");
                 }
-                agentplane::tools::McpClient::connect_http(name, command, bearer.as_deref())
-                    .await
-                    .map_err(|e| format!("{e} (token setting: {var})"))?
             }
-            #[cfg(not(feature = "mcp-http"))]
-            {
-                return Err(format!(
-                    "--mcp URL for {name} requires the mcp-http feature or the :full image ({var})"
-                ));
-            }
-        } else {
-            #[cfg(feature = "mcp-stdio")]
-            {
-                connect_mcp_child(name, command).await?
-            }
-            #[cfg(not(feature = "mcp-stdio"))]
-            {
-                return Err(format!(
-                    "--mcp command for {name} requires the mcp-stdio feature or the :full image"
-                ));
-            }
-        };
+            agentplane::tools::McpClient::connect_http(name, url, bearer.as_deref())
+                .await
+                .map_err(|e| {
+                    let message = format!("{e} (token setting: {var})");
+                    match e {
+                        // Refused before anything was sent: the URL or the
+                        // bearer is not one this client may use.
+                        agentplane::tools::ToolError::Refused { .. } => usage(message),
+                        _ => Fault::Operational(message),
+                    }
+                })
+        }
+        #[cfg(not(feature = "mcp-http"))]
+        Err(usage(format!(
+            "--mcp URL for {name} requires the mcp-http feature or the :full image ({})",
+            binding.token_var
+        )))
+    } else {
+        #[cfg(feature = "mcp-stdio")]
+        {
+            connect_mcp_child(binding, announce)
+                .await
+                .map_err(Fault::Operational)
+        }
+        #[cfg(not(feature = "mcp-stdio"))]
+        Err(usage(format!(
+            "--mcp command for {name} requires the mcp-stdio feature or the :full image"
+        )))
+    }
+}
+
+/// A connected MCP server, and what it listed.
+struct WiredServer {
+    name: String,
+    client: Arc<dyn agentplane::tools::ToolClient>,
+    listing: Option<Vec<agentplane::tools::Discovered>>,
+}
+
+#[cfg(any(feature = "mcp-stdio", feature = "mcp-http"))]
+async fn connect_mcp_servers(
+    specs: &[String],
+    env: &[String],
+    manifests: &[Manifest],
+) -> Result<Vec<WiredServer>, Fault> {
+    let bindings = mcp_bindings(specs, env).map_err(usage)?;
+    let mut wired = Vec::with_capacity(bindings.len());
+    for binding in &bindings {
+        let (name, endpoint) = (binding.name, binding.endpoint);
+        let client = connect_mcp(binding, true).await?;
         // An older negotiated revision changes which task operations are available.
         match client.negotiated_version() {
-            Some(version) => eprintln!("  mcp: {name} <- {command} (MCP {version})"),
-            None => eprintln!("  mcp: {name} <- {command}"),
+            Some(version) => eprintln!("  mcp: {name} <- {endpoint} (MCP {version})"),
+            None => eprintln!("  mcp: {name} <- {endpoint}"),
         }
         // Compare advertisements with the reviewed grants without changing authority.
         let listing = client.discover().await;
-        check_mcp_pins(name, manifests, listing.as_deref().ok())?;
-        match listing {
+        check_mcp_pins(name, manifests, listing.as_deref().map_err(|e| e.problem))?;
+        match &listing {
             Ok(discovered) => {
-                for warning in mcp_warnings(name, manifests, &discovered) {
+                for warning in mcp_warnings(name, manifests, discovered) {
                     eprintln!("{warning}");
                 }
             }
-            Err(_) if remote => {
-                // A peer-supplied diagnostic may reflect the Authorization header.
-                eprintln!("  mcp: {name}: tools/list failed, advertisements not compared");
-            }
+            // The code alone: a peer's diagnostic may reflect the
+            // Authorization header.
             Err(e) => {
-                eprintln!("  mcp: {name}: tools/list failed, advertisements not compared: {e}");
+                eprintln!("  mcp: {name}: advertisements not compared: {}", e.problem);
             }
         }
-        wired.push((
-            name.to_owned(),
-            Arc::new(client) as Arc<dyn agentplane::tools::ToolClient>,
-        ));
+        wired.push(WiredServer {
+            name: name.to_owned(),
+            client: Arc::new(client) as Arc<dyn agentplane::tools::ToolClient>,
+            listing: listing.ok(),
+        });
     }
     Ok(wired)
 }
 
 /// A pin can veto wiring a server. It never changes the reviewed policy.
+///
+/// The build checks the same pins. Asked here as well so that a refusal names
+/// why the listing is missing, before the next server is started.
 #[cfg(any(feature = "mcp-stdio", feature = "mcp-http"))]
 fn check_mcp_pins(
     name: &str,
     manifests: &[Manifest],
-    listing: Option<&[agentplane::tools::Discovered]>,
+    listing: Result<&[agentplane::tools::Discovered], agentplane::tools::ReviewProblem>,
 ) -> Result<(), String> {
-    for grant in manifests.iter().flat_map(|m| &m.spec.tools) {
-        let Some(expected) = grant.reviewed_authority.as_deref() else {
-            continue;
-        };
-        let Some(id) = agentplane::tools::ToolId::parse(&grant.reference) else {
-            continue;
-        };
-        if id.server != name {
-            continue;
+    let review = agentplane::tools::review::ServerReview::of(name, manifests, listing);
+    for grant in &review.grants {
+        if let Some(problem) = grant.unverified_authority() {
+            return Err(format!(
+                "cannot verify reviewed_authority for {}: {problem}",
+                grant.reference
+            ));
         }
-        let mut matches = listing
-            .unwrap_or_default()
-            .iter()
-            .filter(|tool| tool.id == id);
-        let reason = match matches.next() {
-            None if listing.is_none() => "tools/list failed",
-            None => "tool missing from tools/list",
-            Some(_) if matches.next().is_some() => "duplicate tool in tools/list",
-            Some(tool) if tool.authority_level.as_deref() == Some(expected) => continue,
-            Some(_) => "authority level missing or changed",
-        };
-        return Err(format!(
-            "cannot verify reviewed_authority for {id}: {reason}"
-        ));
     }
     Ok(())
+}
+
+/// `mcp check`: one server's listing held to the grants, and nothing started.
+#[cfg(any(feature = "mcp-stdio", feature = "mcp-http"))]
+fn mcp_check_verb(a: &McpCheckArgs) -> Result<ExitCode, Fault> {
+    use agentplane::tools::ReviewProblem;
+    use agentplane::tools::review::{ReviewVerdict, ServerReview};
+
+    let manifests = manifests_at(&a.manifest).map_err(usage)?;
+    let specs = std::slice::from_ref(&a.mcp);
+    let bindings = mcp_bindings(specs, &a.mcp_env).map_err(usage)?;
+    let [binding] = bindings.as_slice() else {
+        return Err(usage("--mcp names no server"));
+    };
+    let unread = ServerReview::of(
+        binding.name,
+        &manifests,
+        Err(ReviewProblem::ConnectionFailed),
+    );
+    if unread.grants.is_empty() {
+        return Err(usage(format!(
+            "no manifest in the file grants a `tool://{}/…` tool, so there is nothing to \
+             compare",
+            binding.name
+        )));
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("could not start the async runtime: {e}"))?;
+    let review = rt.block_on(async {
+        // One deadline over the handshake and the whole listing.
+        let deadline = tokio::time::Instant::now() + agentplane::tools::McpClient::DEFAULT_TIMEOUT;
+        let client = match tokio::time::timeout_at(deadline, connect_mcp(binding, false)).await {
+            Ok(Ok(client)) => client,
+            Ok(Err(refused @ Fault::Usage(_))) => return Err(refused),
+            Ok(Err(_)) | Err(_) => return Ok(unread),
+        };
+        let listing = tokio::time::timeout_at(deadline, client.discover())
+            .await
+            .map_or(Err(ReviewProblem::ListingTimedOut), |listed| {
+                listed.map_err(|e| e.problem)
+            });
+        Ok(ServerReview::of(
+            binding.name,
+            &manifests,
+            listing.as_deref().map_err(|problem| *problem),
+        ))
+    })?;
+
+    if a.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&review).map_err(|e| e.to_string())?
+        );
+    } else {
+        print!("{}", review_text(&review));
+    }
+    Ok(ExitCode::from(if review.verdict == ReviewVerdict::Match {
+        exit::OK
+    } else {
+        exit::FINDING
+    }))
+}
+
+/// A review for a person: the facts the JSON carries, and no others.
+#[cfg(any(feature = "mcp-stdio", feature = "mcp-http"))]
+fn review_text(review: &agentplane::tools::review::ServerReview) -> String {
+    use agentplane::tools::ReviewProblem;
+    use agentplane::tools::review::{FieldReview, ReviewVerdict};
+    use std::fmt::Write as _;
+
+    let verdict = |v: ReviewVerdict| match v {
+        ReviewVerdict::Match => "match",
+        ReviewVerdict::Mismatch => "mismatch",
+        ReviewVerdict::Incomplete => "incomplete",
+    };
+    let field = |f: FieldReview| match f {
+        FieldReview::Unpinned => "unpinned",
+        FieldReview::Verified => "verified",
+        FieldReview::Mismatch => "mismatch",
+        FieldReview::Unknown => "unknown",
+    };
+    let codes = |problems: &[ReviewProblem]| {
+        problems.iter().fold(String::new(), |mut out, p| {
+            let _ = write!(out, " [{p}]");
+            out
+        })
+    };
+    let mut out = format!(
+        "{}: {}{}\n",
+        review.server,
+        verdict(review.verdict),
+        codes(&review.problems)
+    );
+    for grant in &review.grants {
+        let _ = writeln!(
+            out,
+            "  {} ({}): {}{}\n    authority {}, description {}, arguments {}",
+            grant.reference,
+            grant.agent,
+            verdict(grant.verdict),
+            codes(&grant.problems),
+            field(grant.authority),
+            field(grant.description),
+            field(grant.arguments),
+        );
+    }
+    if let (Some(listed), Some(ungranted)) = (review.listed, review.ungranted) {
+        let _ = writeln!(out, "  {listed} tool(s) listed, {ungranted} not granted");
+    }
+    out
+}
+
+/// The same, in a build with no MCP transport.
+#[cfg(not(any(feature = "mcp-stdio", feature = "mcp-http")))]
+fn mcp_check_verb(_a: &McpCheckArgs) -> Result<ExitCode, Fault> {
+    Err(usage(NO_MCP_TRANSPORT))
 }
 
 /// What `--mcp` tells the operator about one server, per manifest: a tool that
@@ -6881,18 +7423,18 @@ fn mcp_warnings(
 #[allow(clippy::unused_async)]
 async fn connect_mcp_servers(
     specs: &[String],
+    env: &[String],
     _manifests: &[Manifest],
-) -> Result<Vec<(String, Arc<dyn agentplane::tools::ToolClient>)>, String> {
-    if specs.is_empty() {
+) -> Result<Vec<WiredServer>, Fault> {
+    if specs.is_empty() && env.is_empty() {
         return Ok(Vec::new());
     }
-    Err(
-        "this build needs `mcp-stdio` for MCP commands or `mcp-http` for MCP URLs. \
-         Use the matching feature with `cli`, or use the `:full` container \
-         image, which is built with it"
-            .to_owned(),
-    )
+    Err(usage(NO_MCP_TRANSPORT))
 }
+
+#[cfg(not(any(feature = "mcp-stdio", feature = "mcp-http")))]
+const NO_MCP_TRANSPORT: &str = "this build needs `mcp-stdio` for MCP commands or `mcp-http` for MCP URLs. Reinstall with \
+     `--features cli-full`, or use the `:full` container image";
 
 /// Turn on A2A push, if the operator granted anywhere to send it.
 ///
@@ -7066,6 +7608,60 @@ struct Resume<'a> {
     /// Whose plane: a printed command that dropped it would resume against the
     /// unnamed default, find nothing, and say so as if the run were gone.
     tenant: Option<&'a str>,
+    /// How the run's tools are reached: a resume dispatches live.
+    transports: &'a Transports,
+}
+
+/// The transports a command line names: `--mcp`, `--mcp-env` and `--peer`.
+#[derive(Debug, Default, Clone)]
+struct Transports {
+    mcp: Vec<String>,
+    mcp_env: Vec<String>,
+    peer: Vec<String>,
+}
+
+impl Transports {
+    fn new(mcp: &[String], mcp_env: &[String], peer: &[String]) -> Self {
+        Self {
+            mcp: mcp.to_vec(),
+            mcp_env: mcp_env.to_vec(),
+            peer: peer.to_vec(),
+        }
+    }
+
+    /// Connect every transport and give each to the builder.
+    async fn wire(
+        &self,
+        mut builder: RuntimeBuilder,
+        manifests: &[Manifest],
+    ) -> Result<RuntimeBuilder, Fault> {
+        for server in connect_mcp_servers(&self.mcp, &self.mcp_env, manifests).await? {
+            if let Some(listing) = server.listing {
+                builder = builder.tool_listing(server.name.clone(), listing);
+            }
+            builder = builder.tool_server(server.name, server.client);
+        }
+        if let Some((registry, client)) = connect_peers(&self.peer, manifests).map_err(usage)? {
+            builder = builder.peers(registry, client);
+        }
+        Ok(builder)
+    }
+
+    /// The same flags as a shell reads them back, each with a leading space.
+    fn flags(&self) -> String {
+        [
+            ("--mcp", &self.mcp),
+            ("--mcp-env", &self.mcp_env),
+            ("--peer", &self.peer),
+        ]
+        .into_iter()
+        .flat_map(|(flag, values)| {
+            values
+                .iter()
+                .map(move |value| format!(" {flag} {}", shell_quote(value)))
+        })
+        .collect()
+    }
 }
 
 /// Quote a word for a POSIX shell, so a printed command pastes back as the
@@ -7162,6 +7758,16 @@ fn conclude(outcome: &agentplane::runtime::RunOutcome, resume: &Resume<'_>) -> E
     }
 }
 
+/// The command that resumes `run` where it was started, for a shell.
+fn resume_command(run: &str, at: &Resume<'_>) -> String {
+    format!(
+        "agentplane replay {run} --manifest {}{}{}",
+        shell_quote(at.manifest),
+        where_flags(at.store, at.tenant),
+        at.transports.flags()
+    )
+}
+
 /// Say what a suspended run waits for, and the commands that move it on.
 fn suspended(
     run: agentplane::core::RunId,
@@ -7171,10 +7777,7 @@ fn suspended(
     use agentplane::core::SuspendReason;
 
     let store = where_flags(at.store, at.tenant);
-    let replay = format!(
-        "agentplane replay {run} --manifest {}{store}",
-        shell_quote(at.manifest)
-    );
+    let replay = resume_command(&run.to_string(), at);
     match reason {
         SuspendReason::AwaitingEvent { kind, .. } => {
             if let Some(task) = reason.awaited_task() {
@@ -7311,6 +7914,15 @@ fn in_cli_terms(error: &agentplane::runtime::BuildError, manifests: &[Manifest])
             "agent '{agent}' names provider '{provider}', and this binary ships {}",
             agentplane::model::env::shipped().join(", ")
         ),
+        BuildError::AuthorityUnverified {
+            agent,
+            tool,
+            problem: agentplane::tools::ReviewProblem::NoListingExists,
+        } => format!(
+            "agent '{agent}' pins `reviewed_authority` on '{tool}', which --peer serves; an A2A \
+             peer publishes no MCP listing to verify it against. Drop the pin, or serve the tool \
+             with --mcp"
+        ),
         other => other.to_string(),
     }
 }
@@ -7321,8 +7933,7 @@ fn in_cli_terms(error: &agentplane::runtime::BuildError, manifests: &[Manifest])
 async fn build_plane(
     backend: &Backend,
     manifests: &[Manifest],
-    mcp: &[String],
-    peers: &[String],
+    transports: &Transports,
     chain: Option<agentplane::core::Delegation>,
     policy: Option<Arc<dyn agentplane::core::PolicyEngine>>,
     streams: Option<Arc<dyn agentplane::runtime::RunStreamObserver>>,
@@ -7331,12 +7942,7 @@ async fn build_plane(
     if let Some(streams) = streams {
         builder = builder.observe_model_streams(streams);
     }
-    for (name, client) in connect_mcp_servers(mcp, manifests).await? {
-        builder = builder.tool_server(name, client);
-    }
-    if let Some((registry, client)) = connect_peers(peers, manifests).map_err(usage)? {
-        builder = builder.peers(registry, client);
-    }
+    builder = transports.wire(builder, manifests).await?;
     if let Some(chain) = chain {
         builder = builder.acting_as(chain);
     }
@@ -7377,7 +7983,17 @@ fn execute(manifests: &[Manifest], opts: &RunArgs) -> Result<ExitCode, Fault> {
     // spawns MCP servers and dials peers, and a mistyped capability or an
     // input that is not JSON must not cost either.
     let capability = entry_capability(manifests, opts.capability.as_deref()).map_err(usage)?;
-    let input = opts.read_input().map_err(usage)?;
+    if opts.chat {
+        can_chat(manifests, &capability).map_err(usage)?;
+    }
+    let input = if opts.chat && opts.input.is_none() && opts.input_file.is_none() {
+        match next_line()? {
+            Some(line) => serde_json::Value::String(line),
+            None => return Ok(ExitCode::SUCCESS),
+        }
+    } else {
+        opts.read_input().map_err(usage)?
+    };
 
     // Current-thread on purpose. A CLI runs one agent and exits, so a work
     // stealing pool buys nothing and would mean pulling `rt-multi-thread` into
@@ -7399,16 +8015,20 @@ fn execute(manifests: &[Manifest], opts: &RunArgs) -> Result<ExitCode, Fault> {
             eprintln!("note: journaling to memory; this run will not survive the process");
             Backend::in_memory()?
         };
-        let agent = build_plane(
-            &backend, manifests, &opts.mcp, &opts.peer, chain, None, None,
-        )
-        .await?;
+        let transports = Transports::new(&opts.mcp, &opts.mcp_env, &opts.peer);
+        let agent = build_plane(&backend, manifests, &transports, chain, None, None).await?;
 
         // The case kind is the capability: a case is a matter, and the matter
         // a terminal run belongs to is the thing it was asked to do.
         let mut terms = agentplane::runtime::RunTerms::default().correlated(&capability, &keys);
         if let Some(digest) = pinned {
             terms = terms.expect_declaration(digest);
+        }
+        // Whoever is at the terminal, so it can go on talking. Named after the
+        // subject when there is one, and never as an authenticated caller.
+        let person = opts.acting_as.as_deref().unwrap_or("terminal");
+        if opts.chat {
+            terms = terms.admitted_by(person).conversing("1");
         }
         let outcome = agent
             .start(&capability, Tainted::trusted(input))
@@ -7417,15 +8037,119 @@ fn execute(manifests: &[Manifest], opts: &RunArgs) -> Result<ExitCode, Fault> {
             .await
             .map_err(runtime_fault)?;
 
-        Ok(conclude(
-            &outcome,
-            &Resume {
-                manifest: &opts.manifest,
-                store: opts.at.store.as_deref(),
-                tenant: opts.at.tenant.as_deref(),
-            },
-        ))
+        let resume = Resume {
+            manifest: &opts.manifest,
+            store: opts.at.store.as_deref(),
+            tenant: opts.at.tenant.as_deref(),
+            transports: &transports,
+        };
+        if opts.chat {
+            return chat(&agent, &outcome, person, &resume).await;
+        }
+        Ok(conclude(&outcome, &resume))
     })
+}
+
+/// Refuse `--chat` for an agent that answers once, before anything starts.
+fn can_chat(manifests: &[Manifest], capability: &str) -> Result<(), String> {
+    let declared = manifests
+        .iter()
+        .filter(|m| m.spec.capabilities.provides.iter().any(|c| c == capability))
+        .any(|m| m.spec.conversation.is_some());
+    if declared {
+        return Ok(());
+    }
+    Err(format!(
+        "`{capability}` answers once, so there is nothing to chat with. Add this to its \
+         manifest:\n\nspec:\n  conversation: {{ idle_seconds: 1800, max_messages: 20 }}\n  \
+         security: {{ max_sensitivity_egress: internal }}"
+    ))
+}
+
+/// The next line somebody typed, or `None` at the end of the input. Blank
+/// lines say nothing.
+fn next_line() -> Result<Option<String>, Fault> {
+    use std::io::{BufRead as _, IsTerminal as _, Write as _};
+    let stdin = std::io::stdin();
+    loop {
+        if stdin.is_terminal() {
+            eprint!("> ");
+            let _ = std::io::stderr().flush();
+        }
+        let mut line = String::new();
+        let read = stdin
+            .lock()
+            .read_line(&mut line)
+            .map_err(|e| format!("reading standard input: {e}"))?;
+        if read == 0 {
+            return Ok(None);
+        }
+        if !line.trim().is_empty() {
+            return Ok(Some(line.trim().to_owned()));
+        }
+    }
+}
+
+/// Print each answer and send each line, until one side ends it.
+async fn chat(
+    agent: &agentplane::runtime::Runtime,
+    started: &agentplane::runtime::RunOutcome,
+    person: &str,
+    resume: &Resume<'_>,
+) -> Result<ExitCode, Fault> {
+    use agentplane::journal::{Ending, Floor};
+
+    let run = started.run_id;
+    let mut talk = agent
+        .conversation(run)
+        .await
+        .map_err(runtime_fault)?
+        .ok_or_else(|| format!("run {run} is not a conversation"))?;
+    let mut heard = 0;
+    loop {
+        for line in &talk.lines[heard..] {
+            if line.by == agentplane::journal::Speaker::Agent {
+                println!("{}", spoken(&line.content));
+            }
+        }
+        heard = talk.lines.len();
+        match talk.floor {
+            Floor::Person { .. } => {}
+            Floor::Closed(why) => {
+                if why == Ending::Stopped {
+                    let ended = agent.recorded_outcome(run).await.map_err(runtime_fault)?;
+                    return Ok(conclude(ended.as_ref().unwrap_or(started), resume));
+                }
+                eprintln!("run {run} is over: {why}");
+                return Ok(ExitCode::SUCCESS);
+            }
+            // An approval, or anything else a line cannot answer.
+            Floor::Agent => {
+                let paused = agent.recorded_outcome(run).await.map_err(runtime_fault)?;
+                return Ok(conclude(paused.as_ref().unwrap_or(started), resume));
+            }
+        }
+        talk = match next_line()? {
+            Some(line) => {
+                let message = agentplane::core::Message::new(
+                    person,
+                    agentplane::core::RunId::generate().to_string(),
+                    line,
+                );
+                agent.say(run, &message).await
+            }
+            None => agent.end_conversation(run, person).await,
+        }
+        .map_err(runtime_fault)?;
+    }
+}
+
+/// An answer as a person reads it.
+fn spoken(answer: &serde_json::Value) -> String {
+    answer
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .map_or_else(|| answer.to_string(), ToOwned::to_owned)
 }
 
 /// Re-execute a recorded run against the same declaration.
@@ -7458,12 +8182,8 @@ fn replay(manifests: &[Manifest], opts: &ReplayArgs) -> Result<ExitCode, Fault> 
     rt.block_on(async {
         let backend = Backend::open(store, opts.at.tenant.as_deref()).await?;
         let mut builder = with_providers(backend.plane(), manifests).await?;
-        for (name, client) in connect_mcp_servers(&opts.mcp, manifests).await? {
-            builder = builder.tool_server(name, client);
-        }
-        if let Some((registry, client)) = connect_peers(&opts.peer, manifests).map_err(usage)? {
-            builder = builder.peers(registry, client);
-        }
+        let transports = Transports::new(&opts.mcp, &opts.mcp_env, &opts.peer);
+        builder = transports.wire(builder, manifests).await?;
         for manifest in manifests {
             builder = builder.agent(agentplane::runtime::Agent::new(manifest));
         }
@@ -7491,6 +8211,7 @@ fn replay(manifests: &[Manifest], opts: &ReplayArgs) -> Result<ExitCode, Fault> 
                 manifest: &opts.manifest,
                 store: Some(store),
                 tenant: opts.at.tenant.as_deref(),
+                transports: &transports,
             },
         ))
     })
@@ -7541,7 +8262,7 @@ fn replay_exit(runs: &[Replayed]) -> u8 {
 /// process. `--mcp` and `--peer` are refused rather than ignored: under
 /// `--strict` one could only start a server and the other only dial one.
 fn verify_replay(manifests: &[Manifest], opts: &ReplayArgs) -> Result<ExitCode, Fault> {
-    if !opts.mcp.is_empty() || !opts.peer.is_empty() {
+    if !opts.mcp.is_empty() || !opts.mcp_env.is_empty() || !opts.peer.is_empty() {
         return Err(usage(
             "--strict dispatches nothing, so --mcp could only reach a server and --peer only \
              dial one; drop them — every tool result and peer reply is read from the record",
@@ -7995,11 +8716,14 @@ spec:
                 level.map(str::to_owned),
             )
         };
-        let check =
-            |listing: Option<&[Discovered]>| super::check_mcp_pins("tickets", &manifests, listing);
+        let check = |listing: Option<&[Discovered]>| {
+            let listing = listing.ok_or(agentplane::tools::ReviewProblem::ListingFailed);
+            super::check_mcp_pins("tickets", &manifests, listing)
+        };
         let read = found(Some("read"));
         assert!(check(Some(std::slice::from_ref(&read))).is_ok());
-        assert!(super::check_mcp_pins("other", &manifests, None).is_ok());
+        let unread = Err(agentplane::tools::ReviewProblem::ListingFailed);
+        assert!(super::check_mcp_pins("other", &manifests, unread).is_ok());
         assert!(check(None).is_err());
         assert!(check(Some(&[])).is_err());
         assert!(check(Some(&[read.clone(), read])).is_err());
@@ -8935,13 +9659,13 @@ spec:
     }
 
     #[cfg(any(feature = "mcp-http", feature = "mcp-stdio"))]
-    #[tokio::test]
-    async fn ambiguous_mcp_names_are_refused_before_any_connection() {
-        let inputs = vec![
-            "a.b=https://example.invalid/mcp".into(),
-            "a-b=unused".into(),
+    #[test]
+    fn ambiguous_mcp_names_are_refused_before_any_connection() {
+        let inputs = [
+            "a.b=https://example.invalid/mcp".to_owned(),
+            "a-b=unused".to_owned(),
         ];
-        let error = super::connect_mcp_servers(&inputs, &[]).await.unwrap_err();
+        let error = super::mcp_bindings(&inputs, &[]).unwrap_err();
         assert!(
             error.contains("a.b")
                 && error.contains("a-b")
@@ -9777,6 +10501,94 @@ spec:
         super::refuse_live_without_consent(&args(&[])).expect("nothing live");
     }
 
+    /// **The next command a suspended run prints is one that works.** Every
+    /// transport the run was wired with is in it, and a shell reads each value
+    /// back as the one argument it was.
+    #[cfg(unix)]
+    #[test]
+    fn the_printed_resume_carries_its_transports() {
+        let own =
+            |values: &[&str]| -> Vec<String> { values.iter().map(|v| (*v).to_owned()).collect() };
+        let transports = super::Transports::new(
+            &own(&[
+                "tickets=python3 it's here/server.py",
+                "b=https://b.test/mcp",
+            ]),
+            &own(&["tickets=API_KEY"]),
+            &own(&["reviewer=https://r.test/a2a?x=1&y=$HOME"]),
+        );
+        let command = super::resume_command(
+            "run_1",
+            &super::Resume {
+                manifest: "my agent.yaml",
+                store: Some("runs.redb"),
+                tenant: Some("acme"),
+                transports: &transports,
+            },
+        );
+        let out = std::process::Command::new("sh")
+            .args([
+                "-c",
+                &format!("agentplane() {{ printf '%s\\n' \"$@\"; }}; {command}"),
+            ])
+            .output()
+            .expect("sh");
+        let words = String::from_utf8(out.stdout).expect("text");
+        assert_eq!(
+            words.lines().collect::<Vec<_>>(),
+            [
+                "replay",
+                "run_1",
+                "--manifest",
+                "my agent.yaml",
+                "--store",
+                "runs.redb",
+                "--tenant",
+                "acme",
+                "--mcp",
+                "tickets=python3 it's here/server.py",
+                "--mcp",
+                "b=https://b.test/mcp",
+                "--mcp-env",
+                "tickets=API_KEY",
+                "--peer",
+                "reviewer=https://r.test/a2a?x=1&y=$HOME",
+            ],
+            "{command}"
+        );
+        <super::Cli as clap::Parser>::try_parse_from(
+            std::iter::once("agentplane").chain(words.lines()),
+        )
+        .expect("the binary accepts its own hint");
+    }
+
+    /// **`--mcp-env` passes a name to a command, and refuses everything else**
+    /// without quoting what may be the value.
+    #[cfg(feature = "mcp-stdio")]
+    #[test]
+    fn mcp_env_names_a_set_variable_of_a_wired_command() {
+        let own = |v: &str| vec![v.to_owned()];
+        let bind = |env: &str| {
+            let specs = [
+                "tickets=cmd".to_owned(),
+                "far=https://f.test/mcp".to_owned(),
+            ];
+            super::mcp_bindings(&specs, &own(env)).map(|b| b[0].env.join(","))
+        };
+        assert_eq!(bind("tickets=PATH").as_deref(), Ok("PATH"));
+        for refused in [
+            "tickets",
+            "tickets=",
+            "other=PATH",
+            "far=PATH",
+            "tickets=AGENTPLANE_TEST_NEVER_SET",
+        ] {
+            assert!(bind(refused).is_err(), "{refused}");
+        }
+        let why = bind("tickets=API_KEY=sk-canary").expect_err("a value");
+        assert!(!why.contains("canary"), "{why}");
+    }
+
     /// **The dev listener is bound to loopback.**
     #[cfg(feature = "dev")]
     #[test]
@@ -9817,8 +10629,7 @@ spec:
             backend,
             super::dev::Wiring {
                 file: manifest.to_owned(),
-                mcp: Vec::new(),
-                peer: Vec::new(),
+                transports: super::Transports::default(),
                 acting_as: acting_as.map(str::to_owned),
                 policy: Arc::new(agentplane::api::dev::DevPolicy::new("dev:author")),
             },

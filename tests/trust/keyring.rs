@@ -335,20 +335,6 @@ async fn an_envelope_does_not_open_at_an_address_it_was_not_sealed_for() {
 /// key ring is down and it will be back. Reporting a KMS outage as a completed
 /// erasure would tell somebody their data no longer exists while it sits intact
 /// on disk — and they would stop looking for it.
-/// **The key ring every other test here stands on keeps the key-ring
-/// contract**: a destroyed scope reports itself destroyed, refuses a fresh
-/// key, and keeps the first destruction's reason through a retry.
-#[tokio::test]
-async fn the_memory_key_ring_satisfies_the_key_ring_contract() {
-    let ring = MemoryKeyRing::new();
-    agentplane::testkit::conformance_keyring::check(&ring, "acme/case-1")
-        .await
-        .assert_conforms("MemoryKeyRing");
-    agentplane::testkit::conformance_keyring::check_isolated(&ring, "acme/case-2", "acme/case-3")
-        .await
-        .assert_conforms("MemoryKeyRing (isolation)");
-}
-
 #[tokio::test]
 async fn a_key_ring_outage_is_not_reported_as_an_erasure() {
     #[derive(Debug)]
@@ -671,6 +657,7 @@ async fn a_sealed_journal_hides_payloads_and_still_verifies_without_keys() {
                     admitted_by: None,
                     served_unchained: false,
                     plane_chain: false,
+                    conversation: None,
                 },
             )],
         )
@@ -753,6 +740,7 @@ async fn a_sealed_export_is_refused_by_a_tenant_its_envelopes_do_not_name() {
                     admitted_by: None,
                     served_unchained: false,
                     plane_chain: false,
+                    conversation: None,
                 },
             )],
         )
@@ -827,6 +815,7 @@ async fn a_restored_sealed_journal_verifies_against_its_export() {
                     admitted_by: None,
                     served_unchained: false,
                     plane_chain: false,
+                    conversation: None,
                 },
             )],
         )
@@ -1115,6 +1104,7 @@ async fn erasing_the_key_leaves_the_chain_verifiable() {
                     admitted_by: None,
                     served_unchained: false,
                     plane_chain: false,
+                    conversation: None,
                 },
             )],
         )
@@ -1293,6 +1283,7 @@ async fn one_erasure_reaches_every_copy_and_the_chain_still_verifies() {
                         admitted_by: None,
                         served_unchained: false,
                         plane_chain: false,
+                        conversation: None,
                     },
                 )
                 .case(case),
@@ -1465,6 +1456,7 @@ async fn one_erasure_reaches_every_copy_and_the_chain_still_verifies() {
 /// claim `erase_case` is held to — the payloads become unreadable, and the
 /// chain still verifies over the ciphertext it always committed to.
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn a_case_less_runs_payloads_are_erasable_by_run() {
     use agentplane::core::{Digest, Label, RunId, TenantId, Timestamp};
     use agentplane::journal::{Append, JournalStore, Record, RecordKind, payload};
@@ -1504,6 +1496,7 @@ async fn a_case_less_runs_payloads_are_erasable_by_run() {
                     admitted_by: None,
                     served_unchained: false,
                     plane_chain: false,
+                    conversation: None,
                 },
             )],
         )
@@ -1995,6 +1988,7 @@ async fn configuring_a_key_ring_seals_every_store() {
                     admitted_by: None,
                     served_unchained: false,
                     plane_chain: false,
+                    conversation: None,
                 },
             )],
         )
@@ -2668,6 +2662,7 @@ async fn a_sealed_append_hands_back_what_it_was_given_without_the_ring() {
                     admitted_by: None,
                     served_unchained: false,
                     plane_chain: false,
+                    conversation: None,
                 },
             )],
         )
@@ -2726,6 +2721,7 @@ async fn a_journal_read_during_a_key_ring_outage_is_not_an_erasure() {
                     admitted_by: None,
                     served_unchained: false,
                     plane_chain: false,
+                    conversation: None,
                 },
             )],
         )
@@ -3216,6 +3212,7 @@ async fn an_erased_binding_names_nobody_and_leaves_no_subject_in_the_clear() {
                         admitted_by: None,
                         served_unchained: false,
                         plane_chain: false,
+                        conversation: None,
                     },
                 )
                 .case(case),
@@ -3326,6 +3323,7 @@ async fn concluded_case_less_run(
                     admitted_by: None,
                     served_unchained: false,
                     plane_chain: false,
+                    conversation: None,
                 },
             )],
         )

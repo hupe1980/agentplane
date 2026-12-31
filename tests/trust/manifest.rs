@@ -8310,3 +8310,55 @@ spec:
         out.status
     );
 }
+
+/// **A conversation has an end, and a model that can hold one.** Each refusal
+/// names the block, before any run starts.
+#[test]
+fn a_conversation_without_an_end_is_refused_at_load() {
+    let of = |kind: &str, talk: &str, rest: &str, egress: &str| {
+        Manifest::parse(&format!(
+            r#"
+apiVersion: agentplane.hupe1980.github.io/v1alpha1
+kind: Agent
+metadata: {{ name: helper, version: "1.0.0" }}
+spec:
+  identity: {{ role: A helper. }}
+  model: {{ provider: fake, model: m }}
+  execution: {{ kind: {kind} }}
+  conversation: {talk}
+  security: {{ max_sensitivity_egress: {egress} }}
+  budgets: {{}}
+{rest}
+"#
+        ))
+    };
+    let parse = |kind: &str, talk: &str, rest: &str| of(kind, talk, rest, "internal");
+    let whole = "{ idle_seconds: 60, max_messages: 5 }";
+    parse("completion", whole, "").expect("a complete declaration loads");
+    parse("tool-calling", whole, "").expect("and so does one with tools");
+
+    let unread = of("completion", whole, "", "public").expect_err("a model that may not read it");
+    assert!(
+        unread.to_string().contains("max_sensitivity_egress"),
+        "{unread}"
+    );
+
+    for talk in ["{ max_messages: 5 }", "{ idle_seconds: 60 }", "{}"] {
+        let refused = parse("completion", talk, "").expect_err(talk).to_string();
+        assert!(refused.contains("missing field"), "{talk}: {refused}");
+    }
+    let shaped = "  output: { schema: { type: object, additionalProperties: false, \
+                  required: [a], properties: { a: { type: string } } } }";
+    for (kind, talk, rest) in [
+        ("completion", "{ idle_seconds: 0, max_messages: 5 }", ""),
+        ("completion", "{ idle_seconds: 60, max_messages: 1 }", ""),
+        ("planned", whole, ""),
+        ("completion", whole, shaped),
+    ] {
+        let refused = parse(kind, talk, rest).expect_err(talk).to_string();
+        assert!(
+            refused.contains("spec.conversation"),
+            "{kind} {talk} {rest}: {refused}"
+        );
+    }
+}

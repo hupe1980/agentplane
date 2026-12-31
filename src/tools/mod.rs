@@ -48,13 +48,15 @@ pub mod serve;
 pub mod serve_http;
 // Not gated on a transport: a typed tool is a tool this process implements, and
 // needs no wire at all.
+#[cfg(feature = "manifest")]
+pub mod review;
 mod schema;
 mod typed;
 
 #[cfg(feature = "mcp")]
 pub use mcp::{
-    McpAccess, McpClient, McpDataSafety, McpPrompt, McpResource, McpTask, McpTaskCancel,
-    McpTaskPoll, McpTaskSnapshot, McpTaskState, McpTaskUpdate, TaskRetention,
+    DiscoverError, McpAccess, McpClient, McpDataSafety, McpPrompt, McpResource, McpTask,
+    McpTaskCancel, McpTaskPoll, McpTaskSnapshot, McpTaskState, McpTaskUpdate, TaskRetention,
 };
 /// The MCP SDK this host is built on, re-exported because it is public API:
 /// [`McpClient::new`] takes an rmcp `RunningService`, so a caller wiring a
@@ -491,6 +493,88 @@ pub enum Drift {
     Arguments,
     /// The reviewed authority declaration changed or disappeared.
     Authority,
+}
+
+/// Why a grant is not verified against its server's listing.
+///
+/// Fixed codes, so a report never carries the server's own words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum ReviewProblem {
+    /// The server could not be reached or did not complete the handshake.
+    ConnectionFailed,
+    /// `tools/list` was refused, or its connection failed.
+    ListingFailed,
+    /// The listing did not finish in time.
+    ListingTimedOut,
+    /// The server returned a page cursor it had already returned.
+    RepeatedCursor,
+    /// The listing did not end within the page limit.
+    TooManyPages,
+    /// The listing holds more tools than the limit.
+    TooManyTools,
+    /// Nobody supplied the server's listing.
+    ListingNotSupplied,
+    /// The grant is answered by a peer or an agent, which publishes no listing.
+    NoListingExists,
+    /// A complete listing does not name the tool.
+    ToolMissing,
+    /// A complete listing names one tool more than once.
+    DuplicateTool,
+    /// The tool declares no authority level, or one that is not a string.
+    AuthorityMissing,
+    /// The tool declares another authority level.
+    AuthorityMismatch,
+    /// The tool is described differently.
+    DescriptionMismatch,
+    /// The tool takes another argument schema.
+    ArgumentsMismatch,
+}
+
+impl ReviewProblem {
+    /// The code a report prints.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::ConnectionFailed => "connection-failed",
+            Self::ListingFailed => "listing-failed",
+            Self::ListingTimedOut => "listing-timed-out",
+            Self::RepeatedCursor => "repeated-cursor",
+            Self::TooManyPages => "too-many-pages",
+            Self::TooManyTools => "too-many-tools",
+            Self::ListingNotSupplied => "listing-not-supplied",
+            Self::NoListingExists => "no-listing-exists",
+            Self::ToolMissing => "tool-missing",
+            Self::DuplicateTool => "duplicate-tool",
+            Self::AuthorityMissing => "authority-missing",
+            Self::AuthorityMismatch => "authority-mismatch",
+            Self::DescriptionMismatch => "description-mismatch",
+            Self::ArgumentsMismatch => "arguments-mismatch",
+        }
+    }
+
+    /// Whether there was no complete listing to compare with.
+    #[must_use]
+    pub const fn is_incomplete(self) -> bool {
+        matches!(
+            self,
+            Self::ConnectionFailed
+                | Self::ListingFailed
+                | Self::ListingTimedOut
+                | Self::RepeatedCursor
+                | Self::TooManyPages
+                | Self::TooManyTools
+                | Self::ListingNotSupplied
+                | Self::NoListingExists
+        )
+    }
+}
+
+impl std::fmt::Display for ReviewProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.code())
+    }
 }
 
 impl Advertised {
@@ -1092,13 +1176,6 @@ impl ToolCall {
                 tool: id,
             });
         }
-        if crate::policy::requests::requires_projection(&arguments) {
-            return Err(ToolError::Refused {
-                tool: id,
-                detail: "tool arguments contain reserved label metadata that policy cannot inspect"
-                    .into(),
-            });
-        }
         Ok(Self {
             safety: safety.clone(),
             id,
@@ -1206,9 +1283,6 @@ impl Effect for ToolCall {
     }
 
     fn rebind(&mut self, arguments: Value) -> bool {
-        if crate::policy::requests::requires_projection(&arguments) {
-            return false;
-        }
         self.arguments = arguments;
         true
     }

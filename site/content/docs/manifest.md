@@ -1,56 +1,31 @@
 +++
 title = "Manifest reference"
-description = "Configure agentplane YAML manifests for model access, MCP tool grants, approval rules and budgets. Check each field’s default and enforcement."
-weight = 5
+description = "Look up YAML fields, defaults and validation rules for models, tools, approvals, conversations and budgets."
+weight = 9
 aliases = ["/reference/manifest/", "/docs/reference/manifest/"]
 
 [extra]
+search_title = "YAML agent manifest reference"
 group = "Build"
 +++
 
-An agent declaration is a YAML file. It is **content-addressed**, so editing it
-changes the digest a consumer pins and the journal records; and it is parsed with
-`deny_unknown_fields`, so a field this page does not list is a **hard failure**,
-not a warning. `max_tokns: 100` in a permissive parser silently means *no token
-ceiling at all*, which is the single most dangerous thing a configuration format
-can do.
+A manifest is a YAML declaration of an agent’s capabilities, models, grants and limits. The runtime calculates a digest from the parsed declaration. Changing a grant changes that digest. Unknown fields such as `max_tokns` fail validation.
 
-Two rules apply to everything below, and they are the reason the file exists:
-
-* **Every field is enforced or refused.** There is no advisory tier. A control
-  the runtime cannot bind is removed from the format rather than left as
-  reviewable intent, because a security document that appears to enforce
-  something it does not is worse than one that says nothing.
-* **Absence means something, and it is stated.** Where silence would be
-  expensive — an unbounded budget — it is refused. Where silence is an ordinary
-  wiring decision — no declared model — it is allowed.
-
-In the tables below, **required** in the Default column means there is no
-default: omitting the field is a parse error.
-
-Every manifest on this site is parsed by the crate's own validator in CI, so
-nothing here is a snippet that has never been run.
+**Required** in a table means that omitting the field is an error. For example, `budgets` must be present. Write `budgets: {}` only if you intend to leave those limits unbounded.
 
 ## Editor validation
 
-The format ships as a [JSON Schema](/agentplane/agent.schema.json), generated
-from the same types the parser deserializes into, so it cannot structurally
-drift from what `parse` accepts. One modeline gives any editor running the
-YAML language server autocomplete, hover documentation and inline errors:
+The [JSON Schema](../../agent.schema.json) supports autocomplete and structural validation. Add this line to your file if your editor uses the YAML language server.
 
 ```yaml
 # yaml-language-server: $schema=https://hupe1980.github.io/agentplane/agent.schema.json
 ```
 
-`agentplane schema` prints the same document for vendoring or CI linting. The
-schema is the format's **shape** — unknown fields, missing fields, wrong types
-and wrong enum spellings fail it exactly as they fail the parser. The semantic
-refusals documented on this page (an unstated budget, a control nothing
-performs, an incoherent topology) run only in the parser, so a document the
-schema accepts still owes `agentplane validate` a pass before it is a thing to
-deploy.
+Run `agentplane schema` to get the schema for your installed build. Before deployment, run `agentplane validate agent.yaml` as well. It checks combinations of fields and controls that require runtime support.
 
 ## The whole document
+
+This example shows how the fields fit together. Before running it, choose model IDs available to your account and configure the required tool bindings.
 
 ```yaml
 apiVersion: agentplane.hupe1980.github.io/v1alpha1   # the only value
@@ -156,73 +131,64 @@ deliberate door rather than a general loosening.
 
 ## `spec.execution`
 
-Declaring this makes the agent **fully declarative**: the runtime supplies the
-behaviour and you write no Rust. Omitting it means the behaviour is a registered
-`Skill`, and the manifest governs its boundary rather than its conduct.
-
-The difference is what the digest covers. A declarative agent is
-content-addressed *in its entirety*; a coded one only as far as its declaration
-reaches.
+Set `spec.execution` to use a built-in behavior. Omit it when a registered Rust `Skill` implements the behavior. The manifest digest covers the declaration. Pin the runtime build and any custom skill code separately.
 
 | Field | Default | Notes |
 |---|---|---|
-| `kind` | **required** | `completion`, `tool-calling`, `planned` or `call`. |
-| `max_turns` | `8` | The loop's turn ceiling, and a `planned` agent's step ceiling. A ceiling, not a suggestion: a budget also stops a runaway loop, but only *after* paying for every turn. `0` is refused, and so is the field on `completion` and `call`. |
-
-`kind` is a closed enum on purpose. A configuration format whose behaviours are
-open-ended is one nobody can review, because the reviewer would have to know what
-the string does.
+| `kind` | **required** | `completion`, `tool-calling`, `planned` or `call` |
+| `max_turns` | `8` | Maximum turns for `tool-calling` or steps for `planned`. Must be positive. Omit for `completion` and `call`. |
 
 **`completion`** — one model call, answered in the `output.schema` shape, using
 the `privileged` model and the `identity` prompt. No tools, no second turn.
 
 **`tool-calling`** — call tools until the model stops asking, then answer. The
 model is offered exactly the tools `spec.tools` grants, with the descriptions and
-argument schemas declared there; the name it returns is matched **byte for byte**,
-and one matching nothing comes back as a failed call so the model can correct
-itself. Arguments carry the completion's own untrusted label, so protected fields
-and the egress ceiling decide. `output.schema` rides **every** turn, not only
-the last — which turn answers is the model's choice, so there is no moment
-before dispatch at which "this is the final turn" is known, and a schema
-attached only where the runtime guessed the answer would land is a contract the
-model can step around by answering a turn early. A turn that asks for tools is
-untouched; the turn that answers is provider-constrained during generation, and
-the settled answer is validated against the schema before it is returned. An
-agent still asking when `max_turns` runs out **fails** rather than returning
-half-formed reasoning as its answer.
+argument schemas declared there. The name it returns is matched **byte for
+byte**, and one matching nothing comes back as a failed call so the model can
+correct itself. Arguments carry the completion's own untrusted label, so
+protected fields and the egress ceiling decide.
 
-**`planned`** — plan first, then execute without the model. One privileged
-call reads the run's input — which **must be trusted**, refused otherwise —
-and answers with a plan in a bounded schema: which granted tools to call, in
-what order, with which arguments — as JSON text, since constrained decoding has
-no free-form object. The runtime validates every step against
-the grants and executes the plan itself. Step outputs travel as **references**
-(`$step0/customer/email`, `$input/payee`), resolved with labels intact and
-never read by a model — so a hostile tool output cannot steer later steps,
-and a protected field is satisfiable by binding to a trusted source. A
-`parse` step hands a prior output to the **quarantined** model under a
-declared schema and a runtime-injected `have_enough_information` bit whose
-`false` fails the step. The trade: a plan cannot react to what it discovers.
-Choose `planned` when the task's shape is known up front and the data is
-hostile; `tool-calling` when the shape is the discovery.
+`output.schema` rides on **every** turn, because which turn answers is the
+model's choice. A turn that asks for tools is untouched; the turn that answers is
+constrained during generation and validated before it is returned. An agent still
+asking when `max_turns` runs out **fails**.
+
+**`planned`** — plan first, then execute without the model. One privileged call
+reads the run's input, which **must be trusted**, and answers with a plan in a
+bounded schema: which granted tools to call, in what order, with which arguments
+as JSON text. The runtime validates every step against the grants and executes
+the plan itself.
+
+Step outputs travel as **references** (`$step0/customer/email`,
+`$input/payee`), resolved with labels intact and never read by a model. So a
+hostile tool output cannot steer later steps, and a protected field is satisfied
+by binding to a trusted source. A `parse` step hands a prior output to the
+**quarantined** model under a declared schema and a runtime-injected
+`have_enough_information` bit whose `false` fails the step.
+
+A plan cannot react to what it discovers. Choose `planned` when the task's shape
+is known up front and the data is hostile; `tool-calling` when the shape is the
+discovery.
 
 **`call`** — dispatch the one granted tool with the run's input as its
-arguments, and answer with its result. No model is declared or called: this is
-the kind an agent framework with a model of its own routes a tool call through,
-so the plane governs the effect rather than running a second agent. The
-dispatch is a `planned` step's — the arguments held to the tool's declaration
-(the catalogue's, else the grant's `arguments`), the grant, its protected
-fields, the egress ceiling, the budget, and the approval gate when the grant
-asks for one. `spec.input` binds, and is the caller's half of the same shape:
-input that does not validate against it, or against the tool's declaration,
-fails the run before any effect. Refused at parse: not exactly one grant, no
-`spec.input`, a `spec.input` with an object lacking `additionalProperties:
-false` (the input *is* the arguments, so an open object lets a caller send ones
-nobody reviewed), a `spec.models`, `spec.memory` or `spec.output` block
-(nothing in a `call` would read them), `oversight.approval: required` (the
-answer exists only once the call has happened — gate the grant instead), and a
-mutating grant with no
-`protected_fields` carrying a trust, source or value rule.
+arguments, and answer with its result. No model is called. An agent framework
+with a model of its own routes a tool call through this kind, so the plane
+governs the effect without running a second agent.
+
+The dispatch is a `planned` step's: the tool's declaration (the catalogue's,
+else the grant's `arguments`), the grant, its protected fields, the egress
+ceiling, the budget, and the approval gate when the grant asks for one. Input
+that does not validate against `spec.input` or the tool's declaration fails the
+run before any effect. Refused at parse:
+
+- not exactly one grant
+- no `spec.input`, or one with an object lacking `additionalProperties: false`,
+  because the input *is* the arguments
+- a `spec.models`, `spec.memory` or `spec.output` block, which nothing would read
+- `oversight.approval: required`, because the answer exists only once the call
+  has happened; gate the grant instead
+- a mutating grant with no `protected_fields` carrying a trust, source or value
+  rule
 
 A served caller's input is **untrusted** and labelled `Internal`, from
 `peer:<actor>`. So a field marked `require_trusted` refuses every served call
@@ -410,22 +376,22 @@ model did all the work — a control the file claims and the runtime never
 applies. A **coded** agent may declare both: its skill chooses, so the roles are
 a reviewed allowlist rather than something a tier selects from.
 
-Both are `{ provider, model }` plus three optional per-role ceilings —
-`max_tokens`, a per-call output ceiling; `max_input_tokens`, a per-call input
-ceiling; and `reasoning_effort`, an explicit reasoning depth — an optional
-`pricing`, what the role's tokens cost, and `reasoning_summary: true`, which
-asks for the model's account of its reasoning beside each answer
-([which drivers can ask](@/docs/interop.md#model-providers-providers-bedrock)).
-The ceilings are enforced on **every**
-call the role serves, the quarantined role's included, so a memory-formation
-extraction or a `parse` step runs under the reviewed bounds rather than the
-driver's defaults. `provider` is the name a driver was registered under. The
-`agentplane` binary ships `openai`, `anthropic`, `gemini`, `bedrock`,
-`chat-completions` and `fake`; an embedder registers its own with
-`RuntimeBuilder::provider`, and a name nothing was registered under is refused
-at build rather than at the first call. The pair is
-**refused when both roles name the same provider and model**: two roles behind
-one model keeps the label and removes the control it stands for.
+Both are `{ provider, model }` plus these optional fields, enforced on **every**
+call the role serves, memory formation and `parse` steps included:
+
+- `max_tokens` — a per-call output ceiling
+- `max_input_tokens` — a per-call input ceiling
+- `reasoning_effort` — an explicit reasoning depth
+- `pricing` — what the role's tokens cost
+- `reasoning_summary: true` — the model's account of its reasoning beside each
+  answer ([which drivers can ask](@/docs/interop.md#model-providers-providers-bedrock))
+
+`provider` is the name a driver was registered under. The `agentplane` binary
+ships `openai`, `anthropic`, `gemini`, `bedrock`, `chat-completions` and `fake`;
+an embedder registers its own with `RuntimeBuilder::provider`, and an
+unregistered name is refused at build. The pair is **refused when both roles name
+the same provider and model**: two roles behind one model keep the label and
+remove the control it stands for.
 
 What `quarantined` does: it is part of the reviewed model allowlist,
 **memory formation** runs on it when declared, and a `planned` agent's
@@ -467,6 +433,58 @@ instead of printing a total for it.
 
 There is no `fallback` role. Fallback changes behaviour and must be explicit
 orchestration, not decorative configuration the runtime never executes.
+
+## `spec.conversation` {#conversation}
+
+After each answer the run waits for its caller's next message instead of ending
+([the walkthrough](@/docs/chat.md)).
+
+```yaml
+conversation: { idle_seconds: 1800, max_messages: 20 }
+```
+
+| Field | Meaning |
+|---|---|
+| `idle_seconds` | How long the run waits for the next message before it succeeds with its last answer. Required, at least 1 |
+| `max_messages` | How many messages one conversation takes, the first included. Required, at least 2 |
+
+* **`completion` and `tool-calling` only.** `max_turns` counts per message;
+  every ceiling in `spec.budgets` counts over the whole run.
+* **Needs `security.max_sensitivity_egress: internal` or higher**, because that
+  is what a person's later message is, and the model reads it.
+* **Refused together with `spec.output`**: a forced schema leaves no history the
+  next message can follow.
+* **A door that cannot carry a second message gets one answer.** The run records
+  at admission whether it is a conversation, so a replay does not depend on
+  which door asks.
+
+## `spec.triggers` {#triggers}
+
+Events that start this agent when no run is waiting for them
+([the walkthrough](@/docs/events.md)).
+
+```yaml
+triggers:
+  - event: order.placed
+    from: shop
+    input: /order
+    rate_limit: { count: 100, window_seconds: 3600 }
+```
+
+| Field | Meaning |
+|---|---|
+| `event` | The event's kind, a CloudEvent's `type`. Compared for equality. Required |
+| `from` | The one authenticated sender it answers, by name. Absent, any sender the policy lets start this agent |
+| `input` | A JSON Pointer to the run's input in the event's data. Absent, the whole data |
+| `rate_limit` | How many runs **each** sender may start here in a window. Required. A repeat counts once |
+
+* **One event starts one agent.** Two entries that could match the same event
+  are refused when the plane is built, with both agents' names.
+* **The agent provides exactly one capability**, because an event names none.
+* **There are no expressions.** Whether an order is worth a run is the agent's
+  first decision, or the sender's.
+* **Needs an event store, a case store and a quota store**, or the plane does
+  not build. `agentplane serve` wires all three.
 
 ## `spec.budgets`
 
@@ -594,7 +612,7 @@ exactly like one that replans without bound.
 | `max_sensitivity` | `public` | The highest sensitivity this tool may be *sent*. |
 | `description` | none | What the model is told. Required by a `tool-calling` or `planned` agent. In the digest, because text that steers tool selection belongs where the system prompt does. |
 | `arguments` | derived | JSON Schema. Omit it for a typed `Tool`: the schema comes from the Rust argument type, and stating it twice is refused because a second copy can only drift. |
-| `reviewed_authority` | none | Exact string expected in `_meta["x-mcp"]["level"]` at CLI startup. A missing, duplicate or changed tool declaration fails the [discovery check](@/docs/cookbook.md#discover-is-a-diff-not-a-source). |
+| `reviewed_authority` | none | The exact string the tool must declare in `_meta["x-mcp"]["level"]`. Nothing is wired until a complete listing verifies it: a missing, duplicate or changed declaration [refuses the start](@/docs/cookbook.md#discover-is-a-diff-not-a-source). Only an MCP server publishes a listing, so the pin is refused on `tool://agent/…` and on a server reached as an A2A peer. |
 | `requires_approval` | `false` | A person approves **this call**, seeing the exact tool and arguments, before it is dispatched, or approved its shape in advance ([standing approval](@/docs/cookbook.md#approve-a-kind-of-call-in-advance)). Needs `spec.oversight` and a kind that calls tools (`tool-calling`, `planned` or `call`); refused without either. See [approve with an amendment](#amendment). |
 | `protected_fields` | none | See below. |
 | `rate_limit` | none | `{ count, window_seconds }`: at most `count` calls in any `window_seconds`, across every run of the tenant. See [rate ceilings](#rate-limit). |
@@ -837,57 +855,27 @@ dropped. A grant drafted from discovery carries that form.
 
 ## `spec.oversight`
 
-Only meaningful beside `execution`. Declared next to a *coded* agent it is
-**refused**, because nothing there would apply it, and a file must not claim a
-human is in the loop when none is.
+Use `spec.oversight` with `spec.execution` to require review or open follow-up tasks. A coded skill chooses when to call `cx.task` directly, so the parser rejects an oversight block without `execution`.
 
 | Field | Default | Notes |
 |---|---|---|
-| `approval` | **required** | `required` gates every answer; `tools-only` gates only the grants that set `requires_approval`; `none` gates nothing and leaves the deciding to `triage`. See below |
-| `approvers` | anyone | Roles that may decide. Empty means anyone — worth choosing on purpose rather than by omission. Refused when nothing gates. |
-| `deadline` | **required** when something gates | Required when `approval` is `required` or `tools-only`, or a grant sets `requires_approval`; refused on a triage-only block, where each triage rule carries its own. The obligation that bounds the wait: `{ name, kind, params }`. The agent **registers** it, which is why the declaration carries more than a name. `kind` and `params` reach the deployment's `Calendar` unchanged, so "one working day" means whatever that domain says; a count `n` that is not a positive integer is refused at parse. |
-| `on_expiry` | deny | What happens when the window closes. `deny` refuses the answer. `escalate` widens the audience and keeps waiting: the `escalate_to` roles join the reviewers, the stale claim is cleared, and the task leaves the expiry scan — it is answered by a person or answered never. `proceed` acts unattended, and is refused on a triage-only block. |
-| `escalate_to` | — | Roles added to the audience when a task escalates. **Required by `on_expiry: escalate`**, because widening is escalation's one enforceable meaning; refused beside any other policy. `escalate` also needs bounded audiences: an empty `approvers` already means *anyone*, which no list can widen. |
-| `allow_unattended` | `false` | Explicit consent required for `on_expiry: proceed`, so acting with no human is a greppable decision somebody made rather than an enum variant they picked off a list. |
-| `triage` | none | Tasks opened **beside** a completed answer. See below. |
+| `approval` | **required** | `required` waits for review of the answer. `tools-only` requires review of all mutating grants. `none` skips answer review. Individual grants can still require approval. |
+| `approvers` | anyone | Roles eligible to decide. An empty list permits any otherwise eligible reviewer. Omit when only triage rules apply. |
+| `deadline` | **required** for a blocking decision | Set `{ name, kind, params }` for approval of an answer or tool call. The deployment’s `Calendar` resolves `kind` and `params`. A count `n` must be a positive integer. Triage rules have their own deadlines. |
+| `on_expiry` | `deny` | Deny the request, `escalate` to additional reviewers, or `proceed` without a decision. A triage-only block cannot proceed unattended. |
+| `escalate_to` | — | Required only for `escalate`. Escalation adds roles to a bounded audience, clears the previous claim and keeps waiting for a decision. |
+| `allow_unattended` | `false` | Set to `true` to permit `on_expiry: proceed`. |
+| `triage` | none | Open follow-up tasks for results that match a rule. |
 
-**`tools-only` is the shape most deployments want**, because gating a
-tool-calling agent's *answer* is a review that arrives after the tool already
-ran. Under it, **every mutating grant must declare `requires_approval`** —
-refused at parse otherwise, since a mode that gates tool calls while a call that
-changes the world needs nobody is a declared control nothing enforces.
-Read-only grants stay ungated. None of the three modes is a predicate:
-*"require approval when severity is high"* changes what the agent **does**, and
-that is one step from an `if`.
+**To review a tool call before it runs**, set `requires_approval: true` on the grant. With `tools-only`, at least one grant must require review and every mutating grant must do so. Reviewing an answer alone cannot prevent an earlier write.
 
-The agent registers the obligation, opens a task carrying its **actual answer**,
-and returns only on approval. It applies to **both** execution kinds — a
-`tool-calling` agent has already touched the world by the time it answers, which
-is the case that most needs a person.
-
-Nothing is written until the answer is approved. In particular
-`memory.formation` runs *after* the decision, because a memory formed from a
-refused answer would be read by the next run as established fact — a control that
-governed the reply and not the write would govern the less important half.
-
-An oversight block that performs nothing is **refused**: `approval: none` with an
-empty `triage` and no grant asking for approval is a declaration that reads in
-review as a human control and is not one.
-
-See [human oversight](@/docs/concepts.md#oversight).
+**To review a final answer**, use `approval: required`. The task contains the proposed answer. The agent waits for approval before returning it or forming memories from it. [Human oversight](@/docs/concepts.md#oversight)
 
 ### `spec.oversight.triage`
 
-The mode an **advisory** agent needs. A `tool-calling` agent that grants no
-mutating tool cannot act at all — its arguments come from a model completion, so
-a mutating call with no `protected_fields` is refused by the taint gate on every
-run, which is why that grant is refused outright. For a whole class of agents the
-other two modes are therefore both wrong: `tools-only` gates nothing because
-there is no mutating call to gate, and `required` suspends every run until
-somebody approves a *report*.
+Use triage to return an answer immediately and open a task when a result needs attention. With `approval: none`, declare at least one triage rule or a grant that requires review.
 
-`triage` says: **return the answer, and open a task when it says something a
-person must see.**
+For example, a monitoring agent can return every report while alerting grid operations only when `/deadline_status` equals `BREACH`.
 
 ```yaml
 oversight:

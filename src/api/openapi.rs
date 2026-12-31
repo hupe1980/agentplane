@@ -78,12 +78,16 @@ pub enum ErrorClass {
     /// A body that is JSON but not this operation's shape — an unknown member,
     /// a missing one, a wrong type — or a decision the plane cannot act on.
     Unprocessable,
+    /// The sender started as many runs as its window allows; `Retry-After`
+    /// says when to come back.
+    TooManyRequests,
     /// The store failed, the policy set could not be evaluated, or the
     /// authenticated identity cannot be recorded.
     Internal,
     /// This plane was built without the store the operation needs.
     NotWired,
-    /// The store failed while delivering an event; a sender should retry.
+    /// The store failed while delivering an event, or the plane is full,
+    /// halted or shutting down; `Retry-After` says when to come back.
     Unavailable,
 }
 
@@ -101,6 +105,7 @@ impl ErrorClass {
             Self::PayloadTooLarge => 413,
             Self::UnsupportedMediaType => 415,
             Self::Unprocessable => 422,
+            Self::TooManyRequests => 429,
             Self::Internal => 500,
             Self::NotWired => 501,
             Self::Unavailable => 503,
@@ -126,9 +131,14 @@ impl ErrorClass {
             Self::Unprocessable => {
                 "The body is JSON but not this operation's shape, or the plane cannot act on it."
             }
+            Self::TooManyRequests => {
+                "This sender started as many runs as its window allows; see Retry-After."
+            }
             Self::Internal => "The store failed, or the policy set could not be evaluated.",
             Self::NotWired => "This plane was built without the store this operation needs.",
-            Self::Unavailable => "The store failed during delivery; retry.",
+            Self::Unavailable => {
+                "The store failed, or the plane is full, halted or shutting down; see Retry-After."
+            }
         }
     }
 }
@@ -335,6 +345,48 @@ pub const ROUTES: &[Route] = &[
         serve: |m| on(m, super::run_output),
     },
     Route {
+        method: Method::Get,
+        path: "/runs/{run}/messages",
+        operation: "run_messages",
+        summary: "What was said in a conversation the caller started, and whose turn it is.",
+        action: action::RUN_MESSAGE,
+        query: None,
+        body: None,
+        success: 200,
+        answer: Some(schema::<super::ConversationView>),
+        errors: &[ErrorClass::NotFound, ErrorClass::Conflict],
+        feature: None,
+        serve: |m| on(m, super::run_messages),
+    },
+    Route {
+        method: Method::Post,
+        path: "/runs/{run}/messages",
+        operation: "say",
+        summary: "Send the next message to a conversation the caller started, and wait for the answer.",
+        action: action::RUN_MESSAGE,
+        query: None,
+        body: Some(Body::Json(schema::<super::MessageRequest>)),
+        success: 200,
+        answer: Some(schema::<super::ConversationView>),
+        errors: &[ErrorClass::NotFound, ErrorClass::Conflict],
+        feature: None,
+        serve: |m| on(m, super::say),
+    },
+    Route {
+        method: Method::Post,
+        path: "/runs/{run}/end",
+        operation: "end_conversation",
+        summary: "End a conversation the caller started. It succeeds with its last answer.",
+        action: action::RUN_MESSAGE,
+        query: None,
+        body: None,
+        success: 200,
+        answer: Some(schema::<super::ConversationView>),
+        errors: &[ErrorClass::NotFound, ErrorClass::Conflict],
+        feature: None,
+        serve: |m| on(m, super::end_conversation),
+    },
+    Route {
         method: Method::Post,
         path: "/runs/{run}/assessments",
         operation: "assess_run",
@@ -380,7 +432,7 @@ pub const ROUTES: &[Route] = &[
         method: Method::Post,
         path: "/runs/{run}/cancel",
         operation: "cancel_run",
-        summary: "Stop a run before its next effect.",
+        summary: "Stop a run before its next effect and undo what it did.",
         action: action::RUN_CANCEL,
         query: None,
         body: Some(Body::Json(schema::<super::CancelRequest>)),
@@ -389,6 +441,20 @@ pub const ROUTES: &[Route] = &[
         errors: &[ErrorClass::NotFound, ErrorClass::Conflict],
         feature: None,
         serve: |m| on(m, super::cancel_run),
+    },
+    Route {
+        method: Method::Post,
+        path: "/runs/{run}/keep",
+        operation: "keep_run",
+        summary: "Stop a run before its next effect and keep the work it finished.",
+        action: action::RUN_KEEP,
+        query: None,
+        body: Some(Body::Json(schema::<super::CancelRequest>)),
+        success: 202,
+        answer: Some(schema::<super::CancelAnswer>),
+        errors: &[ErrorClass::NotFound, ErrorClass::Conflict],
+        feature: None,
+        serve: |m| on(m, super::keep_run),
     },
     Route {
         method: Method::Post,
@@ -686,7 +752,7 @@ pub const ROUTES: &[Route] = &[
         method: Method::Post,
         path: "/events",
         operation: "deliver_event",
-        summary: "Deliver an inbound message to whichever run waits for it.",
+        summary: "Deliver an inbound message to the run that waits for it, or start the agent that declares it.",
         action: action::EVENT_DELIVER,
         query: None,
         body: Some(Body::Event(schema::<super::DeliverBody>)),
@@ -695,6 +761,8 @@ pub const ROUTES: &[Route] = &[
         errors: &[
             ErrorClass::Forbidden,
             ErrorClass::Conflict,
+            ErrorClass::Unprocessable,
+            ErrorClass::TooManyRequests,
             ErrorClass::NotWired,
             ErrorClass::Unavailable,
         ],

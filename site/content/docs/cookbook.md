@@ -1,22 +1,27 @@
 +++
 title = "Cookbook"
-description = "Run local models with Ollama, send images, check MCP tool permissions and require approval for tool calls in Rust."
-weight = 4
+description = "Connect a local model, grant MCP tools, add approvals or test crash recovery with focused YAML and Rust examples."
+weight = 8
 
 [extra]
+search_title = "AI agent recipes for Ollama, MCP and approvals"
 group = "Build"
 +++
 
-An agent combines skills, a plan and a policy. The runtime journals each step.
-See [concepts](@/docs/concepts.md) for definitions and
-[architecture](@/docs/architecture.md) for the execution model.
+For a complete walkthrough, start with [your first YAML agent](@/docs/first-agent.md). The Rust recipes below show individual parts of an application and assume you already have a runtime or step context where needed.
 
-## 🧬 Build an agent {#build-an-agent}
+Hosted model IDs are examples. Use an ID available to your account and update any matching `allowed_sources` entries. [Provider credentials](@/docs/getting-started.md#model-credentials)
 
-Start with a skill. The system prompt lives in the prompt value, not in a
-separate setting, because the prompt is part of the effect key: change the
-instruction and a replayed run reports divergence instead of quietly answering a
-different question.
+| Task | Recipes |
+|---|---|
+| Connect a model | [Ollama](#run-a-hugging-face-model-locally) · [Gemini](#use-google-gemini) · [Bedrock](#use-amazon-bedrock-converse) |
+| Use tools | [Define a tool](#define-a-tool-once) · [Connect an MCP server](#call-tools-on-an-mcp-server-you-already-run) · [Require approval](#require-a-human-with-four-eyes) |
+| Coordinate work | [Wait for a reply](#wait-for-a-reply-that-may-arrive-first) · [Consult an agent](#consult-another-agent-from-a-file) · [Add memory](#give-an-agent-a-memory) |
+| Verify behavior | [Test without a model](#test-a-skill-without-a-model) · [Simulate a crash](#test-what-a-crash-does) · [Audit a store](#audit-a-store-you-do-not-trust) |
+
+## Build an agent {#build-an-agent}
+
+The prompt is part of the effect key. Put the system instructions in the prompt so an edit shows up as a divergence during replay.
 
 ```rust
 use agentplane::core::{Outcome, Sensitivity, Skill, SkillDescriptor, SkillError, Tainted};
@@ -144,15 +149,14 @@ nobody authorized — and a failure unwinds it in reverse.
 
 A **commission** is an effect. Use it when one agent needs an answer from
 another and the shape is decided *while running* — an editor that reads a brief
-and then decides it needs research. It is journaled like any other effect, the
-answer comes back untrusted, and the sub-run has its own journal and its own
-ceiling. It is a start and an await: the sub-run is admitted under a key
-derived from the commissioning run and the dispatch, so a start re-performed
-after a crash attaches to the sub-run it already admitted rather than
-commissioning a second, and the await reads the sub-run's conclusion again. A
-sub-run that concludes without an answer fails the commission; the failure is
-recorded, so a replay reads the same verdict, and the sub-run's spend is
-billed to the commissioning run all the same.
+and then decides it needs research. The sub-run has its own journal and its own
+ceiling, and its answer comes back untrusted.
+
+The sub-run is admitted under a key derived from the commissioning run and the
+dispatch, so a start repeated after a crash attaches to the sub-run it already
+admitted. A sub-run that concludes without an answer fails the commission. The
+failure is recorded, and the sub-run's spend is billed to the commissioning run
+all the same.
 
 The rule of thumb: **if you can draw the graph before you start, draw it.** A
 plan is checkable in advance and a commission is not; the commission's advantage
@@ -306,7 +310,7 @@ types require a versioned `MediaValidator` such as a malware scanner.
 
 ---
 
-## 📄 Write an agent with no Rust at all {#write-an-agent-with-no-rust-at-all}
+## Write an agent with no Rust at all {#write-an-agent-with-no-rust-at-all}
 
 If the agent is a prompt, a model and a result shape, the code adds nothing a
 reviewer can check — and it costs something they would want: the digest then
@@ -404,7 +408,7 @@ these, and one orchestrator that is still Rust because it delegates.
 
 ---
 
-## 🎫 Work with labelled values {#work-with-labelled-values}
+## Work with labelled values {#work-with-labelled-values}
 
 `Tainted<T>` is the type every value in a skill arrives in. Reading is free;
 the gate is at sinks, so there is no unwrap:
@@ -441,7 +445,7 @@ happening. Trusted means *from the operator, the manifest, or the run's own
 trusted input*; raising anything else is `cx.release`, which asks policy and
 leaves a record.
 
-## 🔩 Reach a system this crate has never heard of {#reach-a-system-this-crate-has-never-heard-of}
+## Reach a system this crate has never heard of {#reach-a-system-this-crate-has-never-heard-of}
 
 Tools, models and peers are effects with drivers written for them. Everything
 else is an `Effect` you write — the extension seam:
@@ -515,19 +519,18 @@ repeat), `Reconcile` (ask the provider what happened — implement `reconcile`),
 or `RequiresOperator`. A mutating effect that declares nothing gets
 `RequiresOperator`.
 
-Declare `trust()` only if the output is *not* somebody else's data — the
-default is untrusted, and it is the right default. If the effect carries an
-outbound value, dispatch it through the sink gate — `cx.sink_with(&args, |v|
-...)` builds the effect from the labelled value in one motion, and the two-arg
-`cx.sink(effect, &args)` remains for an effect that binds its outbound value
-internally — rather than `cx.effect`, which refuses it. Provenance names the
-concrete source: `source()` defaults to `effect:{kind}`, and the effects whose
-outputs feed authority-bearing fields override it with the identity an operator
-actually grants — a tool call answers as `tool://server/name`, a model
-completion as `model:{provider}/{model}`, a commission as `agent/{capability}`.
-A family name would be too coarse for the rule that matters: "the recipient
-must come from the CRM lookup" is unsatisfiable when every granted tool answers
-under one family.
+Declare `trust()` only if the output is *not* somebody else's data; the default
+is untrusted. An effect that carries an outbound value goes through the sink
+gate, and `cx.effect` refuses it: `cx.sink_with(&args, |v| ...)` builds the
+effect from the labelled value, and `cx.sink(effect, &args)` is for an effect
+that binds its outbound value internally.
+
+Provenance names the concrete source. `source()` defaults to `effect:{kind}`,
+and an effect whose output feeds an authority-bearing field overrides it with
+the identity an operator grants: `tool://server/name` for a tool call,
+`model:{provider}/{model}` for a completion, `agent/{capability}` for a
+commission. Otherwise a rule such as "the recipient must come from the CRM
+lookup" could not tell one granted tool from another.
 
 You do not need an effect for the ordinary nondeterminism: `cx.now()` is the
 journaled clock, `cx.rng()` is seeded per step and reproduces on replay, and
@@ -535,7 +538,7 @@ journaled clock, `cx.rng()` is seeded per step and reproduces on replay, and
 `SystemTime::now()` and a thread RNG are lint errors here, because a replay
 that recomputed them would disagree with the history it claims to reproduce.
 
-## 🤖 Call a model {#call-a-model}
+## Call a model {#call-a-model}
 
 ```rust
 use agentplane::model::{ModelCall, ModelProvider};
@@ -555,7 +558,7 @@ reading nothing.
 The drivers stream by default precisely so a severed call can report what it
 burned. You do not have to do anything to get that.
 
-## 💾 Cache a stable prefix {#cache-a-stable-prefix}
+## Cache a stable prefix {#cache-a-stable-prefix}
 
 An agent that resends the same tools and instructions every turn pays for them
 every turn unless the request marks them. Mark a declaration, and build the
@@ -586,7 +589,7 @@ write at 2× the input rate and a five-minute one at 1.25×. The driver reads wh
 tier each write went to, and `pricing` states both rates
 ([what a model costs](@/docs/manifest.md#money)).
 
-## 📐 Ask for structured output {#ask-for-structured-output}
+## Ask for structured output {#ask-for-structured-output}
 
 ```rust
 let prompt = Tainted::trusted(prompt);
@@ -608,7 +611,7 @@ let provider = Anthropic::new(key)?
     .structured_via_for("claude-legacy-1", SchemaMode::ForcedTool);
 ```
 
-## 🧰 Define a tool once {#define-a-tool-once}
+## Define a tool once {#define-a-tool-once}
 
 A tool is one type. Its arguments are its fields and its schema comes from those
 fields, so the model is shown exactly what the body deserializes. The description
@@ -706,7 +709,7 @@ the first.
 **The trap:** believing the type is the security boundary. It is not — it is the
 *shape*. The manifest still declares what this deployment permits.
 
-## 📜 Govern a skill you *did* write {#govern-a-skill-you-did-write}
+## Govern a skill you *did* write {#govern-a-skill-you-did-write}
 
 The other tier. When the agent does real work — a solver, a database, something a
 model cannot be — the behaviour is a `Skill`, and the manifest governs its
@@ -836,7 +839,7 @@ reviewer can object.
 
 ---
 
-## 🗃️ Keep state across runs, not inside one {#keep-state-across-runs-not-inside-one}
+## Keep state across runs, not inside one {#keep-state-across-runs-not-inside-one}
 
 A month-long process is a **case** plus short runs. Start a run correlated by
 business key, and it joins the existing case or opens one:
@@ -847,6 +850,11 @@ rt.start("claim.assess", Tainted::trusted(input))
     .run()
     .await?;
 ```
+
+Any one key joins the open case that holds it, and the case learns the others.
+So every key must identify the matter on its own. For an identity only its parts
+name, use one key: `CorrelationKey::composed("agent-case", [agent, case])`. Keys
+that name two open cases, or a case of another kind, are refused.
 
 Inside the skill, case state is versioned and every access is journaled:
 
@@ -865,7 +873,7 @@ update it exists to prevent. Re-read and decide again; do not retry the same
 write. Closing releases the correlation keys, so a closed case stops
 collecting new matter.
 
-## 🏷️ Send untrusted content without giving it authority {#send-untrusted-content-without-giving-it-authority}
+## Send untrusted content without giving it authority {#send-untrusted-content-without-giving-it-authority}
 
 Protect the fields that choose *what the world will do* rather than requiring
 every descriptive byte to be trusted:
@@ -916,7 +924,7 @@ fields are unchanged, and the result remains `Tainted<Value>`. Run the complete
 success/refusal/release trail with
 `cargo run --example governed_transfer --features manifest`.
 
-## 🎛️ Let an untrusted choice pick from a menu — no code, no release {#let-an-untrusted-choice-pick-from-a-menu-no-code-no-release}
+## Let an untrusted choice pick from a menu — no code, no release {#let-an-untrusted-choice-pick-from-a-menu-no-code-no-release}
 
 When every acceptable value is known at review time, no release is needed at
 all: enumerate them, and an untrusted influence may choose *among* them and
@@ -946,7 +954,7 @@ instead (`allowed_sources: ["tool://agent/validate.recipient"]`) and let that
 specialist canonicalise, check, and `release` with evidence: the manifest
 declares the bounds, code makes the judgment.
 
-## 🔔 Wire durable A2A push {#wire-durable-a2a-push}
+## Wire durable A2A push {#wire-durable-a2a-push}
 
 Push is a deployment capability, not merely a Cargo feature. Supply the same
 tenant-scoped durable store used by the runtime and a transport with an explicit
@@ -997,7 +1005,7 @@ read them with `PushStore::parked` and re-arm with `PushStore::unpark`.
 
 ---
 
-## 📦 Keep large bytes out of the chain {#keep-large-bytes-out-of-the-chain}
+## Keep large bytes out of the chain {#keep-large-bytes-out-of-the-chain}
 
 The journal refuses a record over 1 MiB, because an append-only hash chain can
 never take it back. Bytes that big go in a content-addressed store, and the
@@ -1087,7 +1095,7 @@ fits, so keep identifiers out of records deliberately.
 
 ---
 
-## 📌 Pin a version so nobody can swap it {#pin-a-version-so-nobody-can-swap-it}
+## Pin a version so nobody can swap it {#pin-a-version-so-nobody-can-swap-it}
 
 ```rust
 use agentplane::manifest::{MemoryRegistry, Registry};
@@ -1141,7 +1149,7 @@ remote one.
 
 ---
 
-## 🗂️ Keep the inventory where the agents are {#keep-the-inventory-where-the-agents-are}
+## Keep the inventory where the agents are {#keep-the-inventory-where-the-agents-are}
 
 `MemoryRegistry` proves the rules and dies with the process. *Which agents
 does this organisation run* — the first question a governance function asks —
@@ -1175,7 +1183,7 @@ Registries are **tenant-scoped**, like every other table: `metadata.name` is
 whatever an author typed, so two tenants choosing one name is ordinary rather
 than exotic.
 
-## 🏷️ Put the registry entry in the manifest {#put-the-registry-entry-in-the-manifest}
+## Put the registry entry in the manifest {#put-the-registry-entry-in-the-manifest}
 
 A governance catalogue wants business owner, technical owner, risk class and a
 ticket. A document closed by `deny_unknown_fields` cannot hold them as fields,
@@ -1220,7 +1228,7 @@ per agent — in a room, "one of them has an owner" is not the rule anybody mean
 The runtime still reads nothing: the keys stay your vocabulary and the
 enforcement is a job you run, which is the division `--policy` already draws.
 
-## 🧯 Build a plane from a manifest you did not write {#build-a-plane-from-a-manifest-you-did-not-write}
+## Build a plane from a manifest you did not write {#build-a-plane-from-a-manifest-you-did-not-write}
 
 `build()` panics on a wiring mistake, and for a binary wiring its own skills that
 is right: every refusal is a bug in code the author is looking at, and
@@ -1256,7 +1264,7 @@ capability nothing provides, two agents claiming one capability, two skills
 sharing a name, a catalogue laxer than a reviewed grant, a declarative agent
 naming an unregistered provider, or a plane whose store serves another tenant.
 
-## 📚 Embed a directory of manifests {#embed-a-directory-of-manifests}
+## Embed a directory of manifests {#embed-a-directory-of-manifests}
 
 One file per agent, embedded in the binary, keyed by what each document declares:
 
@@ -1295,7 +1303,7 @@ rather than on what is in the source a reviewer reads.
 
 ---
 
-## ✨ Use Google Gemini {#use-google-gemini}
+## Use Google Gemini {#use-google-gemini}
 
 ```rust
 let gemini = Gemini::from_env()?                      // GEMINI_API_KEY, or GOOGLE_API_KEY
@@ -1397,7 +1405,7 @@ The driver preserves part order. The grant supplies the bytes for
 Raw inline data URLs also pass through, but putting bytes directly into a
 prompt can include them in recorded request data.
 
-## 🔁 Act on an at-least-once message exactly once {#act-on-an-at-least-once-message-exactly-once}
+## Act on an at-least-once message exactly once {#act-on-an-at-least-once-message-exactly-once}
 
 ```rust
 match rt
@@ -1467,7 +1475,7 @@ default: other runtimes bound this window automatically (Restate expires a key a
 day after completion, Temporal's is its namespace retention), and both are making
 the same trade in the direction that can surprise you.
 
-## ⏸️ Wait for a reply that may arrive first {#wait-for-a-reply-that-may-arrive-first}
+## Wait for a reply that may arrive first {#wait-for-a-reply-that-may-arrive-first}
 
 ```rust
 let ack = cx.await_event(
@@ -1499,7 +1507,7 @@ your authenticator returned for the caller (a CloudEvent's own `source`
 attribute is not it), and one passed to `Runtime::deliver` in process carries
 the source its caller built it with.
 
-## 👤 Require a human, with four eyes {#require-a-human-with-four-eyes}
+## Require a human, with four eyes {#require-a-human-with-four-eyes}
 
 ```rust
 let decision = cx.task(
@@ -1524,7 +1532,7 @@ From a terminal, `agentplane tasks --store …` lists the worklist (`--role` to
 see it as a reviewer holding that role does, `--show <task>` for one task whole)
 and `agentplane decide <task> approve|reject --reason … --actor …` answers it.
 
-## ❓ Ask a person a question {#ask-a-person-a-question}
+## Ask a person a question {#ask-a-person-a-question}
 
 When the answer is a choice rather than a permission, ask a question:
 
@@ -1546,7 +1554,7 @@ was shown. The answer arrives labelled trusted with provenance
 with `agentplane decide <task> answer --answer EUR --reason … --actor …`, or
 over the API with `{"answer": "EUR"}` in place of `"approved"`.
 
-## 🔍 Show a reviewer the consequences, not the instruction {#show-a-reviewer-the-consequences-not-the-instruction}
+## Show a reviewer the consequences, not the instruction {#show-a-reviewer-the-consequences-not-the-instruction}
 
 `requires_approval: true` shows the exact call — which for
 `transfer(to: "GB-4471", amount: 12000)` is the whole change. It stops being so
@@ -1599,7 +1607,7 @@ does not grant (a call with no declared safety, ceiling or field rules).
 Refusing the call because its preview was unavailable would turn a read-only
 convenience into a second thing that can stop a payment.
 
-## 🔔 Tell a desk without stopping the run {#tell-a-desk-without-stopping-the-run}
+## Tell a desk without stopping the run {#tell-a-desk-without-stopping-the-run}
 
 `cx.task` asks and blocks, which is right when the answer decides what happens
 next and wrong when nothing does. An agent that has *finished*, whose finding a
@@ -1641,7 +1649,7 @@ reviewer *is* is the review.
 block that performs nothing while reading in review as a human control, and it is
 refused at parse.
 
-## 😴 Sleep for five working days {#sleep-for-five-working-days}
+## Sleep for five working days {#sleep-for-five-working-days}
 
 ```rust
 let at = cx.deadline("klaerung", &DeadlineSpec::new("working-days", json!({"n": 5})), None).await?;
@@ -1659,7 +1667,7 @@ is journaled, so it is the fact forever.
 Domain knowledge lives in your `Calendar` implementation. The engine does not
 know what a working day is.
 
-## ↩️ Undo work when a later step fails {#undo-work-when-a-later-step-fails}
+## Undo work when a later step fails {#undo-work-when-a-later-step-fails}
 
 ```rust
 // Declare what a step's place in the unwind is.
@@ -1689,7 +1697,7 @@ replay makes zero calls:
 cargo run --example saga_checkout
 ```
 
-## 🧬 Undo work when a *call* fails, not a whole step {#undo-work-when-a-call-fails-not-a-whole-step}
+## Undo work when a *call* fails, not a whole step {#undo-work-when-a-call-fails-not-a-whole-step}
 
 A step-level compensation is handed the step's **output**, and a step that failed
 does not have one. So a step that reserved inventory, authorised a card and then
@@ -1748,7 +1756,7 @@ suspension inside an open group leaves the group open: a raised ceiling or a
 lifted halt continues the step where it stopped. A cancel of such a run takes
 the group back and unwinds, and starts no new work on the way.
 
-## 🧱 Commit a member *with* the journal {#commit-a-member-with-the-journal}
+## Commit a member *with* the journal {#commit-a-member-with-the-journal}
 
 If the table lives in the same Postgres as the journal, do not compensate — be
 atomic:
@@ -1790,7 +1798,7 @@ notion of a foreign table, so it lends no transaction and the member is refused
 at registration. That is a capability being absent, and it is refused where
 refusing costs nothing rather than after the eager members have run.
 
-## 🤝 Consult another agent, from a file {#consult-another-agent-from-a-file}
+## Consult another agent, from a file {#consult-another-agent-from-a-file}
 
 A grant spelled `tool://agent/<capability>` offers another agent's capability
 to a tool-calling model — so a multi-agent room needs no Rust at all:
@@ -1853,7 +1861,7 @@ sees the capability and the arguments before any specialist runs, and beside
 them what the specialist's own declaration lets it do; the approval covers that
 revision ([security](@/docs/security.md)).
 
-## 🌐 Call another *plane's* agent, from a file or a skill {#call-another-plane-s-agent-from-a-file-or-a-skill}
+## Call another *plane's* agent, from a file or a skill {#call-another-plane-s-agent-from-a-file-or-a-skill}
 
 A peer is a server name a grant can carry. Register it on the plane — where
 it is, what it is granted, which credential reaches it — and a manifest grants
@@ -1885,19 +1893,18 @@ agentplane run desk.yaml --input '{"invoice": "INV-9"}' \
   --peer reviewer=https://reviewer.example/a2a --acting-as alice
 ```
 
-`--peer` wires the A2A client for that name (needs `--features cli,a2a`, or
-the `:full` image); the registry scope is exactly the capabilities the
-manifests grant under `tool://reviewer/…`, the registration is read-only when
-every such grant says `mutates: false`, its ceiling is the highest
-`max_sensitivity` among them (`PeerGrant::from_grants`), and the bearer token comes from the
-environment, never the command line. **`--acting-as` is required beside it**:
-a peer call is made on somebody's behalf, so the run's chain is rooted at that
-subject and scoped to what the file declares — the capabilities it provides and
-the ones it grants under a peer's name — and the peer receives that chain plus
-one link naming it. `--peer` without it does not parse, rather than letting the
-model be offered a peer every call to which is refused. In Rust the same wiring is one
-builder call, and a coded skill reaches the peer through the plane rather
-than through a client it carries:
+`--peer` wires the A2A client for that name and needs `--features cli,a2a` or
+the `:full` image. `PeerGrant::from_grants` derives the registration from the
+manifests' grants under `tool://reviewer/…`: exactly those capabilities,
+read-only when every one says `mutates: false`, with the highest
+`max_sensitivity` among them as its ceiling. The bearer token comes from the
+environment, never the command line.
+
+**`--acting-as` is required beside it**, because a peer call is made on
+somebody's behalf. The run's chain is rooted at that subject and scoped to what
+the file declares, and the peer receives it plus one link naming the peer. In
+Rust the same wiring is one builder call, and a coded skill reaches the peer
+through the plane:
 
 ```rust
 let registry = PeerRegistry::new().allow(
@@ -1917,20 +1924,21 @@ let rt = Runtime::builder(store)
 let verdict = cx.call_peer(&PeerId::new("reviewer"), "audit.check", &input).await?;
 ```
 
-What governs the hop is the point. It is checked against **the run's chain plus
-one link** naming the peer — the caller's chain on a served plane,
-`cx.acting_as()` — so a chain with no room for another hop refuses at the desk.
-The peer receives the credential, not the chain, and its own authenticator
-decides what it acts under. The grant governs the hop as it governs a tool: its
-`protected_fields` and `max_sensitivity` are checked at the sink — under the
-registration's own ceiling, which a grant cannot widen and which starts at
-`public` for `PeerGrant::new` —
-`mutates: true` puts the whole-value taint gate in front of it,
-`requires_approval` puts a person in front of it. The answer comes back untrusted, labelled
-`tool://reviewer/audit.check`, so a source rule downstream can name this
-peer's word and nobody else's. And it is an effect — journaled, metered,
-counted against `max_delegation_depth`, read back on strict replay without
-a request leaving.
+Three things govern the hop:
+
+- **The chain.** The call is checked against the run's chain plus one link
+  naming the peer (`cx.acting_as()`), so a chain with no room for another hop
+  refuses here. The peer receives the credential, not the chain, and its own
+  authenticator decides what it acts under.
+- **The grant**, as for a tool. `protected_fields` and `max_sensitivity` are
+  checked at the sink, under the registration's own ceiling, which a grant
+  cannot widen and which starts at `public` for `PeerGrant::new`.
+  `mutates: true` adds the whole-value taint gate and `requires_approval` adds a
+  person.
+- **The journal.** The call is an effect: metered, counted against
+  `max_delegation_depth`, and read back on strict replay without a request. Its
+  answer is untrusted and labelled `tool://reviewer/audit.check`, so a source
+  rule can name this peer's word and nobody else's.
 
 Three things are refused at build rather than on every run: a peer name that
 is also a wired tool server (a grant would mean two things), a manifest grant
@@ -1945,7 +1953,7 @@ a loopback port and a desk that consults it with a credential naming the run's
 owner, so the reviewer acts for Alice through the desk — then a strict replay
 of the desk's run that the reviewer never hears about.
 
-## 🗺️ Plan once, then execute without the model {#plan-once-then-execute-without-the-model}
+## Plan once, then execute without the model {#plan-once-then-execute-without-the-model}
 
 When the task's shape is known up front and the data the tools return is
 hostile, `kind: planned` beats the loop: one privileged call fixes the steps
@@ -1966,25 +1974,24 @@ references are resolved by the runtime, labels intact, and `args` is JSON *text*
 because constrained decoding has no free-form object. A `parse` step hands a
 prior output to the quarantined model under a bounded schema.
 
-Freezing control flow is half the defence; the grant carries the other half.
-Because a reference arrives at the sink with the provenance of the value it
-names, a rule like *the recipient must be what the CRM returned* is genuinely
-enforceable — declare the mailer `mutates: true` with
-`protected_fields: [{ path: /to, allowed_sources: ["tool://crm/lookup"] }]`,
-and a recipient the planner writes as a literal is refused at the sink: a
-model completion is not among the allowed sources, however well-shaped the
-string. Run
-`cargo run --example planned_run --features redb,fake-model,manifest` to watch
-both: a prompt injection arrive in a tool output and find no reader, and a
-planner-invented recipient stop at the field rule. `just camel-live` runs the
-same shape against two real `OpenAI` models and asserts, at the wire, that the
-injection was in the quarantined prompt and in no other.
+Freezing control flow is half the defence; the grant carries the other half. A
+reference arrives at the sink with the provenance of the value it names, so *the
+recipient must be what the CRM returned* is enforceable: declare the mailer
+`mutates: true` with
+`protected_fields: [{ path: /to, allowed_sources: ["tool://crm/lookup"] }]`. A
+recipient the planner writes as a literal is refused, because a model completion
+is not among the allowed sources.
+
+Run `cargo run --example planned_run --features redb,fake-model,manifest` to
+watch both: an injection in a tool output that finds no reader, and an invented
+recipient that stops at the field rule. `just camel-live` runs the same shape
+against two real `OpenAI` models.
 
 **The trap:** planning over untrusted input. It is refused outright — the
 planner reads the input to write the plan, so hand hostile content to a tool
 or a `parse` step instead, or use `tool-calling`.
 
-## 🧱 Where are the built-in tools? {#where-are-the-built-in-tools}
+## Where are the built-in tools? {#where-are-the-built-in-tools}
 
 There are none.
 
@@ -2011,7 +2018,7 @@ What you get instead: `execution.kind` is the built-in *behaviour* —
 the part that runs outside the journal — and a typed `Tool` is about fifteen
 lines.
 
-## 🛠️ Call a tool from a skill you wrote {#call-a-tool-from-a-skill-you-wrote}
+## Call a tool from a skill you wrote {#call-a-tool-from-a-skill-you-wrote}
 
 Use `cx.call_tool`. It dispatches over the **plane's own** catalogue — the one
 `try_build` already checked against every agent's declaration:
@@ -2039,7 +2046,7 @@ for a test — derive it with `ToolCatalog::from_manifest(&m)`, which reads the
 reach off the declaration instead of restating it. See
 `examples/governed_transfer.rs`.
 
-## 🔁 Drive a tool loop from a skill you wrote {#drive-a-tool-loop-from-a-skill-you-wrote}
+## Drive a tool loop from a skill you wrote {#drive-a-tool-loop-from-a-skill-you-wrote}
 
 Build the prompt once, offer each tool by the catalogue entry it stands for,
 keep a `Transcript`, and hand it to every turn:
@@ -2093,7 +2100,7 @@ whole prompt taints it, and the next turn is refused for untrusted data in
 `examples/coded_tool_loop.rs` runs a three-turn loop, including an
 argument-less mutating tool granted by its one call.
 
-## 📺 Show progress once across a resume {#show-progress-once-across-a-resume}
+## Show progress once across a resume {#show-progress-once-across-a-resume}
 
 A resumed run — after a decision, an awaited event or a crash — runs the skill
 again from the top, and every call it already made answers from the journal.
@@ -2115,7 +2122,11 @@ other is a call the record does not have, and the resume is refused at it. To
 follow a run from outside, read its records instead:
 [Follow a run as it happens](#follow-a-run-as-it-happens).
 
-## 💬 Hold a conversation in one run {#hold-a-conversation-in-one-run}
+## Hold a conversation in one run {#hold-a-conversation-in-one-run}
+
+**A question-and-answer agent needs no code:** declare
+[`spec.conversation`](@/docs/chat.md). Write the loop yourself when it waits for
+several kinds of event or edits its transcript.
 
 A conversation is one run: each message a person sends is an event the run
 waits for, and the transcript carries everything said so far.
@@ -2156,7 +2167,7 @@ instruction keeps its own trusted label while the conversation raises the
 rest. A person's turn after a schema answer is refused, since a forced schema
 call leaves no history to follow; ask for structured output on a separate call.
 
-## 🗜️ Keep a long conversation inside the window {#keep-a-long-conversation-inside-the-window}
+## Keep a long conversation inside the window {#keep-a-long-conversation-inside-the-window}
 
 Ask the provider to compact once input reaches a size:
 
@@ -2191,7 +2202,7 @@ everything a call is billed, and a compacting call is billed for the
 compaction pass and the answer together, so leave room above the trigger for
 both; a role's trigger at or above its bound is refused at validation.
 
-## 🧾 Tell an exhausted account from a bad request {#tell-an-exhausted-account-from-a-bad-request}
+## Tell an exhausted account from a bad request {#tell-an-exhausted-account-from-a-bad-request}
 
 A failed run names the effect it ended on, read from its journal:
 
@@ -2228,7 +2239,7 @@ signed in, a broken profile. The remedy is the person's (`aws login`,
 `aws sso login`). A credential failure a retry can fix — an STS outage, an
 unreachable metadata service — is retried.
 
-## 🔌 Call tools on an MCP server you already run {#call-tools-on-an-mcp-server-you-already-run}
+## Call tools on an MCP server you already run {#call-tools-on-an-mcp-server-you-already-run}
 
 The tool tier is not "your tools, MCP-shaped". `tools::McpClient` is a real MCP
 client: point it at a running server and its tools become callable under the
@@ -2339,14 +2350,48 @@ If discovery fails or the level changes to `act-with-approval`, startup stops
 even when all hints stay the same. Review the change before updating the pin.
 Set `mutates` and `requires_approval` independently. The server cannot set either.
 
-In Rust, `McpClient::discover()` returns `found.authority_level` alongside
+To compare before a deploy, run the same check on its own:
+
+```sh
+agentplane mcp check desk.yaml --mcp tickets=https://tickets.internal/mcp --json
+```
+
+It connects, lists the tools and calls none. For each grant on `tickets` it
+reports the authority level, description and arguments as `verified`,
+`mismatch`, `unpinned` or `unknown`. A field the grant does not state is
+`unpinned`, which is not a finding and not a verification. The report holds
+your own references and fixed codes, never text the server sent.
+
+| Exit | Meaning |
+|---|---|
+| `0` | A complete listing matches everything the grants pin. |
+| `1` | Something differs, or the listing is incomplete. `verdict` says which. |
+| `2` | No grant names that server, or a flag is refused. |
+
+A listing is complete or it is an error: `connection-failed`,
+`listing-failed`, `listing-timed-out`, `repeated-cursor`, `too-many-pages` (64)
+and `too-many-tools` (4096) all make the verdict `incomplete`.
+
+In Rust, the build refuses a pinned grant until it holds the server's listing:
+
+```rust
+let listing = client.discover().await?;
+let runtime = Runtime::builder(store)
+    .agent(Agent::new(&manifest))
+    .tool_server("tickets", Arc::new(client))
+    .tool_listing("tickets", listing)
+    .try_build()?;
+```
+
+`tools::review::ServerReview::of` returns the report `mcp check` prints.
+`McpClient::discover()` returns `found.authority_level` alongside
 `found.advertised`. Missing or non-string levels yield `None`.
 `ToolGrant::drafted_from(&found)` copies a present level for review and defaults
 to a mutating tool. Check `found.drift(&grant)` for `Drift::Authority` before
 wiring a client. Without a grant file, compare `found.digest` with the reviewed
 digest. It also covers the name, description, input schema and hints.
 
-## 🧾 When the two parties really do differ {#when-the-two-parties-really-do-differ}
+## When the two parties really do differ {#when-the-two-parties-really-do-differ}
 
 `.toolbox(..)` covers the common case, where the tools a binary implements are
 the tools its agents declare. The two-party split is still there when it is
@@ -2373,7 +2418,7 @@ replace the other's grants and nothing would say which won.
 one of two: the manifest is inside the agent's digest, the catalogue is the
 deployment's. A tool absent from *either* is not callable.
 
-## ⚖️ Turn on a policy engine {#turn-on-a-policy-engine}
+## Turn on a policy engine {#turn-on-a-policy-engine}
 
 The policy text is in [security](@/docs/security.md); this is the wiring.
 
@@ -2401,22 +2446,20 @@ Three things bite:
   clean `Deny`. That is reported as *malformed* rather than as a refusal —
   `policy_error=true` in the `tracing` event — because "the rules say no" and
   "the rules are broken and nobody noticed" call for opposite responses.
-- **The runtime's gates see no caller roles.** `run:admit` and `effect:perform`
-  are asked by the runtime, which has a plan and a delegation chain, not an HTTP
-  request. `context.roles` exists on the `api:*` and `a2a:*` actions only; to key
-  the runtime's gates on who asked, give the caller a delegation chain — a
-  `scope` on its token-file entry, or `Caller::acting_as` from your own
-  `Authenticator` — and its `owner`/`subject`/`scope` are merged into those
-  requests for every run that caller starts. A caller whose credential carries
-  no chain acts under **none**: the plane's own `RuntimeBuilder::acting_as` is
-  for the runs its embedder starts, and is never lent to a served caller. It is
-  still the caller's **ceiling** — a chainless caller asking for a skill outside
-  the plane's chain is declined, and its commissions count depth from the
-  plane's — without anything of it reaching the policy context or the journal.
-  A surface that serves strangers therefore also probes the runtime's gates in
-  the no-chain shape at startup, and refuses a rule set that cannot evaluate it.
+- **The runtime's gates see no caller roles.** `context.roles` exists on the
+  `api:*`, `a2a:*`, `agui:*` and `mcp:*` actions only. `run:admit` and `effect:perform`
+  are asked by the runtime, which has a plan and a delegation chain and no HTTP
+  request. To key them on who asked, give the caller a chain — a `scope` on its
+  token-file entry, or `Caller::acting_as` from your own `Authenticator` — and
+  its `owner`, `subject` and `scope` join those requests for every run it starts.
+- **A caller without a chain acts under none.** The plane's own
+  `RuntimeBuilder::acting_as` is for the runs its embedder starts and is never
+  lent to a served caller. It still bounds that caller: a skill outside the
+  plane's chain is declined, and commissions count depth from it. A surface that
+  serves strangers probes the runtime's gates in the no-chain shape at startup
+  and refuses a rule set that cannot evaluate it.
 
-## 📡 Host an agent as an A2A peer {#host-an-agent-as-an-a2a-peer}
+## Host an agent as an A2A peer {#host-an-agent-as-an-a2a-peer}
 
 ```sh
 agentplane serve examples/served.yaml \
@@ -2465,7 +2508,7 @@ message after the instant is refused with the expiry named. Leave both out and
 the caller has no chain: its runs act under none, bounded by whatever chain the
 plane was built with — which for `serve` is none.
 
-## 🛑 Stop an instance without turning it into a crash {#stop-an-instance-without-turning-it-into-a-crash}
+## Stop an instance without turning it into a crash {#stop-an-instance-without-turning-it-into-a-crash}
 
 `agentplane serve` does this for you on `SIGTERM` — the recipe is for an embedder
 serving the plane from their own process.
@@ -2513,7 +2556,7 @@ subscriptions. A stream is a long poll over the journal, so one watching a run
 that has not concluded would keep its connection — and your graceful shutdown —
 open for as long as that run lasts.
 
-## 👀 Follow a run as it happens {#follow-a-run-as-it-happens}
+## Follow a run as it happens {#follow-a-run-as-it-happens}
 
 A view that shows a run's progress reads the journal; the store says when to
 look again:
@@ -2544,7 +2587,7 @@ commits, and the first follower in a process opens one listening connection.
 sent meanwhile, and a store that cannot raise a hint answers `None`. The poll is
 what turns either into a delay instead of a stall.
 
-## 📡 Follow every run, from one cursor {#follow-every-run-from-one-cursor}
+## Follow every run, from one cursor {#follow-every-run-from-one-cursor}
 
 A host that reacts to what any run does — a task opened, a run sealed —
 reads the store's feed instead of polling each run:
@@ -2577,7 +2620,7 @@ commit order. On `PostgreSQL` a position alone is not, so the feed serves only
 transactions older than every one still running: nothing can later appear
 behind your cursor, and a transaction left open holds the feed until it ends.
 
-## 🔭 Read a running project from another process {#read-a-running-project-from-another-process}
+## Read a running project from another process {#read-a-running-project-from-another-process}
 
 A redb file has one writing process. To let a second process of your own — a
 dashboard, a report — read it while the first works, the writer opens it
@@ -2612,7 +2655,7 @@ is refused as `StoreError::NeedsRepair` until a writer has opened the file
 once. Nothing is lost. Never recreate the file for this; `StoreError::Unreadable`
 is the error for a file that is damaged or another build's.
 
-## 📤 Emit an event per run, without an outbox table {#emit-an-event-per-run-without-an-outbox-table}
+## Emit an event per run, without an outbox table {#emit-an-event-per-run-without-an-outbox-table}
 
 A2A push is **caller-shaped**: the URL comes from whoever created the task, which
 is why three controls sit around it. The shape a service wants beside it is the
@@ -2691,7 +2734,7 @@ because operator destinations are exempt from the URL controls precisely on the
 grounds that there is no caller involved, and the A2A push methods neither
 list, read nor delete an `operator:` registration.
 
-## ✍️ Sign the body a destination receives {#sign-the-body-a-destination-receives}
+## Sign the body a destination receives {#sign-the-body-a-destination-receives}
 
 A bearer header proves the *sender* held a token — a claim about the connection,
 not about the bytes — and that token transits every hop between here and the
@@ -2747,7 +2790,7 @@ reaches either. The rotation half pairs the same way: `also_signed_with`
 panics, `try_also_signed_with` reports — including a rotation secret configured
 with no primary, which is refused as the wiring mistake it is.
 
-## 🔎 Verify a webhook you receive {#verify-a-webhook-you-receive}
+## Verify a webhook you receive {#verify-a-webhook-you-receive}
 
 ```rust
 let verifier = WebhookVerifier::new(&Secret::new(std::env::var("BUS_SIGNING_KEY")?))?;
@@ -2791,7 +2834,7 @@ process the body anyway. They are told apart because an operator needs to know
 which is happening: a drifting clock and a replayed capture both present as
 `Stale`.
 
-## 🔐 Restrict where the plane may connect {#restrict-where-the-plane-may-connect}
+## Restrict where the plane may connect {#restrict-where-the-plane-may-connect}
 
 ```rust
 let egress = Egress::new().allow("api.anthropic.com");
@@ -2850,7 +2893,7 @@ a control that fails open when an implementer forgets — the same reason
 carry the call: one answer for a whole router would have to be the union of its
 routes, and a union is the wildcard this allowlist refuses to have.
 
-## ⚖️ Judge a high-stakes step more than once {#judge-a-high-stakes-step-more-than-once}
+## Judge a high-stakes step more than once {#judge-a-high-stakes-step-more-than-once}
 
 A panel is a subgraph: judges over the subject, an aggregator over the judges.
 
@@ -2887,7 +2930,7 @@ must be *distinct*, and a repeated lens is refused at construction.
 that could not agree is the strongest signal a person should look, and resolving
 it silently converts *we do not know* into *approved*.
 
-## 🧪 Test a skill without a model {#test-a-skill-without-a-model}
+## Test a skill without a model {#test-a-skill-without-a-model}
 
 ```rust
 use agentplane::testkit::FakeProvider;
@@ -2917,7 +2960,7 @@ It refuses to answer as a real provider (`fake/gpt-5`, not
 effect key and a fake cassette that reads as a real one corrupts the corpus later
 changes are measured against.
 
-## 💥 Test what a crash does {#test-what-a-crash-does}
+## Test what a crash does {#test-what-a-crash-does}
 
 ```rust
 use agentplane::testkit::{Fault, Faulty, Schedule};
@@ -2949,7 +2992,7 @@ while the caller was told it failed. History is then *ahead* of what the process
 believes it wrote, and blindly retrying the append is how a chain acquires two
 records claiming one position.
 
-## 🗄️ Bring your own store {#bring-your-own-store}
+## Bring your own store {#bring-your-own-store}
 
 Implement `JournalStore`, then run the contract against it:
 
@@ -2970,7 +3013,7 @@ while writing it, so the invariant they misread is by construction the one with
 no test. The battery states the contract once and runs against every backend,
 including a racing check no sequential test can replace.
 
-## 💳 Bound what one authorization is good for {#bound-what-one-authorization-is-good-for}
+## Bound what one authorization is good for {#bound-what-one-authorization-is-good-for}
 
 Three ceilings exist and they answer different questions. A `Budget` bounds
 **one run**. A `TenantQuota` bounds **one tenant over a billing period**. Neither
@@ -3068,7 +3111,7 @@ impossible.
 
 ---
 
-## ✅ Approve a kind of call in advance {#approve-a-kind-of-call-in-advance}
+## Approve a kind of call in advance {#approve-a-kind-of-call-in-advance}
 
 A grant with `requires_approval` asks a person before every call. When the
 hundredth call has the same shape as the first, a reviewer approving it by
@@ -3113,7 +3156,7 @@ last draw, goes to a person.
 nothing else. The grant's field rules, policy and egress still judge the call at
 dispatch, so a rule cannot release an argument the grant refuses.
 
-## 🧠 Give an agent a memory {#give-an-agent-a-memory}
+## Give an agent a memory {#give-an-agent-a-memory}
 
 ```rust
 let store = Arc::new(RedbStore::open("plane.redb")?);
@@ -3315,17 +3358,12 @@ BedrockEmbedder::from_env("eu-central-1", "amazon.titan-embed-text-v2:0",
                           EmbeddingDialect::Titan).await?
 ```
 
-`revision()` names the model **and** the width, because both change the floats:
-a 1536-wide vector and a 512-wide one from the same model rank against different
-geometry, and the effect key is what stops a replay reading one as the other.
-`BedrockEmbedder` puts the **region** in it too, because a Bedrock model id names
-a model rather than a deployment: the same id in two regions is two services, and
-a vector from one has no standing in an index built from the other. The region is
-read from the client rather than passed beside it — it decides which index a
-vector belongs to, so a copy that could disagree with the service the vectors
-actually came from would be the copy the revision attests. It embeds one
-text per call on purpose — one effect is one observation, and a batching driver
-would have to decide how a partial failure maps onto several effect keys.
+`revision()` names the model **and** the width, because both change the floats,
+and the effect key is what stops a replay reading one as the other.
+`BedrockEmbedder` adds the **region**, read from the client: one Bedrock model id
+in two regions is two services, and a vector from one has no standing in an
+index built from the other. It embeds one text per call, so one effect is one
+observation and no batch can fail halfway across several effect keys.
 
 A reply that cannot be honestly read is **refused**, not repaired, and the two
 that look harmless are the reason. A component no `f32` can hold — `1e39` is an
@@ -3503,7 +3541,7 @@ that. If summaries were made from the memory, see the next recipe — erasure ha
 to reach them too. A forgotten id remains reserved forever; generate a new id
 for new content rather than recycling an old journal identity.
 
-## ☁️ Use Amazon Bedrock Converse {#use-amazon-bedrock-converse}
+## Use Amazon Bedrock Converse {#use-amazon-bedrock-converse}
 
 Enable the separate `bedrock` feature, then load AWS's standard credential
 chain and an explicit region:
@@ -3555,23 +3593,24 @@ request into the nearest one is a substitution nothing downstream could see.
 Nova models are Bedrock models, so there is no separate Nova driver to reach
 for.
 
-## 🌊 Stream a model call, and stop it {#stream-a-model-call-and-stop-it}
+## Stream a model call, and stop it {#stream-a-model-call-and-stop-it}
 
-Attach an `Arc<dyn ModelStreamObserver>` with
-`ModelCall::streaming_to(observer)` to expose live visible text while retaining
-one canonical journaled completion. Add `.with_reasoning_summary()` to show the
-model's account of its reasoning beside it: `ReasoningDelta` events live, and
-`Completion::reasoning` once the call ends. `model::turns(&history)` reads every
-answered call back from a run's records, for the same view after the fact.
-Events are labelled untrusted at the call's
-output sensitivity; opaque reasoning is never emitted and strict replay emits
-nothing live. Observers should enqueue quickly and enforce network backpressure
-outside the provider callback. To follow every model call a plane makes —
-declarative agents build their own — register a `RunStreamObserver` with
-`RuntimeBuilder::observe_model_streams`: it receives the same events with the
-run each belongs to, and a call carrying its own observer keeps it. Every
-attempt opens with `ModelStreamEvent::Started`; text before it belongs to an
-earlier call or to an attempt being retried, so a view clears it there.
+`ModelCall::streaming_to(observer)` with an `Arc<dyn ModelStreamObserver>` shows
+text while it is written; the journal still holds one finished completion.
+
+- `.with_reasoning_summary()` adds the model's account of its reasoning, as
+  `ReasoningDelta` events and as `Completion::reasoning` once the call ends.
+  Opaque reasoning is never emitted.
+- `RuntimeBuilder::observe_model_streams` takes a `RunStreamObserver`, which
+  follows every call that writes a run's answer and names the run. A plan, a
+  quarantined extraction, a compaction and memory formation are not forwarded. A
+  call carrying its own observer keeps it.
+- Every attempt opens with `ModelStreamEvent::Started`. Text before it belongs
+  to an earlier call or a retried attempt, so a view clears it there.
+- Events are labelled untrusted at the call's output sensitivity. Strict replay
+  emits none. Enqueue quickly and apply network backpressure outside the
+  callback.
+- `model::turns(&history)` reads every answered call back from a run's records.
 
 The split is worth stating, because getting it backwards produces either a
 useless log or an unreplayable run. **The completion is the truth** — one
@@ -3625,7 +3664,7 @@ thinking/signature blocks, and `Transcript::asked` keeps it for the next turn,
 so a coded loop that continues with `ModelCall::continuing(&transcript)` passes
 it through without handling it.
 
-## 🗜️ Compact a memory without laundering it {#compact-a-memory-without-laundering-it}
+## Compact a memory without laundering it {#compact-a-memory-without-laundering-it}
 
 Summarising is itself a memory write, so it goes through the effect protocol
 rather than around it:
@@ -3668,7 +3707,7 @@ it; `derivatives(id)` shows you what that would remove before you commit to it.
 Correction retains that lineage, so a later erasure can still find summaries
 even though the source content has already gone.
 
-## 🏢 Serve several tenants from one process {#serve-several-tenants-from-one-process}
+## Serve several tenants from one process {#serve-several-tenants-from-one-process}
 
 One plane per tenant, all over one database. Each store handle is scoped, and the
 plane is built with the tenant that handle serves:
@@ -3729,7 +3768,7 @@ tenant has no plane is refused rather than served by a default.
 moment a second instance starts — and it fails open, so nothing tells you. The
 accounting belongs in the store, which is why `quota` takes one.
 
-## 🗝️ Erase a customer's data everywhere {#erase-a-customer-s-data-everywhere}
+## Erase a customer's data everywhere {#erase-a-customer-s-data-everywhere}
 
 Deleting from the live store leaves every backup. Seal instead: one key ring on
 the builder seals the journal, the case store, the worklist, the event buffer
@@ -3767,7 +3806,7 @@ matches it, so an unclaimed one belongs to no case at all. Check
 [erasure and keys](@/docs/erasure.md#what-lands-where-and-what-can-be-erased)
 row by row before deciding what may enter a run.
 
-## 🔎 Audit a store you do not trust {#audit-a-store-you-do-not-trust}
+## Audit a store you do not trust {#audit-a-store-you-do-not-trust}
 
 ```rust
 let anchors = [

@@ -115,9 +115,6 @@ pub(crate) struct CaseContext {
     pub cases: Arc<dyn CaseStore>,
     /// Only human tasks need this.
     pub tasks: Option<Arc<dyn TaskStore>>,
-    /// Only durable waits need this. Correlation, state, and obligations work
-    /// without it, so a runtime that never waits is not made to configure one.
-    pub events: Option<Arc<dyn EventStore>>,
     pub calendar: Arc<dyn Calendar>,
     pub case_id: CaseId,
     /// The case's business keys as recorded at binding.
@@ -201,23 +198,12 @@ enum Replayed<T> {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// Re-execution from history. Effects are read back, never performed.
-    ///
-    /// When the cursor runs out, execution continues live — which is exactly
-    /// how a crashed run resumes mid-flight instead of starting over.
-    ///
-    /// **Resume is for crashes, not for code changes.** It requires the journal
-    /// to be a *prefix* of what the current code does. A journal written by a
-    /// different program is divergence, and the run is quarantined rather than
-    /// continued — which is the desired outcome, not a limitation. Continuing
-    /// would graft new behaviour onto a history that never produced it, and the
-    /// resulting audit trail would be a plausible lie.
-    ///
-    /// To run changed code against recorded inputs, use [`Mode::Strict`] as a
-    /// regression check and start a fresh run for real work.
+    /// Recover an interrupted run. Reuse completed results, resolve incomplete
+    /// calls under their recovery policies and continue live when history ends.
+    /// If the recorded history no longer matches the code, the run is quarantined.
     Resume,
-    /// Verification. Reaching the end of history is itself a failure, because it
-    /// means this build does more than the recorded one did.
+    /// Check a recorded run without dispatching effects. Requesting an effect
+    /// beyond the end of the journal is a divergence.
     Strict,
 }
 
@@ -267,6 +253,9 @@ pub(crate) struct Frame {
     /// it — including a retry backing off past the point where holding a worker
     /// is reasonable.
     pub timers: Option<Arc<dyn TimerStore>>,
+    /// Only durable waits need this, so a runtime that never waits is not made
+    /// to configure one.
+    pub events: Option<Arc<dyn EventStore>>,
     pub blobs: Option<Arc<dyn crate::blob::BlobStore>>,
     pub memories: Option<Arc<dyn crate::memory::MemoryStore>>,
     /// The plane's embedder and index, paired because a query vector is only
@@ -292,6 +281,7 @@ pub(crate) struct Frame {
     #[cfg(feature = "manifest")]
     pub checkers: crate::content::Checkers,
     /// Where the plane forwards live model output, when anything listens.
+    #[cfg(feature = "manifest")]
     pub streams: Option<Arc<dyn super::RunStreamObserver>>,
     /// The plane's rate ceilings and the store that counts them.
     #[cfg(feature = "manifest")]
@@ -309,7 +299,7 @@ pub(crate) struct Frame {
     /// `None` means no policy layer — which is the same behaviour as a
     /// permissive engine, and deliberately the only way to spell it. See
     /// `core::policy` on why there is no `AllowAll`.
-    pub policy: Option<Arc<dyn crate::core::PolicyEngine>>,
+    pub(crate) policy: Option<super::guard::PolicyGuard>,
     /// The chain this run acts under, for the policy context.
     pub identity: Option<crate::core::Delegation>,
     pub subjects: BTreeSet<crate::core::SubjectRef>,
@@ -350,24 +340,18 @@ pub(crate) struct Frame {
 }
 
 /// How often a group name already appears on one step-and-phase's record.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct RecordedGroup {
     pub(crate) opened: usize,
-    pub(crate) settled: usize,
+    /// How each recorded group of the name ended, oldest first.
+    pub(crate) settled: std::collections::VecDeque<crate::core::GroupOutcome>,
 }
+
+/// The attempt number that stands for a dispatch across all its attempts.
+pub(crate) const DISPATCH: u32 = 0;
 
 /// The first attempt of every dispatch; attempts are 1-based.
 const FIRST_ATTEMPT: u32 = 1;
-
-/// A rate counter that could not answer, as the step error it becomes.
-///
-/// Fails **closed**: a ceiling that yields when its store is unreachable is one
-/// an attacker removes by making the store unreachable. Not journaled — nothing
-/// was decided, and a resume asks again.
-#[cfg(feature = "manifest")]
-fn rate_counter_unreachable(error: &crate::quota::QuotaError) -> StepError {
-    StepError::Store(crate::core::StoreError::Backend(error.to_string()))
-}
 
 /// The rate ceilings a plane's declarations state, and where they are counted.
 ///
@@ -399,6 +383,7 @@ pub struct StepCtx<'a> {
     rng: ChaCha8Rng,
     case: Option<CaseContext>,
     timers: Option<Arc<dyn TimerStore>>,
+    events: Option<Arc<dyn EventStore>>,
     blobs: Option<Arc<dyn crate::blob::BlobStore>>,
     memories: Option<Arc<dyn crate::memory::MemoryStore>>,
     semantic: Option<Arc<super::SemanticMemory>>,
@@ -414,6 +399,7 @@ pub struct StepCtx<'a> {
     egress: Option<Arc<crate::core::Egress>>,
     #[cfg(feature = "manifest")]
     checkers: crate::content::Checkers,
+    #[cfg(feature = "manifest")]
     streams: Option<Arc<dyn super::RunStreamObserver>>,
     #[cfg(feature = "manifest")]
     rates: Option<Arc<Rates>>,
@@ -426,7 +412,7 @@ pub struct StepCtx<'a> {
     /// The run's budget. Shared because it spans steps; a step never gets its
     /// own allowance to blow.
     ledger: Arc<Mutex<Ledger>>,
-    policy: Option<Arc<dyn crate::core::PolicyEngine>>,
+    policy: Option<super::guard::PolicyGuard>,
     identity: Option<crate::core::Delegation>,
     /// The run's data-subject references, which its inbound events and case
     /// state reads carry.
@@ -488,11 +474,20 @@ pub struct StepCtx<'a> {
     /// run was cancelled while paused, so the pause that ends this pass
     /// aborts the group instead of leaving it open again.
     pub(crate) abandoning: bool,
+    /// The stop a hop of this step found, live or on the record. The executor
+    /// ends the step with it, whatever the skill did with the error.
+    stopped: Option<crate::journal::Cancellation>,
     /// The first blob this step read whose bytes no longer match their
     /// address. Set by the store [`blobs_scoped`](Self::blobs_scoped) hands
     /// out, and by a recorded media failure; the executor quarantines the run
     /// when it is set, whatever the skill did with the error.
     moved_blob: Arc<std::sync::OnceLock<String>>,
+    /// Why the plane's own stores stopped answering, once one has.
+    ///
+    /// Nothing the agent did, so no verdict on the run may rest on it: the
+    /// step dispatches nothing further, and the executor ends the pass as a
+    /// crash would, whatever the skill did with the error.
+    outage: std::sync::OnceLock<String>,
 }
 
 impl<'a> StepCtx<'a> {
@@ -505,6 +500,7 @@ impl<'a> StepCtx<'a> {
             mode,
             case,
             timers,
+            events,
             blobs,
             memories,
             semantic,
@@ -516,6 +512,7 @@ impl<'a> StepCtx<'a> {
             egress,
             #[cfg(feature = "manifest")]
             checkers,
+            #[cfg(feature = "manifest")]
             streams,
             #[cfg(feature = "manifest")]
             rates,
@@ -549,6 +546,7 @@ impl<'a> StepCtx<'a> {
             rng: seeded_rng(run, step),
             case,
             timers,
+            events,
             blobs,
             memories,
             semantic,
@@ -560,6 +558,7 @@ impl<'a> StepCtx<'a> {
             egress,
             #[cfg(feature = "manifest")]
             checkers,
+            #[cfg(feature = "manifest")]
             streams,
             #[cfg(feature = "manifest")]
             rates,
@@ -581,7 +580,9 @@ impl<'a> StepCtx<'a> {
             signer,
             recorded_groups,
             abandoning: false,
+            stopped: None,
             moved_blob: Arc::default(),
+            outage: std::sync::OnceLock::new(),
             reversing: false,
             open_group: None,
             member_dispatch: false,
@@ -1476,7 +1477,11 @@ impl<'a> StepCtx<'a> {
                 "the plane this run belongs to is gone, so its halts cannot be read".into(),
             ))
         })?;
-        let Some(withdrawal) = plane.withdrawal_against(self.identity.as_ref()).await? else {
+        let Some(withdrawal) = plane
+            .withdrawal_against(self.identity.as_ref())
+            .await
+            .map_err(|e| self.store_fault(e))?
+        else {
             return Ok(());
         };
         if let Some(wiring) = self.peers.as_ref() {
@@ -1507,8 +1512,9 @@ impl<'a> StepCtx<'a> {
         })
     }
 
-    /// Where this run's model calls forward their live output: the plane's
-    /// observer, bound to this run. `None` when nothing listens.
+    /// Where the calls that write this run's answer forward their live output:
+    /// the plane's observer, bound to this run. `None` when nothing listens.
+    #[cfg(feature = "manifest")]
     pub(crate) fn model_stream(&self) -> Option<Arc<dyn crate::model::ModelStreamObserver>> {
         let inner = self.streams.clone()?;
         Some(Arc::new(RunBound {
@@ -1557,7 +1563,7 @@ impl<'a> StepCtx<'a> {
             self.step,
             self.phase,
             ordinal,
-            0,
+            DISPATCH,
             &descriptor.kind,
             &canon::value_bytes(&descriptor.args),
         );
@@ -2208,7 +2214,7 @@ impl<'a> StepCtx<'a> {
                 {
                     Ok(()) => Ok(()),
                     Err(crate::quota::QuotaError::RateLimited { .. }) => Err(()),
-                    Err(other) => return Err(rate_counter_unreachable(&other)),
+                    Err(other) => return Err(self.rate_counter_unreachable(&other)),
                 }
             }
             (verdict, _, _) => verdict.map_err(|_| ()),
@@ -2314,8 +2320,7 @@ impl<'a> StepCtx<'a> {
         &mut self,
         key: EffectKey,
         descriptor: &EffectDescriptor,
-        spec: &AwaitSpec,
-        cx: &CaseContext,
+        wait: &Wait<'_>,
     ) -> Result<Option<ReplayedWait>, StepError> {
         match self.cursor.next(key, descriptor, 1)? {
             Some(EffectReplay::Done {
@@ -2334,7 +2339,7 @@ impl<'a> StepCtx<'a> {
                 Ok(Some(ReplayedWait::Recorded(Box::new(Arrival {
                     value: self.label_inbound(
                         output,
-                        &spec.kind,
+                        wait.kind,
                         source.as_deref(),
                         content.as_ref(),
                     ),
@@ -2363,9 +2368,7 @@ impl<'a> StepCtx<'a> {
             Some(EffectReplay::Withheld { subject, reason }) => {
                 Err(StepError::Withheld { subject, reason })
             }
-            Some(EffectReplay::Cancelled { actor, reason }) => {
-                Err(StepError::Cancelled { actor, reason })
-            }
+            Some(EffectReplay::Cancelled(stop)) => Err(self.stop_found(stop)),
             Some(EffectReplay::Failed { error, spend, .. }) => {
                 self.bill_replayed(spend, 0);
                 Err(StepError::Effect(crate::core::EffectError::Rejected(error)))
@@ -2389,7 +2392,7 @@ impl<'a> StepCtx<'a> {
                 if self.mode == Pass::Resume {
                     Ok(Some(ReplayedWait::Repair))
                 } else {
-                    Err(StepError::Suspended(self.suspend_reason(spec, cx).await?))
+                    Err(StepError::Suspended(self.suspend_reason(wait).await?))
                 }
             }
             None if self.mode == Pass::Strict => Err(StepError::ReplayOverrun {
@@ -2450,6 +2453,11 @@ impl<'a> StepCtx<'a> {
         let Some(bound) = effect.sink_arguments() else {
             return Err(PolicyError::UnboundSinkArguments { sink: sink_name }.into());
         };
+        // Policy sees labels projected, so a label-shaped payload would carry
+        // a member no rule was shown.
+        if crate::policy::requests::requires_projection(bound) {
+            return Err(PolicyError::LabelShapedArguments { sink: sink_name }.into());
+        }
         let bound_bytes = canon::value_bytes(bound);
         let sent_bytes = canon::value_bytes(args.peek());
         if bound_bytes != sent_bytes {
@@ -2769,7 +2777,18 @@ impl<'a> StepCtx<'a> {
         if self.undoing() || !self.writes_enabled() {
             return Ok(());
         }
-        let Some(stop) = self.journal().cancellation(self.run).await? else {
+        // Already found in this step: a skill that carried on past it is
+        // refused again, and the record holds one stop.
+        if let Some(stop) = self.stopped.clone() {
+            return Err(self.stop_found(stop));
+        }
+        self.store_standing()?;
+        let Some(stop) = self
+            .journal()
+            .cancellation(self.run)
+            .await
+            .map_err(|e| self.store_fault(e))?
+        else {
             return Ok(());
         };
         if !self.abandoning {
@@ -2778,14 +2797,32 @@ impl<'a> StepCtx<'a> {
                 RecordKind::RunCancelled {
                     actor: stop.actor.clone(),
                     reason: stop.reason.clone(),
+                    mode: stop.mode,
                 },
             )
             .await?;
         }
-        Err(StepError::Cancelled {
-            actor: stop.actor,
-            reason: stop.reason,
-        })
+        Err(self.stop_found(stop))
+    }
+
+    /// Remember the stop this step ran into, and answer the error that says so.
+    pub(crate) fn stop_found(&mut self, stop: crate::journal::Cancellation) -> StepError {
+        let error = stopped_by(&stop);
+        self.stopped = Some(stop);
+        error
+    }
+
+    /// The stop this step ran into, if it did.
+    pub(crate) const fn stopped(&self) -> Option<&crate::journal::Cancellation> {
+        self.stopped.as_ref()
+    }
+
+    /// Whether this step ran into a stop that keeps finished work, under which
+    /// nothing may be reversed.
+    pub(crate) fn keeps(&self) -> bool {
+        self.stopped
+            .as_ref()
+            .is_some_and(|s| s.mode == crate::core::StopMode::Keep)
     }
 
     /// Whether this dispatch takes work back: a compensating phase, or a group
@@ -2882,7 +2919,7 @@ impl<'a> StepCtx<'a> {
                 window_seconds: ceiling.window_seconds,
                 reached,
             },
-            Err(other) => return Err(rate_counter_unreachable(&other)),
+            Err(other) => return Err(self.rate_counter_unreachable(&other)),
         };
         tracing::warn!(
             target: telemetry::BUDGET_REFUSED,
@@ -2899,6 +2936,16 @@ impl<'a> StepCtx<'a> {
         };
         self.append_effect(key, rate_refusal).await?;
         Err(StepError::Budget(refused))
+    }
+
+    /// A rate counter that could not answer, as the step error it becomes.
+    ///
+    /// Fails **closed**: a ceiling that yields when its store is unreachable is
+    /// one an attacker removes by making the store unreachable. Not journaled —
+    /// nothing was decided, and a resume asks again.
+    #[cfg(feature = "manifest")]
+    fn rate_counter_unreachable(&self, error: &crate::quota::QuotaError) -> StepError {
+        self.store_fault(crate::core::StoreError::Backend(error.to_string()))
     }
 
     /// Count an undo under its tool's rate ceilings, never refusing it.
@@ -3233,7 +3280,7 @@ impl<'a> StepCtx<'a> {
         // moment the vocabulary grows. `Malformed` is refused like a denial
         // and journaled like one; what differs is the operator's telemetry,
         // because the fix is the policy set rather than the request.
-        let decision = super::guard::evaluate(engine, request).await;
+        let decision = engine.evaluate(request).await;
         let malformed = decision.is_malformed();
         let Some(reason) = decision.reason().map(ToOwned::to_owned) else {
             return Ok(());
@@ -3515,9 +3562,7 @@ impl<'a> StepCtx<'a> {
             }
             // A stop found at this hop. Re-raised on every pass: a stop ends
             // the run, so there is no later decision for a resume to reach.
-            Some(EffectReplay::Cancelled { actor, reason }) => {
-                Err(StepError::Cancelled { actor, reason })
-            }
+            Some(EffectReplay::Cancelled(stop)) => Err(self.stop_found(stop)),
             Some(refusal @ (EffectReplay::Refused { .. } | EffectReplay::Denied { .. })) => {
                 // Re-admitted refusals fall through to a live dispatch of the
                 // same key; everything else re-raises inside.
@@ -3856,10 +3901,12 @@ impl<'a> StepCtx<'a> {
                     self.bill_replayed(spend, 0);
                     return Ok(());
                 }
+                Some(EffectReplay::Cancelled(stop)) => {
+                    return Err(self.stop_found(stop));
+                }
                 Some(
                     refusal @ (EffectReplay::Refused { .. }
                     | EffectReplay::Withheld { .. }
-                    | EffectReplay::Cancelled { .. }
                     | EffectReplay::Denied { .. }),
                 ) => return Err(recorded_refusal(refusal)),
                 Some(EffectReplay::Failed { error, spend, .. }) => {
@@ -4685,7 +4732,7 @@ impl<'a> StepCtx<'a> {
         // value, so an ungoverned release would let any skill lower a label
         // below a ceiling nobody agreed to lift.
         let decision = match &self.policy {
-            Some(engine) => super::guard::evaluate(engine, request).await,
+            Some(engine) => engine.evaluate(request).await,
             None => crate::core::PolicyDecision::deny(
                 "this plane has no policy engine, and a release lowers a label only when a rule permits it — wire one that permits `data:release`",
             ),
@@ -5001,9 +5048,25 @@ impl<'a> StepCtx<'a> {
     }
 
     async fn append_effect(&mut self, key: EffectKey, kind: RecordKind) -> Result<(), StepError> {
+        // What a call already made did is recorded whatever happened since; its
+        // caller says so as `Unrecorded` when it cannot be.
+        let ending = matches!(
+            kind,
+            RecordKind::EffectDone { .. } | RecordKind::EffectFailed { .. }
+        );
+        if !ending {
+            self.store_standing()?;
+        }
         self.store
             .append(self.epoch, vec![self.stamp(kind).effect(key)])
-            .await?;
+            .await
+            .map_err(|e| {
+                if ending {
+                    StepError::Store(e)
+                } else {
+                    self.store_fault(e)
+                }
+            })?;
         self.wrote = true;
         Ok(())
     }
@@ -5012,9 +5075,16 @@ impl<'a> StepCtx<'a> {
         if !self.writes_enabled() {
             return Ok(());
         }
+        self.append_all(vec![self.stamp(kind)]).await
+    }
+
+    /// Append records this step stamped itself, as one unit.
+    pub(crate) async fn append_all(&mut self, records: Vec<Append>) -> Result<(), StepError> {
+        self.store_standing()?;
         self.store
-            .append(self.epoch, vec![self.stamp(kind)])
-            .await?;
+            .append(self.epoch, records)
+            .await
+            .map_err(|e| self.store_fault(e))?;
         self.wrote = true;
         Ok(())
     }
@@ -5159,8 +5229,7 @@ pub(crate) fn verdict(
     })
 }
 
-/// The effect kind of an awaited inbound event.
-pub(crate) const AWAIT_KIND: &str = "event.await";
+pub(crate) use crate::core::event::AWAIT_KIND;
 
 /// What a sink gate hands the dispatch: the label its verdict was reached
 /// over, and the content rules it judged the value by.
@@ -5288,6 +5357,14 @@ impl crate::blob::BlobStore for ClassifiedBlobs {
     }
 }
 
+pub(crate) fn stopped_by(stop: &crate::journal::Cancellation) -> StepError {
+    StepError::Cancelled {
+        actor: stop.actor.clone(),
+        reason: stop.reason.clone(),
+        mode: stop.mode,
+    }
+}
+
 fn recorded_refusal(replay: EffectReplay) -> StepError {
     match replay {
         EffectReplay::Refused {
@@ -5318,7 +5395,6 @@ fn recorded_refusal(replay: EffectReplay) -> StepError {
             reason,
         },
         EffectReplay::Withheld { subject, reason } => StepError::Withheld { subject, reason },
-        EffectReplay::Cancelled { actor, reason } => StepError::Cancelled { actor, reason },
         // The callers match only these.
         other => StepError::Effect(crate::core::EffectError::Other(format!(
             "not a recorded refusal: {other:?}"
@@ -6041,7 +6117,6 @@ impl StepCtx<'_> {
         provider: Arc<dyn crate::model::ModelProvider>,
         model: crate::model::ModelId,
     ) -> Result<u64, StepError> {
-        let stream = self.model_stream();
         // The prompt is **built here**, from the sources, rather than accepted
         // from the caller. The sink binds an effect's outbound arguments to the
         // labelled value it checks, and a caller passing a pre-built call would
@@ -6068,7 +6143,6 @@ impl StepCtx<'_> {
         let completion = self
             .sink_with(&prompt, |value| {
                 crate::model::ModelCall::new(provider, model, value)
-                    .observed_by(stream.clone())
                     .with_max_sensitivity(max_sensitivity)
             })
             .await?;
@@ -6155,7 +6229,6 @@ impl StepCtx<'_> {
         provider: Arc<dyn crate::model::ModelProvider>,
         role: crate::model::ModelRole,
     ) -> Result<Vec<(String, u64)>, StepError> {
-        let stream = self.model_stream();
         let source_label = source.label().clone();
         let prompt = Tainted::object([
             (
@@ -6169,7 +6242,6 @@ impl StepCtx<'_> {
             .sink_with(&prompt, |value| {
                 role.applied_to(
                     crate::model::ModelCall::new(provider, role.model.clone(), value)
-                        .observed_by(stream.clone())
                         .with_max_sensitivity(formation.max_sensitivity)
                         .with_output_sensitivity(source_label.sensitivity)
                         .expecting(schema),
@@ -6320,6 +6392,37 @@ impl StepCtx<'_> {
             inner: self.sealed_blobs(scope)?,
             moved: Arc::clone(&self.moved_blob),
         }))
+    }
+
+    /// Why the plane's own stores stopped answering, if one has.
+    pub(crate) fn outage(&self) -> Option<&str> {
+        self.outage.get().map(String::as_str)
+    }
+
+    /// A store's error as the step error it becomes, remembered when it says
+    /// the store could not answer rather than that it refused.
+    fn store_fault(&self, e: crate::core::StoreError) -> StepError {
+        use crate::core::StoreError;
+        match &e {
+            StoreError::Backend(detail) | StoreError::InUse(detail) => {
+                let _ = self.outage.set(detail.clone());
+            }
+            StoreError::CommitUnknown { .. } => {
+                let _ = self.outage.set(e.to_string());
+            }
+            _ => {}
+        }
+        StepError::Store(e)
+    }
+
+    /// Refuse to go on past an outage. A skill that swallowed the first error
+    /// would otherwise continue over a call its journal never announced.
+    fn store_standing(&self) -> Result<(), StepError> {
+        self.outage().map_or(Ok(()), |detail| {
+            Err(StepError::Store(crate::core::StoreError::Backend(
+                detail.to_owned(),
+            )))
+        })
     }
 
     /// What this step first found rewritten under its own address.
@@ -6775,11 +6878,12 @@ impl StepCtx<'_> {
         // with the business key the event will carry, or, for a CloudEvent,
         // with `("subject", <id>)`.
         let correlation = spec.correlation.clone();
+        self.case_ctx()?;
         self.wait_on(
             &spec.kind,
             move |_| correlation,
             spec.from.clone(),
-            &spec.deadline,
+            Bound::Deadline(&spec.deadline),
             |_| async { Ok(()) },
         )
         .await
@@ -6839,7 +6943,7 @@ impl StepCtx<'_> {
                     )]
                 },
                 None,
-                &spec.deadline.clone(),
+                Bound::Deadline(&spec.deadline.clone()),
                 move |key| {
                     let tasks = Arc::clone(&tasks);
                     let spec = spec.clone();
@@ -7005,18 +7109,25 @@ impl StepCtx<'_> {
     ///
     /// [`StepError::Store`] if the journal cannot be read.
     pub async fn initiator(&self) -> Result<Option<String>, StepError> {
-        let first = self.store.read_page(self.run, 1, 1).await?;
+        let first = self.first_record().await?;
         Ok(first.into_iter().find_map(|record| match record.kind() {
             RecordKind::RunAdmitted { admitted_by, .. } => admitted_by.clone(),
             _ => None,
         }))
     }
 
+    async fn first_record(&self) -> Result<Vec<crate::journal::Record>, StepError> {
+        self.store
+            .read_page(self.run, 1, 1)
+            .await
+            .map_err(|e| self.store_fault(e))
+    }
+
     /// Whether this run was admitted for a served caller that presented no
     /// chain — read from the journal, so a replay draws as the holder the
     /// live run did.
     async fn served_unchained(&self) -> Result<bool, StepError> {
-        let first = self.store.read_page(self.run, 1, 1).await?;
+        let first = self.first_record().await?;
         Ok(first.into_iter().any(|record| {
             matches!(
                 record.kind(),
@@ -7030,7 +7141,7 @@ impl StepCtx<'_> {
 
     /// Whether this run was admitted as the plane, under its own chain.
     async fn plane_chain(&self) -> Result<bool, StepError> {
-        let first = self.store.read_page(self.run, 1, 1).await?;
+        let first = self.first_record().await?;
         Ok(first.into_iter().any(|record| {
             matches!(
                 record.kind(),
@@ -7073,7 +7184,132 @@ impl StepCtx<'_> {
         Ok(spec)
     }
 
-    /// The shared machinery behind [`Self::await_event`] and [`Self::task`].
+    /// Whether the budget leaves room for another call.
+    #[cfg(feature = "manifest")]
+    pub(super) fn may_go_on(&self) -> bool {
+        self.ledger
+            .lock()
+            .expect("budget mutex")
+            .can_admit_effect(0)
+            .is_ok()
+    }
+
+    /// Whether this run waits for its caller's next message after an answer.
+    #[cfg(feature = "manifest")]
+    pub(super) async fn is_conversation(&self) -> Result<bool, StepError> {
+        let first = self.first_record().await?;
+        Ok(first.into_iter().any(|record| {
+            matches!(
+                record.kind(),
+                RecordKind::RunAdmitted {
+                    conversation: Some(_),
+                    ..
+                }
+            )
+        }))
+    }
+
+    /// Record the answer that ends turn `turn` of a conversation, for the
+    /// doors that show it.
+    ///
+    /// Announced and settled in one append. No ceiling gates it, because the
+    /// answer exists and a budget it spent must not hide it, and it takes its
+    /// slot as a wait does.
+    #[cfg(feature = "manifest")]
+    pub(super) async fn record_turn(
+        &mut self,
+        turn: u32,
+        answer: &Tainted<Value>,
+    ) -> Result<(), StepError> {
+        let descriptor = EffectDescriptor::new(
+            crate::core::conversation::CONVERSATION_TURN,
+            serde_json::json!({ "turn": turn }),
+        );
+        let key = self.next_effect_key(&descriptor);
+        if self.mode.is_replaying() {
+            match self.cursor.next(key, &descriptor, 1)? {
+                Some(EffectReplay::Done { spend, .. }) => {
+                    self.bill_replayed(spend, 0);
+                    return Ok(());
+                }
+                Some(EffectReplay::Cancelled(stop)) => {
+                    return Err(self.stop_found(stop));
+                }
+                Some(other) => return Err(recorded_refusal(other)),
+                None if self.mode == Pass::Strict => {
+                    return Err(StepError::ReplayOverrun {
+                        actual: key,
+                        kind: descriptor.kind,
+                    });
+                }
+                None => {}
+            }
+        }
+        self.count_unadmitted(0);
+        let done = RecordKind::EffectDone {
+            output: answer.peek().clone(),
+            source: None,
+            by: None,
+            spend: crate::core::Spend::default(),
+            declared: crate::core::DeclaredOutput::untrusted(),
+            content: None,
+            elapsed_ms: None,
+        };
+        self.append_all(vec![
+            self.stamp(announced(descriptor)).effect(key),
+            self.stamp(done).effect(key),
+        ])
+        .await
+    }
+
+    /// Wait for the person's next message. `None` once they end the
+    /// conversation, or once nobody wrote for `idle`.
+    ///
+    /// One effect with two ways to an answer: a subscription only
+    /// [`Runtime::say`](super::Runtime::say) can satisfy, and a timer under
+    /// the same key. Whichever is recorded first is the answer. No case and no
+    /// obligation: a person who stops writing has missed nothing.
+    #[cfg(feature = "manifest")]
+    pub(super) async fn next_message(
+        &mut self,
+        idle: std::time::Duration,
+    ) -> Result<Option<Tainted<String>>, StepError> {
+        let from = self.initiator().await?.ok_or_else(|| {
+            StepError::NotWired("a conversation needs to know who started it".into())
+        })?;
+        let until = self
+            .now()
+            .await?
+            .checked_add(time::Duration::try_from(idle).unwrap_or(time::Duration::MAX))
+            .and_then(|at| at.replace_nanosecond(0).ok())
+            .ok_or_else(|| {
+                StepError::Effect(crate::core::EffectError::refused(
+                    "the declared idle time ends past the last instant this runtime can name",
+                ))
+            })?;
+        let run = self.run;
+        let arrival = self
+            .wait_on(
+                crate::core::CONVERSATION_MESSAGE,
+                move |_| vec![conversation_key(run)],
+                Some(crate::core::event::peer_source(&from)),
+                Bound::Idle(until),
+                |_| async { Ok(()) },
+            )
+            .await?;
+        if arrival.source.is_none() {
+            return Ok(None);
+        }
+        let label = arrival.value.label().clone();
+        let spoken: crate::core::conversation::Spoken =
+            serde_json::from_value(arrival.value.into_unlabelled())?;
+        Ok(spoken
+            .content
+            .map(|said| Tainted::with_label(crate::core::conversation::words(&said), label)))
+    }
+
+    /// The shared machinery behind [`Self::await_event`], [`Self::task`] and
+    /// [`Self::next_message`].
     ///
     /// `before_suspend` runs once, after the effect key is known and the
     /// subscription is registered, but before the buffer is consulted — the
@@ -7084,7 +7320,7 @@ impl StepCtx<'_> {
         kind: &str,
         correlate: C,
         from: Option<String>,
-        deadline: &str,
+        bound: Bound<'_>,
         before_suspend: F,
     ) -> Result<Arrival, StepError>
     where
@@ -7097,14 +7333,14 @@ impl StepCtx<'_> {
         // the key. Taking a closure resolves the circularity without a second
         // identifier that could drift from the first.
         let key_preview = self.preview_key(kind);
-        let spec = &AwaitSpec {
-            kind: kind.to_owned(),
+        let spec = &Wait {
+            kind,
             correlation: correlate(key_preview),
-            deadline: deadline.to_owned(),
             from,
+            bound,
         };
-        let cx = self.case_ctx()?.clone();
-        let events = cx.events.clone().ok_or_else(|| {
+        let case = self.case.as_ref().map(CaseContext::id);
+        let events = self.events.clone().ok_or_else(|| {
             StepError::NotWired(
                 "durable waits need an event store — build the runtime with `.events(store)`"
                     .into(),
@@ -7137,7 +7373,7 @@ impl StepCtx<'_> {
         // survived the crash that followed.
         let mut repair = false;
         if self.mode.is_replaying() {
-            match self.replayed_wait(key, &descriptor, spec, &cx).await? {
+            match self.replayed_wait(key, &descriptor, spec).await? {
                 Some(ReplayedWait::Recorded(recorded)) => return Ok(*recorded),
                 Some(ReplayedWait::Repair) => repair = true,
                 None => {}
@@ -7146,11 +7382,11 @@ impl StepCtx<'_> {
 
         let subscription = Subscription {
             run: self.run,
-            case: Some(cx.case_id),
+            case,
             effect: key,
             step: self.step,
             phase: self.phase,
-            kind: spec.kind.clone(),
+            kind: spec.kind.to_owned(),
             correlation: spec.correlation.clone(),
             from: spec.from.clone(),
         };
@@ -7172,24 +7408,12 @@ impl StepCtx<'_> {
             // the announcement and every replay of it bills one. A repair pass
             // already billed it off the orphan record.
             self.count_unadmitted(0);
-            self.append_effect(
-                key,
-                RecordKind::EffectStarted {
-                    descriptor,
-                    recovery: crate::core::Recovery::Retry,
-                    mutates: false,
-                    attempt: 1,
-                    backoff_ms: 0,
-                    // An awaited inbound event binds no outbound value.
-                    outbound_label: None,
-                    outbound_bytes: None,
-                    content_rules: None,
-                    credential: None,
-                },
-            )
-            .await?;
+            self.append_effect(key, announced(descriptor)).await?;
         }
         events.subscribe(&subscription, now).await?;
+        if let Bound::Idle(until) = spec.bound {
+            self.arm_idle(key, case, until).await?;
+        }
 
         // Whatever must exist for a decision to attach to — a task row, say —
         // is created here: after the subscription is durable, before the buffer
@@ -7226,7 +7450,7 @@ impl StepCtx<'_> {
             return Ok(Arrival {
                 value: self.label_inbound(
                     buffered.event.payload,
-                    &spec.kind,
+                    spec.kind,
                     Some(&buffered.event.source),
                     content.as_ref(),
                 ),
@@ -7235,7 +7459,34 @@ impl StepCtx<'_> {
             });
         }
 
-        Err(StepError::Suspended(self.suspend_reason(spec, &cx).await?))
+        Err(StepError::Suspended(self.suspend_reason(spec).await?))
+    }
+
+    /// Let the clock answer the wait `key` at `until`.
+    async fn arm_idle(
+        &self,
+        key: EffectKey,
+        case: Option<crate::core::CaseId>,
+        until: Timestamp,
+    ) -> Result<(), StepError> {
+        let timers = self.timers.clone().ok_or_else(|| {
+            StepError::NotWired(
+                "a wait with an idle time needs a timer store — build the runtime with \
+                 `.timers(store)`"
+                    .into(),
+            )
+        })?;
+        timers
+            .arm(&crate::core::Timer {
+                run: self.run,
+                case,
+                effect: key,
+                step: self.step,
+                phase: self.phase,
+                fire_at: until,
+            })
+            .await?;
+        Ok(())
     }
 
     /// The key this wait will be recorded under, computed without advancing the
@@ -7307,17 +7558,59 @@ impl StepCtx<'_> {
 
     async fn suspend_reason(
         &self,
-        spec: &AwaitSpec,
-        cx: &CaseContext,
+        wait: &Wait<'_>,
     ) -> Result<crate::core::SuspendReason, StepError> {
-        let until = self.deadline_instant(cx, &spec.deadline).await?;
+        let until = match wait.bound {
+            Bound::Deadline(name) => self.deadline_instant(self.case_ctx()?, name).await?,
+            Bound::Idle(until) => until,
+        };
 
         Ok(crate::core::SuspendReason::AwaitingEvent {
-            kind: spec.kind.clone(),
-            correlation: spec.correlation.clone(),
+            kind: wait.kind.to_owned(),
+            correlation: wait.correlation.clone(),
             until,
         })
     }
+}
+
+/// The announcement of an effect that sends nothing outside: a wait, or a
+/// conversation's answer.
+const fn announced(descriptor: EffectDescriptor) -> RecordKind {
+    RecordKind::EffectStarted {
+        descriptor,
+        recovery: crate::core::Recovery::Retry,
+        mutates: false,
+        attempt: 1,
+        backoff_ms: 0,
+        outbound_label: None,
+        outbound_bytes: None,
+        content_rules: None,
+        credential: None,
+    }
+}
+
+/// A durable wait, as the machinery under every one of them takes it.
+struct Wait<'a> {
+    kind: &'a str,
+    correlation: Vec<CorrelationKey>,
+    from: Option<String>,
+    bound: Bound<'a>,
+}
+
+/// What ends a wait nobody answers.
+#[derive(Clone, Copy)]
+enum Bound<'a> {
+    /// An obligation on the run's case. Passing it is a breach for the case to
+    /// answer for, and the wait stands.
+    Deadline(&'a str),
+    /// The clock. Its timer answers the wait.
+    #[cfg_attr(not(feature = "manifest"), allow(dead_code))]
+    Idle(Timestamp),
+}
+
+/// The key a conversation's messages are addressed by.
+pub(crate) fn conversation_key(run: RunId) -> CorrelationKey {
+    CorrelationKey::new("conversation", run.to_string())
 }
 
 /// What a [`StepCtx::sink_with`] closure may hand back: the effect itself, or
@@ -7366,79 +7659,6 @@ fn unreproducible(failure: &crate::core::EffectError) -> Option<&str> {
 fn permanent_failure<E: Effect + ?Sized>(effect: &E, failure: &crate::core::EffectError) -> bool {
     matches!(failure, crate::core::EffectError::Refused { .. })
         || (failure.disposition() == crate::core::Disposition::Landed && !effect.retries_landed())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rand::{Rng as _, RngExt as _};
-
-    /// Memory formation has to be askable of a real provider.
-    ///
-    /// It was not: `"content": {}` is valid JSON Schema, and constrained
-    /// decoding refuses an untyped subschema — so every run declaring
-    /// `spec.memory.formation` failed at the forming call against `OpenAI`,
-    /// while every test against `FakeProvider` passed.
-    #[test]
-    #[cfg(feature = "providers")]
-    fn the_formation_schema_survives_constrained_decoding() {
-        assert_eq!(
-            crate::model::strict_schema_problem(&formation_schema(3)),
-            None
-        );
-    }
-
-    /// The entropy stream is a durable contract, and this is the only test that
-    /// can tell when it breaks.
-    ///
-    /// The two tests below compare one build against itself, so they hold for
-    /// *any* generator: they would pass unchanged the day a dependency swapped
-    /// `ChaCha8` for something else, whereupon every run that had ever drawn a
-    /// number re-derives different effect arguments and is quarantined as
-    /// non-determinism — with nothing in the journal to name the cause.
-    ///
-    /// Literal words for a literal seed, therefore, for the reason the
-    /// canonicalization goldens exist. If this fails after a dependency bump,
-    /// the bump changed every replay in the world — that is the finding, not
-    /// the vector.
-    #[test]
-    fn rng_stream_is_pinned() {
-        let run = RunId(ulid::Ulid(0x018F_2A3B_4C5D_6E7F_8091_A2B3_C4D5_E6F7));
-        let mut r = seeded_rng(run, StepId(7));
-        let drawn: Vec<u64> = (0..4).map(|_| r.next_u64()).collect();
-        assert_eq!(
-            drawn,
-            vec![
-                0x5dc1_d7b7_0c89_cfc8,
-                0xd538_d4d4_ce78_3876,
-                0xe2d6_bb02_860a_b9c7,
-                0x91e7_553e_9e7d_bdc3,
-            ],
-            "the ChaCha8 stream behind StepCtx::rng moved; every replay that \
-             ever drew a number now diverges"
-        );
-    }
-
-    #[test]
-    fn rng_is_reproducible_for_the_same_run_and_step() {
-        let run = RunId::generate();
-        let mut a = seeded_rng(run, StepId(0));
-        let mut b = seeded_rng(run, StepId(0));
-        let xs: Vec<u64> = (0..8).map(|_| a.random()).collect();
-        let ys: Vec<u64> = (0..8).map(|_| b.random()).collect();
-        assert_eq!(xs, ys, "replay must reproduce the entropy stream exactly");
-    }
-
-    #[test]
-    fn rng_differs_across_steps_and_runs() {
-        let run = RunId::generate();
-        let other = RunId::generate();
-        let a: u64 = seeded_rng(run, StepId(0)).random();
-        let b: u64 = seeded_rng(run, StepId(1)).random();
-        let c: u64 = seeded_rng(other, StepId(0)).random();
-        assert_ne!(a, b, "steps must not share a stream");
-        assert_ne!(a, c, "runs must not share a stream");
-    }
 }
 
 /// Starting one agent's commission of another on the same plane.
@@ -7503,6 +7723,14 @@ impl Started {
     }
 }
 
+/// The effect that starts a sub-run.
+pub(crate) const COMMISSION: &str = "agent.commission";
+
+/// The key a commission's sub-run is admitted under.
+pub(crate) fn commission_key(parent: RunId, dispatch: EffectKey) -> String {
+    format!("agentplane.commission/{parent}/{dispatch}")
+}
+
 /// What starting a commission recorded: the sub-run it admitted.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct StartedRun {
@@ -7555,12 +7783,14 @@ impl Effect for ReachRead {
 }
 
 /// The plane's stream observer, bound to one run.
+#[cfg(feature = "manifest")]
 #[derive(Debug)]
 struct RunBound {
     run: RunId,
     inner: Arc<dyn super::RunStreamObserver>,
 }
 
+#[cfg(feature = "manifest")]
 impl crate::model::ModelStreamObserver for RunBound {
     fn event(&self, event: Tainted<crate::model::ModelStreamEvent>) {
         self.inner.event(self.run, event);
@@ -7622,7 +7852,7 @@ impl Effect for Commission {
 
     fn descriptor(&self) -> EffectDescriptor {
         EffectDescriptor::new(
-            "agent.commission",
+            COMMISSION,
             serde_json::json!({
                 "capability": self.capability,
                 "input": self.input,
@@ -7725,10 +7955,9 @@ impl Effect for Commission {
         let provenance = self.provenance.as_ref().ok_or_else(|| {
             crate::core::EffectError::Other("a commission was performed unattached".into())
         })?;
-        let key = format!(
-            "agentplane.commission/{}/{}",
+        let key = commission_key(
             provenance.run,
-            provenance.dispatch.unwrap_or(provenance.effect)
+            provenance.dispatch.unwrap_or(provenance.effect),
         );
         let run = plane
             .start_commission_run(
@@ -7825,5 +8054,78 @@ impl Effect for AwaitCommission {
             minor_units: spend.minor_units,
             failed: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::{Rng as _, RngExt as _};
+
+    /// Memory formation has to be askable of a real provider.
+    ///
+    /// It was not: `"content": {}` is valid JSON Schema, and constrained
+    /// decoding refuses an untyped subschema — so every run declaring
+    /// `spec.memory.formation` failed at the forming call against `OpenAI`,
+    /// while every test against `FakeProvider` passed.
+    #[test]
+    #[cfg(feature = "providers")]
+    fn the_formation_schema_survives_constrained_decoding() {
+        assert_eq!(
+            crate::model::strict_schema_problem(&formation_schema(3)),
+            None
+        );
+    }
+
+    /// The entropy stream is a durable contract, and this is the only test that
+    /// can tell when it breaks.
+    ///
+    /// The two tests below compare one build against itself, so they hold for
+    /// *any* generator: they would pass unchanged the day a dependency swapped
+    /// `ChaCha8` for something else, whereupon every run that had ever drawn a
+    /// number re-derives different effect arguments and is quarantined as
+    /// non-determinism — with nothing in the journal to name the cause.
+    ///
+    /// Literal words for a literal seed, therefore, for the reason the
+    /// canonicalization goldens exist. If this fails after a dependency bump,
+    /// the bump changed every replay in the world — that is the finding, not
+    /// the vector.
+    #[test]
+    fn rng_stream_is_pinned() {
+        let run = RunId(ulid::Ulid(0x018F_2A3B_4C5D_6E7F_8091_A2B3_C4D5_E6F7));
+        let mut r = seeded_rng(run, StepId(7));
+        let drawn: Vec<u64> = (0..4).map(|_| r.next_u64()).collect();
+        assert_eq!(
+            drawn,
+            vec![
+                0x5dc1_d7b7_0c89_cfc8,
+                0xd538_d4d4_ce78_3876,
+                0xe2d6_bb02_860a_b9c7,
+                0x91e7_553e_9e7d_bdc3,
+            ],
+            "the ChaCha8 stream behind StepCtx::rng moved; every replay that \
+             ever drew a number now diverges"
+        );
+    }
+
+    #[test]
+    fn rng_is_reproducible_for_the_same_run_and_step() {
+        let run = RunId::generate();
+        let mut a = seeded_rng(run, StepId(0));
+        let mut b = seeded_rng(run, StepId(0));
+        let xs: Vec<u64> = (0..8).map(|_| a.random()).collect();
+        let ys: Vec<u64> = (0..8).map(|_| b.random()).collect();
+        assert_eq!(xs, ys, "replay must reproduce the entropy stream exactly");
+    }
+
+    #[test]
+    fn rng_differs_across_steps_and_runs() {
+        let run = RunId::generate();
+        let other = RunId::generate();
+        let a: u64 = seeded_rng(run, StepId(0)).random();
+        let b: u64 = seeded_rng(run, StepId(1)).random();
+        let c: u64 = seeded_rng(other, StepId(0)).random();
+        assert_ne!(a, b, "steps must not share a stream");
+        assert_ne!(a, c, "runs must not share a stream");
     }
 }

@@ -1,53 +1,26 @@
 +++
 title = "Architecture"
-description = "The determinism boundary, module layout, replay modes and canonical bytes — how the pieces of the agent runtime fit together."
-weight = 8
+description = "Trace a run from a skill to the journal. Find the Rust modules that handle execution, storage and replay."
+weight = 13
 
 [extra]
+search_title = "Agent runtime architecture and deterministic replay"
 group = "How it works"
 +++
 
-How the runtime is put together, and where each mechanism lives.
-
-This page is the shape of the system. The mechanisms themselves have their own
-pages, because each is worth reading on its own:
-
-- [The effect protocol](@/docs/effects.md) — how one outward call is made safe,
-  and what a saga, a transactional group and an operator's stop do to the world.
-- [The journal](@/docs/journal.md) — what the hash chain, the signatures and the
-  Merkle log prove, and what they deliberately do not.
-- [Plans, cases and time](@/docs/plans-cases.md) — frozen authorization graphs,
-  month-long cases, durable waits and timers, budgets, human tasks, batches.
-- [Models, agents and peers](@/docs/interop.md) — everything this runtime calls
-  that it does not own.
-- [Publishing and pinning agents](@/docs/registry.md) — the manifest as an
-  artifact, and the registry that refuses to rewrite a version.
-- [How this is proven](@/docs/assurance.md) — the specifications, the mutation
-  sweep, and why a green test suite is not the argument.
+A skill describes the work. The runtime drives it through a `StepCtx`, checks permissions and records effects in a [journal](@/docs/journal.md). A [plan](@/docs/plans-cases.md) fixes the order of steps. A case links related runs.
 
 ## The determinism boundary
 
-Everything else depends on this holding.
+Replay executes the skill again. For each requested effect the runtime recomputes a key and compares it with history. Matching completed effects return their recorded results. A different key indicates a change in behavior.
 
-```
-┌─────────────────────── DETERMINISTIC ZONE ────────────────────────┐
-│  plan traversal · guards · retry decisions · budget arithmetic     │
-│  policy evaluation · label joins · record upcasting                │
-│                                                                    │
-│  Replay re-executes this zone and MUST reproduce the identical     │
-│  sequence of effect keys. Divergence is a fault, not a retry.      │
-└────────────────────────────────┬───────────────────────────────────┘
-                                 │  cx.effect(…)
-┌────────────────────────────────▼───────────────────────────────────┐
-│                     NON-DETERMINISTIC ZONE                         │
-│  inference · tool calls · wall clock · network · human input       │
-│                                                                    │
-│  Executed at most once. Result journaled. Replay reads the journal │
-│  and never re-invokes.                                             │
-└────────────────────────────────────────────────────────────────────┘
-```
+| Work | Live execution | Strict replay |
+|---|---|---|
+| Plan traversal, guards and budget calculations | Execute the logic | Recompute from recorded inputs |
+| Model, tool or clock call through `StepCtx` | Record intent, perform the call, record its outcome | Read the matching result |
+| Call with no recorded outcome | Follow the [recovery policy](@/docs/effects.md#the-effect-protocol) on resume | Never dispatch a replacement call |
 
-Two layers enforce it, because convention is not enforcement:
+Two checks help detect work that crosses this boundary.
 
 1. **Lint gating.** `clippy.toml` denies `SystemTime::now`, `Instant::now`,
    `OffsetDateTime::now_utc`, `rand::random`, `rand::rng` and `Ulid::generate`.
@@ -208,32 +181,28 @@ conclusion is not, so printing one would leave a plaintext copy that an erasure
 could not reach. Comparing them is a read of the record, by somebody holding the
 key.
 
-The same hard boundary applies to authorization. Admission records a structured
-policy-bundle identity covering rules, schema, static entities, adapter
-configuration/extensions, and evaluator semantics. An open run may resume only
-under that exact bundle because resume can dispatch past the recorded prefix.
-Dynamic request facts are not bundle inputs; they stay in each policy request.
-An effect's request carries the run, step, tenant, whether it mutates, the
-arguments — and, when the call came through `sink`, the **label** of the value it
-will send. That last one is what lets a rule key on *where the data came from*
-rather than only on what it is; without it, provenance and authorization would be
-two graphs that meet only in the checks this crate happens to have written.
-`Strict` performs nothing and therefore neither loads nor compares policy, which
-keeps offline verification independent of historical evaluator availability.
+The same hard boundary applies to authorization. Admission records the identity
+of the policy bundle: rules, schema, static entities, adapter configuration and
+extensions, and evaluator semantics. An open run resumes only under that exact
+bundle, because a resume can dispatch past the recorded prefix. `Strict`
+performs nothing, so it neither loads nor compares policy.
+
+Dynamic request facts are not part of the bundle. An effect's request carries
+the run, step, tenant, whether it mutates, its arguments and, when the call came
+through `sink`, the **label** of the value it will send. The label lets a rule
+key on *where the data came from* and not only on what it is.
 
 **And to the declaration, on the same terms.** A declarative agent's behaviour
-*is* its manifest, so a resume under an edited one runs a different program over
-the first one's journal. The digest is recorded at admission, so the resume
-compares it and refuses by name — *the declaration for `x` changed under an open
-run: admitted under …, and this plane holds …* — rather than letting replay
-discover the same fact later as two differing effect keys. Either refusal is
-journaled as the run's **quarantine**, because the resumes that meet it are
-mostly unattended — a timer's wake, an event's delivery, the recovery sweep — and
-an error there reaches nobody. Quarantined, the run is listed and counted, and
-both answers work: reopen it on a plane holding the recorded revision, or
-abandon it. A coded skill has no such handle: its behaviour is the embedder's
-binary, which this crate cannot identify and does not claim to, and there
-divergence is the answer.
+*is* its manifest, so a resume under an edited one would run a different program
+over the first one's journal. The digest is recorded at admission, and a resume
+that finds another refuses by name — *the declaration for `x` changed under an
+open run: admitted under …, and this plane holds …*.
+
+Either refusal is journaled as the run's **quarantine**, because most resumes
+are unattended — a timer, an event, the recovery sweep — and an error there
+reaches nobody. Reopen the run on a plane holding the recorded revision, or
+abandon it. A coded skill's behaviour is the embedder's binary, which this crate
+cannot identify; there, divergence is the answer.
 
 **A succeeded run is closed to resume**, and so is a cancelled or abandoned one.
 Succeeded means nothing is outstanding, and re-executing would repeat work that

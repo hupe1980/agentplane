@@ -59,7 +59,7 @@ use rmcp::service::{
 use rmcp::transport::IntoTransport;
 use serde_json::Value;
 
-use super::{Advertised, Discovered, ToolClient, ToolError, ToolId};
+use super::{Advertised, Discovered, ReviewProblem, ToolClient, ToolError, ToolId};
 use crate::core::{Effect, EffectDescriptor, EffectError, Recovery, Sensitivity, Trust};
 
 /// Data-flow limits for one MCP prompt or resource grant.
@@ -166,6 +166,26 @@ impl McpAccess {
                 access.task_input(McpDataSafety::public().max_input(grant.max_input_sensitivity));
         }
         access
+    }
+}
+
+/// Why a tool listing is not complete.
+#[derive(Debug, thiserror::Error)]
+#[error("tools/list is incomplete ({problem})")]
+pub struct DiscoverError {
+    /// The fixed code, safe to print.
+    pub problem: ReviewProblem,
+    /// The transport's or the server's own account. Peer text.
+    #[source]
+    pub source: Option<ServiceError>,
+}
+
+impl From<ReviewProblem> for DiscoverError {
+    fn from(problem: ReviewProblem) -> Self {
+        Self {
+            problem,
+            source: None,
+        }
     }
 }
 
@@ -372,7 +392,10 @@ impl McpClient {
         let connect = Self::connect(server, transport, crate::tools::Destination::remote(host));
         tokio::time::timeout(Self::DEFAULT_TIMEOUT, connect)
             .await
-            .map_err(|_| refused("MCP handshake timed out"))?
+            .map_err(|_| ToolError::Unreachable {
+                tool: ToolId::new(server, "initialize"),
+                detail: "MCP handshake timed out".to_owned(),
+            })?
             .map_err(|_| ToolError::Unreachable {
                 tool: ToolId::new(server, "initialize"),
                 detail: "MCP handshake failed; check the endpoint, bearer and protocol revision"
@@ -625,14 +648,19 @@ impl McpClient {
     /// Use [`Discovered`] to draft or compare a grant. A mismatch may veto
     /// access, but a server's claims never authorize a call.
     ///
+    /// The whole listing, or an error: at most
+    /// [`MAX_LISTED_PAGES`](Self::MAX_LISTED_PAGES) pages and
+    /// [`MAX_LISTED_TOOLS`](Self::MAX_LISTED_TOOLS) tools, inside one
+    /// client deadline.
+    ///
     /// # Errors
     ///
-    /// If the server cannot be listed.
-    pub async fn discover(&self) -> Result<Vec<Discovered>, ToolError> {
-        let listed = bounded(self.timeout, self.service.list_all_tools())
+    /// If the listing fails, repeats a cursor or passes a limit. A partial
+    /// listing is never returned.
+    pub async fn discover(&self) -> Result<Vec<Discovered>, DiscoverError> {
+        let listed = tokio::time::timeout(self.timeout, self.list_every_tool())
             .await
-            .map_err(|e| Self::classify(&ToolId::new(&self.server, "tools/list"), &e))?;
-
+            .map_err(|_| ReviewProblem::ListingTimedOut)??;
         Ok(listed
             .into_iter()
             .map(|t| {
@@ -655,6 +683,45 @@ impl McpClient {
                 )
             })
             .collect())
+    }
+
+    /// The most `tools/list` pages [`discover`](Self::discover) follows.
+    pub const MAX_LISTED_PAGES: usize = 64;
+
+    /// The most tools [`discover`](Self::discover) accepts from one server.
+    pub const MAX_LISTED_TOOLS: usize = 4096;
+
+    async fn list_every_tool(&self) -> Result<Vec<rmcp::model::Tool>, DiscoverError> {
+        let mut tools = Vec::new();
+        let mut cursors = std::collections::BTreeSet::new();
+        let mut cursor = None;
+        for _ in 0..Self::MAX_LISTED_PAGES {
+            let page = self
+                .service
+                .list_tools(Some(
+                    rmcp::model::PaginatedRequestParams::default().with_cursor(cursor),
+                ))
+                .await
+                .map_err(|source| DiscoverError {
+                    problem: match source {
+                        ServiceError::Timeout { .. } => ReviewProblem::ListingTimedOut,
+                        _ => ReviewProblem::ListingFailed,
+                    },
+                    source: Some(source),
+                })?;
+            tools.extend(page.tools);
+            if tools.len() > Self::MAX_LISTED_TOOLS {
+                return Err(ReviewProblem::TooManyTools.into());
+            }
+            let Some(next) = page.next_cursor else {
+                return Ok(tools);
+            };
+            if !cursors.insert(next.clone()) {
+                return Err(ReviewProblem::RepeatedCursor.into());
+            }
+            cursor = Some(next);
+        }
+        Err(ReviewProblem::TooManyPages.into())
     }
 
     /// Turn a transport failure into a statement about whether the call landed.

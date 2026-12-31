@@ -807,6 +807,35 @@ async fn a_server_error_is_in_doubt() {
     );
 }
 
+/// **A 2xx this plane cannot read is in doubt.** The peer accepted the request,
+/// so a severed body, one past the intake ceiling and one that is not JSON all
+/// leave the same question open: did it act?
+#[tokio::test]
+async fn an_unreadable_success_is_in_doubt() {
+    let (severed, _) = serve_sse("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{", true).await;
+    let oversized = serve_oversized(24 * 1024 * 1024, false).await;
+    let (not_json, _) = serve_sse("<html>ok</html>", false).await;
+    for (shape, url) in [
+        ("severed", format!("{severed}/v1/messages")),
+        ("oversized", format!("{oversized}/v1/messages")),
+        ("not JSON", format!("{not_json}/v1/messages")),
+    ] {
+        let client = A2aClient::new(Endpoint::new(url)).unwrap().allow_loopback();
+        let err = client
+            .send(
+                &PeerId::new("peer"),
+                "audit.check",
+                &json!({}),
+                &chain(),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.disposition(), Disposition::InDoubt, "{shape}: {err}");
+    }
+}
+
 /// A 401 is a refusal: read, declined, nothing done.
 #[tokio::test]
 async fn an_unauthorized_call_did_not_happen() {
@@ -6261,4 +6290,92 @@ async fn a_stopped_call_ends_where_the_person_stopped_it() {
         assert!(completion.tool_calls.is_empty() && completion.continuation.is_none());
         assert_eq!(completion.usage.input_tokens, input_tokens, "{name}");
     }
+}
+
+/// **An unreadable stream event keeps the bill the wire already reported**, and
+/// where the wire had reported none the cost is unknown rather than zero.
+#[tokio::test]
+async fn an_unreadable_stream_event_keeps_the_reported_usage() {
+    const TWICE: &str = "data: {\"a\":1,\"a\":2}\n\n";
+    let prompt = json!("hi");
+    let unusable = |error: &ModelError| match error {
+        ModelError::Unusable { usage, detail, .. } => {
+            assert!(detail.contains("ambiguous JSON"), "{detail}");
+            (usage.input_tokens, usage.output_tokens)
+        }
+        other => panic!("not a metered failure: {other}"),
+    };
+
+    let (url, _) = serve_sse(&format!("{ANTHROPIC_HEAD}\n\n{TWICE}"), false).await;
+    let error = Anthropic::new("k")
+        .unwrap()
+        .base(url)
+        .complete(ask(&model(), &prompt))
+        .await
+        .unwrap_err();
+    assert_eq!(unusable(&error), (100, 300), "anthropic");
+
+    let gemini = |body: &'static str| async move {
+        let (url, _) = serve_gemini_sse(body).await;
+        Gemini::new("k")
+            .unwrap()
+            .base(url)
+            .complete(ask(&ModelId::new("gemini", "g"), &json!("hi")))
+            .await
+            .unwrap_err()
+    };
+    let error = gemini(concat!(
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"par\"}]}}],",
+        "\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":3}}\n\n",
+        "data: {\"a\":1,\"a\":2}\n\n",
+    ))
+    .await;
+    assert_eq!(unusable(&error), (7, 3), "gemini");
+    let error = gemini(TWICE).await;
+    assert!(matches!(error, ModelError::Unaccounted { .. }), "{error}");
+
+    let chat = |body: &'static str| async move {
+        ChatCompletions::new(serve_cc_sse(body).await)
+            .unwrap()
+            .complete(cc_request(
+                &ModelId::new("chat-completions", "m"),
+                &json!("hi"),
+            ))
+            .await
+            .unwrap_err()
+    };
+    let error = chat(concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"par\"}}],",
+        "\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":2}}\n\n",
+        "data: {\"a\":1,\"a\":2}\n\n",
+    ))
+    .await;
+    assert_eq!(unusable(&error), (11, 2), "chat completions");
+    let error = chat(TWICE).await;
+    assert!(matches!(error, ModelError::Unaccounted { .. }), "{error}");
+
+    let responses = |body: String| async move {
+        let (url, _) = serve_sse(&body, false).await;
+        OpenAi::new("k")
+            .unwrap()
+            .base(url)
+            .complete(ask(&gpt(), &json!("hi")))
+            .await
+            .unwrap_err()
+    };
+    let error = responses(format!(
+        "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":\
+         {{\"id\":\"r\",\"status\":\"completed\",\"output\":[],\
+         \"usage\":{{\"input_tokens\":25,\"output_tokens\":15}}}}}}\n\n{TWICE}"
+    ))
+    .await;
+    assert_eq!(unusable(&error), (25, 15), "responses");
+    // A duplicate key in the only event that carries the cost.
+    let error = responses(
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":\
+         {\"usage\":{\"input_tokens\":1},\"usage\":{\"input_tokens\":25}}}\n\n"
+            .to_owned(),
+    )
+    .await;
+    assert!(matches!(error, ModelError::Unaccounted { .. }), "{error}");
 }

@@ -656,6 +656,7 @@ fn admitted(run: RunId, input: Value) -> Append {
             admitted_by: None,
             served_unchained: false,
             plane_chain: false,
+            conversation: None,
         },
     )
 }

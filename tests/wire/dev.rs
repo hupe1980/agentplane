@@ -116,8 +116,9 @@ fn request(method: &str, path: &str, token: Option<&str>, body: Option<&Value>) 
 fn operator_body(operation: &str) -> Value {
     let case = "case_01ARZ3NDEKTSV4RRFFQ69G5FAV";
     match operation {
-        "cancel_run" => json!({ "reason": "stop" }),
+        "cancel_run" | "keep_run" => json!({ "reason": "stop" }),
         "assess_run" => json!({ "name": "helpful", "value": true }),
+        "say" => json!({ "id": "m", "content": "hi" }),
         "reopen_run" | "abandon_run" => json!({ "reason": "checked" }),
         "reconcile_effect" => json!({
             "effect": "0".repeat(64),

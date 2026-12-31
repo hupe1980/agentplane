@@ -1,66 +1,30 @@
 +++
-title = "Regulation"
-description = "EU AI Act obligation by obligation, mapped to mechanisms that exist — and an explicit list of the ones that do not."
-weight = 17
+title = "EU AI Act mapping"
+description = "Map runtime records and human review controls to EU AI Act requirements and identify what your deployment still needs."
+weight = 21
 
 [extra]
+search_title = "EU AI Act evidence and limits for AI agents"
 group = "Trust"
 +++
 
-**agentplane is not compliant with anything, and cannot be.** Compliance attaches
-to a *system in a context*, assessed by its provider or deployer. A library has
-no context.
+A deployment can use journal exports and review decisions as evidence. Whether the obligations apply depends on the system’s intended use and your role. This guide describes engineering controls and their limits. It cannot establish compliance.
 
-What it provides is **technical means**: the record-keeping and human-oversight
-machinery that several obligations require, built because durable execution needs
-them anyway. That last part is the reason to trust them — these mechanisms are
-load-bearing for crash recovery and replay, so they are exercised on every run
-rather than only when an auditor asks.
+## EU AI Act timeline {#where-the-eu-ai-act-actually-stands}
 
-This page maps obligations to mechanisms **that exist**, and is equally explicit
-about the ones that do not. A compliance page that lists only what a tool offers
-is a sales document.
+The [European Commission’s application timeline](https://digital-strategy.ec.europa.eu/en/policies/regulatory-framework-ai) distinguishes high-risk uses in Annex III (2 December 2027) from systems integrated into regulated products in Annex I (2 August 2028). Check the [AI Act](https://eur-lex.europa.eu/eli/reg/2024/1689/oj/eng) and applicable amendments for the scope, transitions and exceptions that affect your system.
 
-**This is the only place the mapping lives, and it is downstream of the
-mechanisms.** Each row names something defined elsewhere — the journal, the
-worklist, the export, the witness — and those definitions are authoritative
-about what they do; a row is authoritative only about which obligation they are
-read against.
+Article 50 includes transparency duties. Where applicable, plan user disclosures and synthetic content marking in the application and generation pipeline. A journal entry alone cannot provide these.
 
----
-
-## 📅 Where the EU AI Act actually stands {#where-the-eu-ai-act-actually-stands}
-
-The Digital Omnibus on AI — **Regulation (EU) 2026/1744**, published in the
-Official Journal on 24 July 2026 and in force from 27 July — moved the
-high-risk dates and left the transparency ones alone:
-
-| | Applies from |
-|---|---|
-| **Art. 50** transparency — disclosing that users are dealing with an AI, marking synthetic content | **2 August 2026** (applies; watermarking of already-marketed systems graced to 2 December 2026) |
-| **Annex III** high-risk obligations (Art. 9–15, 26) — standalone systems | **2 December 2027** (deferred 16 months from 2 August 2026) |
-| **Annex I** high-risk — AI embedded in regulated products | **2 August 2028** |
-
-The articles were **deferred, not amended**, so the mapping below holds for
-both calendars.
-
-> **Art. 50 is not a runtime obligation.** Telling a user they are talking to an
-> AI, and marking generated content, happen in your interface — not in a
-> journal. Nothing here discharges it.
-
----
-
-## ✅ What the runtime gives you {#what-the-runtime-gives-you}
+## Runtime controls {#what-the-runtime-gives-you}
 
 ### Art. 12 — automatic recording, enabling traceability
 
-The journal is the mechanism, and it is not an audit log bolted alongside the
-system: it is what the system executes from. A record that was not written is a
-step that did not happen.
+The runtime records intent before dispatching an effect and records the outcome separately. An intent without an outcome requires investigation. Work performed outside the runtime’s effect boundary is outside this history.
 
 | Requirement | Mechanism |
 |---|---|
-| Automatic, over the lifecycle | Every effect is journaled before it is attempted; nothing reaches the world unrecorded |
+| Automatic, over the lifecycle | The runtime journals each effect before dispatch |
 | Traceable | Per-record hash chain — any edit to any record invalidates every record after it |
 | Attributable | Per-record signatures naming the workload identity that wrote them (`signing`) |
 | Detecting removal | A per-plane Merkle log over sealed runs, with inclusion **and consistency** proofs — deleting a whole run is detectable, which a per-run chain alone cannot do |
@@ -106,7 +70,7 @@ about you. See [status](@/docs/status.md).
 | A person can intervene | Durable worklists: a run suspends and waits, costing a row rather than a thread |
 | The right person | Candidate roles, and `excluding` for four eyes — the proposer cannot approve their own action |
 | Not answering is a decision | `OnExpiry` is declared up front — deny, escalate, or proceed — so an unanswered approval applies a stated policy instead of hanging. Escalation must name the roles it widens to, and the runtime widens them, so "a higher instance was involved" is a fact the worklist enforces rather than a label on a row |
-| The ability to **stop** | Cooperative cancellation: the run unwinds what it did as a saga, and the record names who asked |
+| The ability to **stop** | Cooperative cancellation records the requester and can undo reversible work or [keep completed changes](@/docs/effects.md#undo-the-work-or-keep-it) |
 | Refusing to guess | A run that cannot account for an outcome is `Quarantined` rather than unwound — reversing everything except the one thing nobody can account for is how a system refunds money nobody took |
 | Declared, not remembered | `spec.oversight` puts approval in the reviewable file (`manifest`), so a declarative agent's answer waits for a person by declaration rather than because a developer coded the call. Declaring it where nothing would apply it is refused, so the file cannot claim a human is in the loop when none is |
 | A missed window reaches somebody who can answer it | Breaches are listed in their own right, outlive the case's closure, and leave the listing only when a person accounts for one — `POST /obligations/acknowledge`, recording who looked. The obligation stays `Breached`: what ends is the question, not the fact |
@@ -173,18 +137,17 @@ on. An `--origin` no witness could hold — empty, too long, or carrying
 whitespace, `+` or a control character — is refused as a usage error.
 
 Both verbs take a store and nothing else — no manifest, no source tree, no Rust
-toolchain — because that is what an auditor holds. The export is JSON Lines: a
-header naming the log, its checkpoint and the canonicalization rule the digests
-were computed under; one line per record carrying `prev_hash` and `hash`, so the
-chain can be re-walked from the file alone; one line per **case**, carrying the
-matter's status, version, correlation, obligations and blob digests — the case
-layer is beside the journal, not derivable from it, and a regulator's question
-is usually about a matter; and a trailer. The trailer's **absence** is how a
-file cut short by a full disk or a killed pipe is told from a complete one, any
-run that could not be read is named in it rather than quietly missing, and its
-case count is what catches the case layer stripped whole. Case state travels
-as stored — sealed stays sealed, because an export of plaintext would quietly
-undo erasure.
+toolchain — because that is what an auditor holds. The export is JSON Lines:
+
+- a **header** naming the log, its checkpoint and the canonicalization rule
+- **one line per record** with `prev_hash` and `hash`, so the chain can be
+  re-walked from the file alone
+- **one line per case**, with the matter's status, version, correlation,
+  obligations and blob digests. The case layer is beside the journal and cannot
+  be derived from it. Its state travels as stored: sealed stays sealed.
+- a **trailer**, whose **absence** tells a file cut short from a complete one. It
+  names any run that could not be read, and its case count catches a case layer
+  stripped whole.
 
 `verify` takes the **file and nothing else** — no store, no manifest, no
 toolchain — and re-seals every record through the same function the store sealed
@@ -270,54 +233,28 @@ explicitly → [erasure](@/docs/erasure.md).
 
 ---
 
-## ❌ What it does not give you {#what-it-does-not-give-you}
+## What it does not give you {#what-it-does-not-give-you}
 
 | Obligation | Why not |
 |---|---|
 | **Art. 9** risk management | There is a policy seam and a Cedar adapter, but no risk-tier model. `agentplane policy check` measures a candidate bundle against the requests an export records; nothing *proves* properties of a policy set |
-| **Art. 50** transparency to users | An interface obligation, not a runtime one (above) |
+| **Art. 50** transparency to users | Implement applicable disclosures and content marking in the application and generation pipeline |
 | Anything about your **model** | Bias, accuracy, training data, and evaluation are properties of the model and its use. This is a runtime |
 | A **conformity assessment** | A person does that, about a system, in a context |
 
 ---
 
-## 🧭 Other frameworks {#other-frameworks}
+## Other frameworks {#other-frameworks}
 
-**ISO/IEC 42001** and the **NIST AI RMF** consume the same artifacts — the
-journal answers "what happened and can you prove it" regardless of which
-framework asks, so no framework-specific integration is needed. The
-export is the integration: JSON Lines goes into whatever collects evidence.
+A reviewer can use the [JSON Lines export](@/docs/format.md) when gathering evidence for other frameworks. Check each framework’s required fields, retention rules and review procedures separately. The project makes no claim of conformance to a logging standard.
 
-**The AI-logging standards.** ISO/IEC 24970 (*AI system logging*; FDIS ballot,
-stage 50.20, 28 August 2026) and CEN/CENELEC prEN 18229-1 (*AI trustworthiness
-framework — Part 1: Logging*; draft issued for public enquiry 5 June 2026) both
-specify the logging of an AI system's events. Against either, the journal is
-the log — every effect recorded before it is attempted, and hash-chained —
-and the export, under its [published format](@/docs/format.md), is the copy a
-second party reads without this crate. Neither is final and neither has been
-mapped clause by clause, so no conformance to either is claimed.
+## If you are evaluating this for a regulated deployment {#if-you-are-evaluating-this-for-a-regulated-deployment}
 
----
+1. **What does the journal cover?** Check that every relevant operation uses the effect boundary and that a recorded intent has an outcome.
+2. **Can someone outside the operator verify it?** Compare the history with an independently obtained checkpoint and the expected signing keys.
+3. **What could the auditor skip?** Review skipped checks alongside findings. Record missing keys, inaccessible payloads and any gaps in coverage.
 
-## 🙋 If you are evaluating this for a regulated deployment {#if-you-are-evaluating-this-for-a-regulated-deployment}
-
-Three questions worth asking of any tool in this space, including this one:
-
-1. **Is the audit record the thing the system executes from, or a copy?** A copy
-   can disagree with reality; this one cannot, because a step that was not
-   recorded did not run.
-2. **Can someone outside the operator check it?** Here: partly — the chain and
-   signatures verify offline, but without external anchoring you are trusting the
-   operator not to have removed a run wholesale.
-3. **What does it refuse to tell you?** The auditor reports skipped checks beside
-   findings, and [status](@/docs/status.md) lists what is not built. Anything that
-   reports only findings is telling you about its coverage by omission.
-
-### Answers evaluators have had to ask for {#evaluator-questions}
-
-Each lives on a page you may not have opened, so they are collected here. **If
-you arrived with a security control catalogue rather than a statutory one, this
-table is still the right one.**
+### Evaluator questions {#evaluator-questions}
 
 | Question | Answer |
 |---|---|

@@ -683,10 +683,9 @@ impl JournalStore for CountsAcquires {
     async fn request_cancel(
         &self,
         run: RunId,
-        actor: &agentplane::core::Operator,
-        reason: &str,
+        stop: &agentplane::journal::Cancellation,
     ) -> Result<bool, StoreError> {
-        self.inner.request_cancel(run, actor, reason).await
+        self.inner.request_cancel(run, stop).await
     }
     async fn cancellation(
         &self,

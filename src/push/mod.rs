@@ -133,6 +133,31 @@ pub struct PushConfig {
     pub authentication: Option<PushAuthentication>,
 }
 
+impl PushConfig {
+    /// Refuse a token or credential that cannot be sent as a header value.
+    ///
+    /// Judged at registration, where the caller can still correct it.
+    ///
+    /// # Errors
+    ///
+    /// [`PushError::Malformed`], without the offending value.
+    pub fn validate_headers(&self) -> Result<(), PushError> {
+        if let Some(token) = &self.token {
+            token_header(token)?;
+        }
+        if let Some(authentication) = &self.authentication {
+            authentication.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// A2A's per-task token as the header value it is delivered in.
+fn token_header(token: &Secret) -> Result<reqwest::header::HeaderValue, PushError> {
+    reqwest::header::HeaderValue::from_str(token.expose())
+        .map_err(|error| PushError::Malformed(format!("invalid push token: {error}")))
+}
+
 /// Authentication information from A2A's push configuration.
 #[derive(Clone)]
 pub struct PushAuthentication {
@@ -897,9 +922,7 @@ impl PushSender {
         // but never sent would be a secret with no purpose: a receiver that
         // sets one rejects every push that lacks it.
         if let Some(token) = &config.token {
-            let value = reqwest::header::HeaderValue::from_str(token.expose())
-                .map_err(|error| PushError::Malformed(format!("invalid push token: {error}")))?;
-            request = request.header(HEADER_A2A_TOKEN, value);
+            request = request.header(HEADER_A2A_TOKEN, token_header(token)?);
         }
         let mut request = request.body(body);
         if let Some(authentication) = &config.authentication {
@@ -933,7 +956,7 @@ impl PushSender {
 impl PushTransport for PushSender {
     fn validate(&self, config: &PushConfig) -> Result<(), PushError> {
         // The URL checks are about a **caller-supplied** address. An operator
-        // destination still has its authentication header validated, because a
+        // destination still has its headers validated, because a
         // malformed one is a malformed one whoever wrote it — and it would fail
         // at `HeaderValue::from_str` mid-delivery instead of at configuration.
         if self.operator {
@@ -942,10 +965,7 @@ impl PushTransport for PushSender {
             self.policy
                 .check_allowing_loopback(&config.url, self.loopback_allowed())?;
         }
-        if let Some(authentication) = &config.authentication {
-            authentication.validate()?;
-        }
-        Ok(())
+        config.validate_headers()
     }
 
     async fn deliver(

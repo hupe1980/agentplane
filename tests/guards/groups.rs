@@ -1914,6 +1914,117 @@ async fn a_refused_atomic_member_leaves_nothing_behind() {
     );
 }
 
+/// **A refused transaction is not asked again.** Its group was taken back and
+/// the journal says so; a resume that ran the transaction afresh could commit
+/// the posting under a group recorded as aborted.
+#[cfg(feature = "testkit")]
+#[tokio::test]
+async fn a_refused_transaction_stays_refused_on_replay() {
+    let (store, _redb) = staged();
+    let world = World::new();
+    let plane = |refuses| {
+        Runtime::builder(Arc::clone(&store) as Arc<dyn JournalStore>)
+            .skill(Books {
+                world: Arc::clone(&world),
+                refuses,
+            })
+            .build()
+    };
+    let out = plane(true)
+        .start("books", Tainted::trusted(json!({})))
+        .run()
+        .await
+        .expect("run");
+    assert!(matches!(out.status, RunStatus::Failed(_)));
+    let records = store.read(out.run_id, 1).await.expect("records");
+    assert!(
+        records.iter().any(|r| matches!(
+            r.kind(),
+            agentplane::journal::RecordKind::EffectFailed {
+                error,
+                disposition: agentplane::core::Disposition::DidNotHappen,
+                ..
+            } if error.contains("the account is closed")
+        )),
+        "the journal does not say what the database refused"
+    );
+
+    for mode in [
+        agentplane::runtime::Mode::Strict,
+        agentplane::runtime::Mode::Resume,
+    ] {
+        // The database would accept it now.
+        let again = plane(false)
+            .replay(out.run_id, mode)
+            .await
+            .expect("replays");
+        assert_eq!(again.status, out.status, "{mode:?} told another story");
+    }
+    assert!(store.applied().is_empty(), "{:?}", store.applied());
+    assert_eq!(world.entries(), vec!["held", "released"]);
+}
+
+/// **A divergence at a group's frontier leaves as itself.** The run is
+/// quarantined for the build that changed, and nothing is reversed: what the
+/// journal records about the group is no longer what this code does.
+#[tokio::test]
+async fn a_divergence_at_the_frontier_reverses_nothing() {
+    #[derive(Debug)]
+    struct Sends {
+        world: Arc<World>,
+        what: &'static str,
+    }
+    #[async_trait::async_trait]
+    impl Skill for Sends {
+        fn descriptor(&self) -> SkillDescriptor {
+            SkillDescriptor::new("sends").provides("sends")
+        }
+        async fn invoke(
+            &self,
+            cx: &mut StepCtx<'_>,
+            _input: Tainted<Value>,
+        ) -> Result<Outcome, SkillError> {
+            let w = &self.world;
+            let mut g = cx.group("order", ["inventory", "mail"]).await?;
+            g.reversible("inventory", Call::new("stock.hold", "held", w), |_| {
+                Call::new("stock.release", "released", w)
+            })
+            .await?;
+            g.deferred("mail", Call::new("mail.send", self.what, w))?;
+            g.commit(&[]).await?;
+            Err(SkillError::Other("failed past the frontier".into()))
+        }
+    }
+
+    let store = Arc::new(RedbStore::open_in_memory().expect("store"));
+    let world = World::new();
+    let plane = |what| {
+        Runtime::builder(store.clone() as Arc<dyn JournalStore>)
+            .skill(Sends {
+                world: Arc::clone(&world),
+                what,
+            })
+            .build()
+    };
+    let out = plane("confirmed")
+        .start("sends", Tainted::trusted(json!({})))
+        .run()
+        .await
+        .expect("run");
+    assert!(matches!(out.status, RunStatus::Failed(_)));
+
+    let changed = plane("reworded")
+        .replay(out.run_id, agentplane::runtime::Mode::Resume)
+        .await
+        .expect("replays");
+    assert!(
+        matches!(&changed.status, RunStatus::Quarantined(why) if !why.contains("group")),
+        "the divergence was reported as the group's failure: {:?}",
+        changed.status
+    );
+    assert_eq!(world.entries(), vec!["held", "confirmed"]);
+}
+
 /// A lost commit acknowledgement quarantines the group — the cheap abort is gone.
 ///
 /// The fixture commits everything — statements applied, records appended — and

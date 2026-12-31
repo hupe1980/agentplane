@@ -1,43 +1,28 @@
 //! # agentplane
 //!
-//! A durable, replayable, policy-governed runtime for agents whose steps invoke
-//! non-deterministic models and mutate real systems.
+//! Run AI agents with explicit tool permissions, durable recovery and offline replay.
 //!
-//! One sentence carries the rest:
+//! Register a [skill](core::Skill) on a [runtime](runtime::Runtime) and start it
+//! by capability. Use a persistent [journal](journal::JournalStore) to recover
+//! work across process restarts. The example below uses an in-memory store.
 //!
-//! > **The journal is the plan of record.** Orchestration is deterministic and
-//! > replayable; every non-deterministic act — inference, tool call, clock, RNG,
-//! > deadline resolution — is an [`Effect`](core::Effect) performed *at most
-//! > once*, journaled, and read back on replay.
+//! ## What can be replayed?
 //!
-//! ## The determinism boundary
+//! A skill runs again during replay. Route model calls, tools and clock reads
+//! through [`StepCtx`] so the runtime can match each
+//! [effect](core::Effect) to its recorded result. Direct I/O in your skill
+//! bypasses the journal. This crate's Clippy rules cover only its own code.
 //!
-//! ```text
-//! ┌──────────────── DETERMINISTIC ZONE ────────────────┐
-//! │ plan traversal · guards · retry decisions · budget  │
-//! │ policy evaluation · label joins · record upcasting  │
-//! │                                                     │
-//! │ Replay re-executes this and MUST reproduce the      │
-//! │ identical sequence of effect keys.                  │
-//! └───────────────────────┬─────────────────────────────┘
-//!                         │ cx.effect(…)
-//! ┌───────────────────────▼─────────────────────────────┐
-//! │            NON-DETERMINISTIC ZONE                    │
-//! │ inference · tools · clock · RNG · network · humans   │
-//! │                                                      │
-//! │ Executed at most once. Journaled. Replay reads.      │
-//! └──────────────────────────────────────────────────────┘
-//! ```
+//! - [Strict replay](runtime::Mode::Strict) checks the sequence of effects
+//!   without dispatching them. Use [`Runtime::verify`](runtime::Runtime::verify)
+//!   to compare the ending and returned JSON with the original run.
+//! - [Resume](runtime::Mode::Resume) reuses recorded outcomes and can dispatch
+//!   new work. If the process stopped after recording intent but before saving
+//!   the result, the effect's recovery policy determines whether to retry,
+//!   reconcile with the provider or ask an operator.
 //!
-//! Two layers enforce it, because convention is not enforcement:
-//!
-//! 1. **Lint gating** — `clippy.toml` denies `SystemTime::now`, `Instant::now`,
-//!    `OffsetDateTime::now_utc`, `rand::random`, `rand::rng` and
-//!    `Ulid::generate` crate-wide. It covers this crate, not a skill compiled
-//!    in yours.
-//! 2. **Effect-key verification** — on replay, a recomputed key that differs
-//!    from the journaled one quarantines the run rather than diverging silently
-//!    ([`core::StepError::NonDeterminism`]).
+//! See the [guides](https://hupe1980.github.io/agentplane/docs/) for YAML,
+//! Python, MCP tools and deployment options.
 //!
 //! ## Example
 //!
@@ -61,8 +46,7 @@
 //!         cx: &mut StepCtx<'_>,
 //!         input: Tainted<serde_json::Value>,
 //!     ) -> Result<Outcome, agentplane::core::SkillError> {
-//!         // `now()` is a journaled effect: on replay it returns the recorded
-//!         // instant rather than reading the clock again.
+//!         // Replay returns the original timestamp.
 //!         let at = cx.now().await?;
 //!         Ok(Outcome::done(input.map(|v| serde_json::json!({
 //!             "greeted": v, "at": at.to_string(),
@@ -71,16 +55,11 @@
 //! }
 //!
 //! # async fn run(store: Arc<dyn JournalStore>) -> Result<(), Box<dyn std::error::Error>> {
-//! // With the default features, `agentplane::store::RedbStore` is one.
 //! let runtime = Runtime::builder(store).skill(Greet).build();
-//! // Runs are asked for by capability — what the skill `provides`.
 //! let input = Tainted::trusted(serde_json::json!({ "name": "world" }));
 //! let outcome = runtime.start("demo.greet", input).run().await?;
 //! assert!(matches!(outcome.status, RunStatus::Succeeded), "{:?}", outcome.status);
 //!
-//! // Replaying re-executes the deterministic zone and reads every effect back
-//! // from the journal. No clock is read; no tool is called twice. `Strict`
-//! // additionally fails if this build wants an effect the journal lacks.
 //! runtime.replay(outcome.run_id, Mode::Strict).await?;
 //! # Ok(())
 //! # }
@@ -165,18 +144,8 @@ pub mod store;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 
-// A backend feature must deliver its backend.
-//
-// `store` was declared under `redb` alone while holding both backends, so
-// `--no-default-features --features postgres` compiled cleanly, pulled in
-// `tokio-postgres` and `deadpool-postgres`, and exposed *no store module at
-// all* — the Postgres deployment paid for three dependency crates and could not
-// name `PostgresStore`. `just features` reported success throughout, because
-// building a feature and reaching what it names are different questions and it
-// only ever asked the first.
-//
-// These make the compiler ask the second. Naming the type is what a consumer
-// does, so a gate that configures it out fails here rather than in their editor.
+// Compile a reference to each enabled backend. A feature can compile even
+// when a misplaced cfg hides the type an embedder needs.
 #[cfg(feature = "redb")]
 const _: fn() = || {
     let _: Option<&crate::store::RedbStore> = None;

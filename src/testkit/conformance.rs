@@ -28,7 +28,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::core::{CaseId, Digest, EffectKey, RunId, StepId};
+use crate::core::{CaseId, Digest, EffectKey, RunId, StepId, StopMode};
 use crate::journal::{Append, JournalStore, Record, RecordKind};
 
 /// An operator for a battery, on the weakest basis a real caller could use.
@@ -1173,6 +1173,7 @@ fn admitted_under(run: RunId, key: &str) -> Append {
             admitted_by: None,
             served_unchained: false,
             plane_chain: false,
+            conversation: None,
         },
     )
 }
@@ -1206,6 +1207,7 @@ fn admitted(run: RunId) -> Append {
             admitted_by: None,
             served_unchained: false,
             plane_chain: false,
+            conversation: None,
         },
     )
 }
@@ -3043,7 +3045,7 @@ async fn a_stop_request_needs_no_lease(fresh: Factory<'_>, r: &mut Report) {
     }
 
     match store
-        .request_cancel(run, &named("operator"), "stop it")
+        .request_cancel(run, &stop("operator", "stop it", StopMode::Keep))
         .await
     {
         Ok(true) => {}
@@ -3061,7 +3063,7 @@ async fn a_stop_request_needs_no_lease(fresh: Factory<'_>, r: &mut Report) {
     }
 
     match store.cancellation(run).await {
-        Ok(Some(c)) if c.actor == named("operator") && c.reason == "stop it" => {}
+        Ok(Some(c)) if c == stop("operator", "stop it", StopMode::Keep) => {}
         Ok(Some(c)) => r.record(
             "cancellation",
             format!("the stop request read back as {c:?}, which is not what was written"),
@@ -3085,7 +3087,15 @@ async fn a_stop_request_needs_no_lease(fresh: Factory<'_>, r: &mut Report) {
     }
 }
 
-/// A second request must not rewrite who intervened.
+fn stop(actor: &str, reason: &str, mode: StopMode) -> crate::journal::Cancellation {
+    crate::journal::Cancellation {
+        actor: named(actor),
+        reason: reason.to_owned(),
+        mode,
+    }
+}
+
+/// A second request must not rewrite who intervened, or what they chose.
 ///
 /// The obvious implementation is an upsert, and it silently reassigns the
 /// intervention to whoever asked last. Six weeks later "who stopped this run?"
@@ -3096,13 +3106,18 @@ async fn the_first_asker_stays_on_the_record(fresh: Factory<'_>, r: &mut Report)
     let run = RunId::generate();
 
     if !matches!(
-        store.request_cancel(run, &named("alice"), "first").await,
+        store
+            .request_cancel(run, &stop("alice", "first", StopMode::Undo))
+            .await,
         Ok(true)
     ) {
         r.record("cancellation", "the first stop request was not recorded");
         return;
     }
-    match store.request_cancel(run, &named("bob"), "second").await {
+    match store
+        .request_cancel(run, &stop("bob", "second", StopMode::Keep))
+        .await
+    {
         Ok(false) => {}
         Ok(true) => r.record(
             "cancellation",
@@ -3115,7 +3130,7 @@ async fn the_first_asker_stays_on_the_record(fresh: Factory<'_>, r: &mut Report)
         ),
     }
     match store.cancellation(run).await {
-        Ok(Some(c)) if c.actor == named("alice") && c.reason == "first" => {}
+        Ok(Some(c)) if c == stop("alice", "first", StopMode::Undo) => {}
         Ok(other) => r.record(
             "cancellation",
             format!(

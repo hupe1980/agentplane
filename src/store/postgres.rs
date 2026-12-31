@@ -1,69 +1,18 @@
-//! `PostgreSQL`-backed journal.
+//! PostgreSQL journal for workers sharing a store.
 //!
-//! # What this backend is for
+//! The store enforces the same [`JournalStore`] contract as the embedded redb
+//! backend. Both run the `testkit::conformance` suite.
 //!
-//! `SQLite` serves a single process well and cannot serve several. The topology
-//! that needs Postgres is the one where two plane instances share a store, and
-//! there the interesting question is not throughput — it is who arbitrates.
+//! - A partial unique index prevents two announcements for one effect key.
+//! - The append checks the lease epoch in the same transaction as the write.
+//! - Each run numbers records from its own chain head. A database sequence
+//!   would leave gaps when transactions roll back.
 //!
-//! All three of [`JournalStore`]'s guarantees are storage invariants here, in
-//! the same sense they are in `SQLite` and for the same reason: application logic
-//! can be bypassed by the next caller, and a constraint cannot. That matters
-//! more with two writers, not less.
+//! # Connections
 //!
-//! # Where a second backend goes wrong
-//!
-//! Reimplementing prose is how two backends drift. Every guarantee below is
-//! checked by `testkit::conformance`, which is run against this store *and*
-//! against `SQLite` — one battery, so a Postgres-shaped mistake cannot hide behind
-//! a SQLite-shaped test suite.
-//!
-//! Three details are worth stating because each is a plausible way to get it
-//! subtly wrong:
-//!
-//! * **Exactly-once is a partial unique index**, not a `SELECT` then `INSERT`.
-//!   With two writers the read-then-write has a window, and the whole point of
-//!   putting it in the database is that there is no window.
-//!
-//! * **Fencing is a predicate on the write**, evaluated inside the same
-//!   statement that appends. Checking the epoch first and appending second
-//!   re-introduces exactly the gap a paused instance wakes up into.
-//!
-//! * **`seq` comes from the run's own chain**, not from a sequence or an
-//!   identity column. A global sequence would leave gaps — Postgres sequences
-//!   are explicitly non-transactional — and a gap is indistinguishable from a
-//!   deleted record when the chain is verified.
-//!
-//! # TLS: refused rather than half-wired
-//!
-//! This backend connects without a TLS connector, and [`connect`] refuses a URL
-//! that *demands* one (`sslmode=require` or stricter) instead of silently
-//! downgrading it to plaintext. That refusal is deliberate and so is the
-//! absence of the connector: libpq's `sslmode` is a gradation, not a switch —
-//! `require` encrypts **without verifying the certificate**, `verify-ca` checks
-//! the chain but not the hostname, and only `verify-full` does what "TLS" is
-//! usually taken to mean. A connector that verified under `require` would break
-//! every self-signed deployment that asked for exactly what it configured; one
-//! that skipped verification to match libpq would be a security feature that
-//! does not verify certificates. Either mistake is silent, which is the worst
-//! property a transport-security seam can have.
-//!
-//! The deployment shapes this backend serves need no connector, and they are
-//! the ordinary ones:
-//!
-//! * **A co-located database** — a Unix socket or loopback TCP, where the bytes
-//!   never cross a network. `sslmode=disable` says what is true.
-//! * **A TLS-terminating proxy** — pgbouncer, a cloud SQL proxy, a service-mesh
-//!   sidecar — that this store reaches in plaintext locally while the proxy
-//!   speaks verified TLS outward. The proxy is administered by whoever
-//!   administers the certificates, which is where that policy lives anyway.
-//!
-//! A deployment that must speak TLS end-to-end from this process should
-//! terminate it in a sidecar until a connector with the full `sslmode`
-//! gradation is wired; the refusal in [`connect`] is what keeps that gap
-//! visible instead of silently unencrypted.
-//!
-//! [`connect`]: PostgresStore::connect
+//! [`PostgresStore::connect`] uses a plaintext connection and rejects URLs
+//! requiring TLS. Use a local Unix socket or loopback connection. For a remote
+//! database, connect through a local proxy that verifies upstream TLS.
 
 use std::time::Duration;
 
@@ -342,6 +291,8 @@ CREATE TABLE IF NOT EXISTS run_cancel (
     -- string, and a reader of the row cannot tell those apart from a name.
     actor_basis  TEXT   NOT NULL,
     reason       TEXT   NOT NULL,
+    -- Whether finished work is taken back or kept.
+    mode         TEXT   NOT NULL CHECK (mode IN ('undo', 'keep')),
     requested_at BIGINT NOT NULL CHECK (requested_at >= 0),
     PRIMARY KEY (tenant, run_id)
 );
@@ -384,9 +335,7 @@ CREATE INDEX IF NOT EXISTS push_delivery_parked
 #[derive(Debug, Clone)]
 pub struct PostgresStore {
     pool: Pool,
-    /// See the `SQLite` backend: only the store knows a record's chain hash,
-    /// because it assigns `seq` and `prev_hash` in the same transaction that
-    /// writes.
+    /// The store signs after assigning `seq` and `prev_hash` in the append transaction.
     signer: super::signing::Signing,
     /// Names this plane's Merkle log in every checkpoint.
     origin: String,
@@ -434,18 +383,22 @@ impl PostgresStore {
         self
     }
 
-    /// Sign every entry with the key registered for the admitted manifest digest.
+    /// Sign each agent's run with the key registered for its manifest digest,
+    /// and the plane's own acts with `plane`.
     ///
-    /// The binding survives restarts through the first journal entry. Keep
-    /// standalone assessments and ungoverned runs in a separate store.
+    /// A run's first record fixes its key, so the binding survives a restart.
+    /// A run admitted under no registered manifest is refused. A sweep, a
+    /// lifted halt, a released hold or an assessment is nobody's run and is
+    /// signed by the plane.
     ///
     /// # Errors
     /// An empty registry, blank key ID or shared key ID is refused.
     pub fn signing_by_agent(
         mut self,
-        keys: std::collections::BTreeMap<crate::core::Digest, Arc<dyn crate::core::Signer>>,
+        plane: Arc<dyn crate::core::Signer>,
+        agents: std::collections::BTreeMap<crate::core::Digest, Arc<dyn crate::core::Signer>>,
     ) -> Result<Self, StoreError> {
-        self.signer = super::signing::Signing::agents(keys)?;
+        self.signer = super::signing::Signing::agents(plane, agents)?;
         Ok(self)
     }
 
@@ -681,10 +634,7 @@ pub(super) const fn sql_amount(v: u64) -> i64 {
     }
 }
 
-/// Seconds since the epoch, for lease bookkeeping only.
-///
-/// Never enters the journal and never influences a replayed decision — it is
-/// store metadata, exactly as the `SQLite` backend's is.
+/// Wall time for lease metadata only. Replay never reads it.
 #[allow(clippy::disallowed_methods)]
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -2455,8 +2405,7 @@ impl JournalStore for PostgresStore {
     async fn request_cancel(
         &self,
         run: RunId,
-        actor: &crate::core::Operator,
-        reason: &str,
+        stop: &crate::journal::Cancellation,
     ) -> Result<bool, StoreError> {
         let client = self.pool.get().await.map_err(|e| pool_err(&e))?;
         // No fence check, on purpose — see `JournalStore::request_cancel`.
@@ -2464,15 +2413,17 @@ impl JournalStore for PostgresStore {
         // record, so a retried request cannot rewrite who intervened.
         let n = client
             .execute(
-                "INSERT INTO run_cancel (tenant, run_id, actor, actor_basis, reason, requested_at)
-                 VALUES ($1, $2, $3, $4, $5, $6)
+                "INSERT INTO run_cancel \
+                 (tenant, run_id, actor, actor_basis, reason, mode, requested_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
                  ON CONFLICT (tenant, run_id) DO NOTHING",
                 &[
                     &self.tenant_name(),
                     &run.to_string(),
-                    &actor.actor(),
-                    &actor.basis().as_str(),
-                    &reason.to_owned(),
+                    &stop.actor.actor(),
+                    &stop.actor.basis().as_str(),
+                    &stop.reason,
+                    &stop.mode.as_str(),
                     &now_secs().cast_signed(),
                 ],
             )
@@ -2485,7 +2436,7 @@ impl JournalStore for PostgresStore {
         let client = self.pool.get().await.map_err(|e| pool_err(&e))?;
         let row = client
             .query_opt(
-                "SELECT actor, actor_basis, reason FROM run_cancel \
+                "SELECT actor, actor_basis, reason, mode FROM run_cancel \
                  WHERE tenant = $1 AND run_id = $2",
                 &[&self.tenant_name(), &run.to_string()],
             )
@@ -2495,6 +2446,7 @@ impl JournalStore for PostgresStore {
             Ok(Cancellation {
                 actor: super::decode_operator(r.get(0), r.get(1), "run_cancel")?,
                 reason: r.get(2),
+                mode: super::decode_stop_mode(r.get(3))?,
             })
         })
         .transpose()

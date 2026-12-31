@@ -225,7 +225,8 @@ pub struct WokenRuns {
 pub struct Redelivered {
     /// Deliveries this pass completed.
     pub finished: usize,
-    /// Parked waits this pass examined.
+    /// Parked waits, or unfinished starts, this pass examined — whichever are
+    /// more, as each list has the cap to itself.
     ///
     /// The cap is judged on this rather than on `finished`, for the reason the
     /// timer pass counts failed wakes: a tick whose whole batch was still

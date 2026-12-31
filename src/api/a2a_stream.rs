@@ -26,10 +26,10 @@
 //!
 //! # When the stream ends
 //!
-//! The stream stays open across `INPUT_REQUIRED`, which an out-of-band answer
-//! resumes without another client request, and ends when the run concludes —
-//! a withheld conclusion (`AUTH_REQUIRED`) included, which a client follows by
-//! re-subscribing.
+//! The stream stays open across `INPUT_REQUIRED` and `AUTH_REQUIRED`, both of
+//! which end out of band without another client request, and closes at the
+//! task's first terminal state. An operator resuming a failed run afterwards
+//! reopens nothing here.
 //! Intermediaries may reap a very idle connection; reconnecting is safe because
 //! the stream is rebuilt from the journal rather than resumed from memory.
 //!
@@ -40,7 +40,6 @@
 //! until the supervisor gives up and kills it.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::response::sse::{Event, Sse};
 use futures_util::stream::{Stream, StreamExt as _};
@@ -51,15 +50,10 @@ use crate::journal::RecordKind;
 use crate::runtime::Runtime;
 
 use super::a2a::{
-    A2aArtifact, A2aTask, ArtifactCache, StreamSlot, TaskState, cached_artifacts, sealed_state,
+    A2aArtifact, A2aTask, ArtifactCache, TaskState, cached_artifacts, explained, sealed_state,
     task_artifacts,
 };
-
-/// How often a subscriber re-reads the journal when no append wakes it first.
-///
-/// Short enough that a missed wake-up feels live, long enough that a hundred
-/// subscribers are not a hundred reads per millisecond.
-const POLL: Duration = Duration::from_millis(200);
+use super::streams::{StreamSlot, next_append};
 
 /// One `StreamResponse`, as the wire carries it.
 ///
@@ -79,18 +73,19 @@ pub(super) fn status_update(
     run: RunId,
     case: Option<&str>,
     state: TaskState,
+    message_id: &str,
     detail: &str,
 ) -> Value {
     json!({
         "statusUpdate": {
             "taskId": run.to_string(),
-            "contextId": case.unwrap_or(&run.to_string()),
+            "contextId": case.map_or_else(|| run.to_string(), str::to_owned),
             "status": {
                 "state": state,
                 "message": {
-                    "messageId": format!("{run}-{detail}"),
+                    "messageId": message_id,
                     "role": "ROLE_AGENT",
-                    "parts": [{"text": detail}],
+                    "parts": [{"text": explained(detail)}],
                     "taskId": run.to_string(),
                 },
             },
@@ -102,7 +97,7 @@ pub(super) fn artifact_update(run: RunId, case: Option<&str>, artifact: &A2aArti
     json!({
         "artifactUpdate": {
             "taskId": run.to_string(),
-            "contextId": case.unwrap_or(&run.to_string()),
+            "contextId": case.map_or_else(|| run.to_string(), str::to_owned),
             "artifact": artifact,
             "append": false,
             "lastChunk": true,
@@ -148,12 +143,53 @@ pub(super) async fn payloads_for_record(
                     .map(|artifact| artifact_update(run, case, artifact)),
             );
         }
-        payloads.push(status_update(run, case, state, outcome));
+        payloads.push(status_update(
+            run,
+            case,
+            state,
+            &format!("{run}-{outcome}"),
+            outcome,
+        ));
         return Ok(payloads);
     }
-    Ok(progress_of(record.kind())
-        .map(|(state, detail)| vec![status_update(run, case, state, &detail)])
-        .unwrap_or_default())
+    Ok(progress_at(runtime, record, case)
+        .await?
+        .into_iter()
+        .map(|(_, update)| update)
+        .collect())
+}
+
+/// The status update one record that does not conclude the run stands for.
+///
+/// A conversation coming to rest says its answer, read as of this record, so a
+/// subscriber that reconnects is told the same.
+async fn progress_at(
+    runtime: &Runtime,
+    record: &crate::journal::Record,
+    case: Option<&str>,
+) -> Result<Option<(TaskState, Value)>, crate::core::RuntimeError> {
+    let run = record.body.run;
+    let Some((state, detail)) = progress_of(record.kind()) else {
+        return Ok(None);
+    };
+    if let RecordKind::RunSuspended {
+        reason: crate::core::SuspendReason::AwaitingEvent { kind, .. },
+    } = record.kind()
+        && kind == crate::core::CONVERSATION_MESSAGE
+    {
+        let mut said = runtime
+            .journal()
+            .read(run, 1)
+            .await
+            .map_err(crate::core::RuntimeError::Store)?;
+        said.retain(|r| r.seq() <= record.seq());
+        if let Some(answer) = super::a2a::awaited_answer(&said) {
+            let id = format!("{run}-{}", record.seq());
+            return Ok(Some((state, status_update(run, case, state, &id, &answer))));
+        }
+    }
+    let id = format!("{run}-{detail}");
+    Ok(Some((state, status_update(run, case, state, &id, &detail))))
 }
 
 /// Whether a state ends the stream.
@@ -255,17 +291,30 @@ fn frames(
                     }
                     yield Ok(stream_response(
                         &id,
-                        &status_update(run, case.as_deref(), state, outcome),
+                        &status_update(
+                            run,
+                            case.as_deref(),
+                            state,
+                            &format!("{run}-{outcome}"),
+                            outcome,
+                        ),
                     ));
-                    done = true;
+                    // The first ending is the task's last word: a resume already
+                    // in this batch is not this subscriber's news. A withheld
+                    // conclusion is a pause, and the stream waits it out.
+                    done = closes(state);
+                    if done {
+                        break;
+                    }
                     continue;
                 }
-                if let Some((state, detail)) = progress_of(record.kind()) {
-                    yield Ok(stream_response(
-                        &id,
-                        &status_update(run, case.as_deref(), state, &detail),
-                    ));
-                    done |= closes(state);
+                match progress_at(&runtime, record, case.as_deref()).await {
+                    Ok(Some((state, update))) => {
+                        yield Ok(stream_response(&id, &update));
+                        done |= closes(state);
+                    }
+                    Ok(None) => {}
+                    Err(_) => return,
                 }
             }
             if done {
@@ -282,16 +331,7 @@ fn frames(
             if runtime.is_draining() {
                 return;
             }
-            // Woken by the next append, or by the poll if the hint never comes:
-            // the poll is what keeps a missed wake-up a delay and not a stall.
-            match follower.as_mut() {
-                Some(watch) => {
-                    if let Ok(None) = tokio::time::timeout(POLL, watch.changed()).await {
-                        follower = None;
-                    }
-                }
-                None => tokio::time::sleep(POLL).await,
-            }
+            next_append(&mut follower).await;
         }
     };
 
@@ -400,6 +440,71 @@ mod tests {
             1,
             "a draining instance must yield the snapshot and stop; it produced {} events",
             collected.len()
+        );
+    }
+
+    /// Conclude a run in the journal, as each given outcome in turn, and
+    /// collect what a subscriber that was there from the start is sent.
+    async fn streamed(outcomes: &[&str]) -> Vec<String> {
+        use crate::journal::{Append, JournalStore, RecordKind};
+        let store = Arc::new(crate::store::RedbStore::open_in_memory().expect("store"));
+        let runtime = crate::runtime::Runtime::builder(
+            Arc::clone(&store) as Arc<dyn crate::journal::JournalStore>
+        )
+        .build();
+        let run = RunId::generate();
+        let lease = store
+            .acquire(run, "stream-test", std::time::Duration::from_secs(60))
+            .await
+            .expect("lease");
+        for outcome in outcomes {
+            store
+                .append(
+                    lease.epoch,
+                    vec![Append::new(
+                        run,
+                        RecordKind::RunConcluded {
+                            outcome: (*outcome).to_owned(),
+                            output: None,
+                            reason: None,
+                            exhaustion: None,
+                            live_spend: crate::core::Spend::default(),
+                            chain_head: crate::core::Digest::ZERO,
+                        },
+                    )],
+                )
+                .await
+                .expect("append");
+        }
+        let working = crate::api::a2a::task_of(run, TaskState::Working, "accepted", None);
+        let events: Vec<_> = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            frames(runtime, Arc::default(), run, None, json!(1), working, 1).collect(),
+        )
+        .await
+        .expect("the stream never closed on a terminal state");
+        events
+            .into_iter()
+            .map(|event| format!("{:?}", event.expect("infallible")))
+            .collect()
+    }
+
+    /// **A pause is not the end of the stream, and the end is the end.** A
+    /// withheld run continues when its authority is restored, so its subscriber
+    /// hears how it finishes; an operator resuming a failed run afterwards
+    /// sends nothing more on a task already reported failed.
+    #[tokio::test]
+    async fn a_stream_waits_out_a_pause_and_stops_at_the_first_ending() {
+        let events = streamed(&["withheld", "failed", "cancelled"]).await;
+        let said = events.join("\n");
+        assert!(said.contains("TASK_STATE_AUTH_REQUIRED"), "{said}");
+        assert!(
+            said.contains("TASK_STATE_FAILED"),
+            "the stream closed on a pause: {said}"
+        );
+        assert!(
+            !said.contains("TASK_STATE_CANCELED"),
+            "a finished task changed state on its own stream: {said}"
         );
     }
 }

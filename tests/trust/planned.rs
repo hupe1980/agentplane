@@ -609,6 +609,68 @@ async fn a_parse_runs_on_the_quarantined_model() {
     );
 }
 
+/// Counts what a plane forwards live.
+#[derive(Debug, Default)]
+struct Forwarded(std::sync::atomic::AtomicUsize);
+
+impl agentplane::runtime::RunStreamObserver for Forwarded {
+    fn event(
+        &self,
+        _run: agentplane::core::RunId,
+        _event: Tainted<agentplane::model::ModelStreamEvent>,
+    ) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// **Neither the plan nor what the quarantined model read is shown as the
+/// agent speaking.** Both are data the run works with.
+#[tokio::test]
+async fn a_plan_and_its_parse_are_not_forwarded_live() {
+    let manifest = Manifest::parse(PARSING).expect("parse");
+    let provider = agentplane::testkit::FakeProvider::new();
+    provider.streaming();
+    provider.will_answer(plan(parsing_plan()));
+    provider.will_answer(plan(json!({
+        "email": "bob@x",
+        "have_enough_information": true
+    })));
+    let catalog = Arc::new(ToolCatalog::new().allow(
+        ToolId::new("web", "fetch"),
+        ToolSafety::read_only().max_sensitivity(agentplane::core::Sensitivity::Internal),
+    ));
+    let seen = Arc::new(Forwarded::default());
+    let store: Arc<dyn JournalStore> =
+        Arc::new(agentplane::store::RedbStore::open_in_memory().expect("store"));
+    let rt = Runtime::builder(store)
+        .provider(
+            "fake",
+            Arc::clone(&provider) as Arc<dyn agentplane::model::ModelProvider>,
+        )
+        .tools(
+            catalog,
+            Arc::new(Recorder::default()) as Arc<dyn ToolClient>,
+        )
+        .agent(Agent::new(&manifest))
+        .observe_model_streams(Arc::clone(&seen) as Arc<dyn agentplane::runtime::RunStreamObserver>)
+        .build();
+    let out = rt
+        .start(
+            "read.contact",
+            Tainted::trusted(json!({ "url": "https://example.com" })),
+        )
+        .run()
+        .await
+        .expect("run");
+    assert_eq!(out.status, RunStatus::Succeeded);
+    assert_eq!(provider.asked().len(), 2, "one planning call, one parse");
+    assert_eq!(
+        seen.0.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a plan or an extraction was forwarded as the agent's words"
+    );
+}
+
 /// The quarantined role's own ceilings govern its calls, not just its name.
 ///
 /// `max_tokens` and `reasoning_effort` are declared per role, inside the

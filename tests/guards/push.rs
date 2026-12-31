@@ -557,3 +557,18 @@ async fn the_sealed_push_store_due_in_matches_the_paging_default() {
     ) as Arc<dyn PushStore>;
     agentplane::testkit::conformance_push::pin_due_in_against_the_default(sealed).await;
 }
+
+/// **A token no header can carry is refused at registration**, where the
+/// caller hears about it, and the refusal does not quote it.
+#[test]
+fn an_unsendable_push_token_is_refused_at_registration() {
+    use agentplane::push::{PushSender, PushTransport as _};
+    let sender = PushSender::new(PushPolicy::new().allow_host("hooks.example.com"));
+    let mut config = config("https://hooks.example.com/a2a");
+    config.token = Some(agentplane::core::Secret::new("session-7"));
+    sender.validate(&config).expect("a sendable token");
+    config.token = Some(agentplane::core::Secret::new("CANARY\r\nx-injected: 1"));
+    let error = sender.validate(&config).expect_err("an unsendable token");
+    assert!(matches!(error, PushError::Malformed(_)), "{error}");
+    assert!(!error.to_string().contains("CANARY"), "{error}");
+}

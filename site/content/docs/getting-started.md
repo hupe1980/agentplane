@@ -1,21 +1,31 @@
 +++
 title = "Getting started"
-description = "Run an agent, recover after a crash and verify its journal."
+description = "Run an agent without an API key, inspect the journal and recover interrupted work. Choose the CLI or embed the runtime in Rust."
 weight = 1
 
 [extra]
+search_title = "Get started with Rust or the CLI"
 group = "Start here"
 +++
 
-Run the recovery example, then try a manifest or embed the runtime in your application. For Python, start with the [bindings guide](@/docs/python.md).
+Start with the example that fits your project. You can run each one independently.
 
-## 1. Replay an interrupted run {#see-it-work-first}
+- **CLI** — [Run the YAML summariser](#an-agent-with-no-rust) or [build a support agent](@/docs/first-agent.md).
+- **Rust** — [Simulate a crash](#see-it-work-first) or [write a skill](#add-the-crate).
+- **Python** — [Save and replay a run](@/docs/python.md#run-and-replay).
+- **Existing framework** — [Call a tool through a Cedar policy](#zero-to-governed).
+
+## 1. Recover an interrupted run {#see-it-work-first}
+
+This example uses a counter in place of an external service. You need Git and Rust 1.94.1 or later.
 
 ```sh
 git clone https://github.com/hupe1980/agentplane
 cd agentplane
 cargo run --example durable_pipeline
 ```
+
+Compare the call counts in the abbreviated output.
 
 ```
 1. live run      → Succeeded
@@ -29,20 +39,16 @@ cargo run --example durable_pipeline
    resumed        → Succeeded
    external calls: 3 — stage 0 was replayed, not repeated
 
-4. changed build → Quarantined("non-determinism at seq 8: expected ek:cf87…")
+4. changed build → Quarantined("non-determinism at seq 8: history performed `clock.now` here and this build asks for `test.stage-2` …")
 
 5. all journals verify — no record was altered after the fact
 ```
 
 The call counter stays at three during replay. After the simulated crash, recovery resumes at stage 1. Changing the workflow produces a different effect key, so the runtime quarantines the run.
 
-## 2. An agent with no Rust 📄 {#an-agent-with-no-rust}
+## 2. Run an agent from YAML {#an-agent-with-no-rust}
 
-If the agent is a prompt, a model and a result shape, it needs no program at all
-— a file and a key are the whole thing. (Prefer to build this up one command at
-a time, with each refusal explained as you hit it? That is
-[your first agent](@/docs/first-agent.md), the step-by-step tutorial; this
-section is the condensed version.)
+Save this as `summariser.yaml`. The output schema requires a single string field called `summary`. The fake provider fills that field with a predictable value so you can check the result.
 
 ```yaml
 # summariser.yaml
@@ -67,31 +73,31 @@ spec:
 ```
 
 ```sh
-brew install hupe1980/tap/agentplane    # or: cargo install agentplane --features cli
-
-agentplane init agent.yaml              # or start from a starter that validates
+brew install hupe1980/tap/agentplane
 agentplane validate summariser.yaml
-agentplane digest   summariser.yaml     # what a registry pins
-agentplane run      summariser.yaml --input '{"ticket": "printer on fire"}'
-agentplane schema                       # the format as a JSON Schema
+agentplane run summariser.yaml --store runs.redb --input '{"ticket":"printer offline"}'
 ```
 
-For editor autocomplete and inline errors while writing the file, put the
-published schema in a modeline — see
-[the manifest reference](@/docs/manifest.md#editor-validation):
+You can also install the CLI with `cargo install agentplane --features cli-full`.
+The command prints `{"summary":"fake"}` to stdout and a run ID to stderr. Copy that ID, including the `run_` prefix, into `RUN_ID` below.
+
+```sh
+RUN_ID=run_REPLACE_ME
+agentplane history "$RUN_ID" --store runs.redb
+agentplane replay "$RUN_ID" --store runs.redb --manifest summariser.yaml --strict
+```
+
+Look for `EffectStarted` and `EffectDone` in the history and `verified` in the replay result. **Keep `--strict` for offline verification.** Without it, replay can resume unfinished work and make new calls. Without `--store`, a run uses an in-memory journal that disappears when the process exits.
+
+For editor completion and inline errors, add this [schema directive](@/docs/manifest.md#editor-validation) at the top of the YAML file.
 
 ```yaml
 # yaml-language-server: $schema=https://hupe1980.github.io/agentplane/agent.schema.json
 ```
 
-`--input -` reads stdin, the convention every pipe-shaped tool honours. A
-recorded run is re-executed with its own verb — `agentplane replay <run-id>
---store runs.redb --manifest summariser.yaml`, plus `--strict` to verify rather
-than resume, under the same manifest or an [edited one](@/docs/operations.md#strict-replay) — and `agentplane card <manifest> --url <base>` prints the Agent
-Card a served manifest would advertise, so what a peer will see is reviewable
-before anything listens on a socket.
+Use `--input -` to read JSON from stdin. `agentplane digest summariser.yaml` prints the revision to pin. To check a change before deployment, [replay with an edited manifest](@/docs/operations.md#strict-replay).
 
-Or with no Rust toolchain at all:
+To try the same file with Docker, mount the directory read-only and disable the container’s network.
 
 ```sh
 docker run --rm --read-only --network none -v "$PWD:/work:ro" \
@@ -99,32 +105,26 @@ docker run --rm --read-only --network none -v "$PWD:/work:ro" \
   run /work/summariser.yaml --input '{"ticket": "printer on fire"}'
 ```
 
-`--read-only --network none` check the claim: the default journal is in memory
-and the fake driver needs no network, so the first run needs neither a disk nor
-the internet. The image's own smoke test runs exactly this way.
+The default image includes the model providers. Use `:full` for MCP, the A2A server, the operator API, Cedar or PostgreSQL. Both images run as a non-root user and contain no shell.
 
-The image is distroless, nonroot, has no shell, and is published multi-arch,
-cosign-signed and with SLSA provenance and an SBOM bound to the digest.
-`:slim` — the default and `:latest` — carries every model provider; `:full`
-adds MCP, the A2A peer server, the operator HTTP surface, Cedar, key rings,
-governed media and Postgres. The split is about **surface**, not size: `:slim`
-contains no HTTP server and no database client.
+### Connect an MCP tool {#tools-still-without-rust}
 
-### Tools, still without Rust
-
-`execution.kind: tool-calling` runs the loop from a file, and a loop needs
-tools. The manifest grants `tool://tickets/read`; **which transport reaches `tickets`** is named on
-the command line, exactly as a model's base URL is:
+The manifest grants `tool://tickets/read`. The `--mcp` flag maps `tickets` to a command or URL, so deployments can change transport without editing the grant. This example needs Python 3.
 
 ```sh
-agentplane run examples/tool-calling.yaml \
+curl -fsSLO https://raw.githubusercontent.com/hupe1980/agentplane/main/examples/tool-calling.yaml
+curl -fsSLO https://raw.githubusercontent.com/hupe1980/agentplane/main/examples/mcp-server.py
+
+agentplane mcp check tool-calling.yaml --mcp "tickets=python3 mcp-server.py"
+agentplane run tool-calling.yaml \
   --input '{"ticket": "T-1"}' \
-  --mcp "tickets=python3 examples/mcp-server.py"
+  --mcp "tickets=python3 mcp-server.py"
 ```
 
-An agent's declaration — and therefore its digest — must not change when it
-moves between a laptop and a cluster, so grants are reviewed and wiring is
-deployed. A grant naming a server nobody wired is **refused at build**:
+`mcp check` compares the server's listing with the grants and calls no tool.
+[What it reports](@/docs/cookbook.md#discover-is-a-diff-not-a-source).
+
+If the manifest grants a tool but no transport reaches it, startup fails.
 
 ```text
 agentplane: agent 'ticket-desk' declares `execution.kind: tool-calling` and grants
@@ -133,10 +133,10 @@ one: `--mcp tickets=<command-or-url>` for an MCP server, or `--peer <name>=<url>
 an A2A peer
 ```
 
-An existing Streamable HTTP server can serve the same grant:
+For a remote MCP server, replace the command with its Streamable HTTP URL.
 
 ```sh
-agentplane run examples/tool-calling.yaml --input '{"ticket":"T-1"}' \
+agentplane run tool-calling.yaml --input '{"ticket":"T-1"}' \
   --mcp tickets=https://tickets.internal/mcp
 ```
 
@@ -146,17 +146,18 @@ host and path. The client disables redirects and ambient proxies. The
 `:full` image includes this transport and needs no tool runtime installed.
 
 A command value starts a child process. Arguments split on whitespace and run
-directly without a shell. The child needs its runtime or a mounted static
-binary. Enable `cli,mcp-http` for remote servers or `cli,mcp-stdio` for child
-processes when compiling your own CLI.
+directly without a shell. The child gets `PATH`, `HOME`, locale and
+temporary-directory settings and no other variable. Hand it a credential by
+name with `--mcp-env tickets=TICKETS_API_KEY`. Keep the value out of the command line.
 
-### Hosting it, still without Rust
+The images contain no Python, Node or shell. In a container, use `:full` and
+reach the server by URL, or mount a static binary.
 
-A manifest can also be **served** — the A2A 1.0 peer surface that passes the
-protocol project's own conformance kit, an MCP listener a framework calls tools
-on, and the operator API — started from the same file.
+### Serve an agent {#hosting-it-still-without-rust}
 
-#### From nothing to a governed call {#zero-to-governed}
+Use `agentplane serve` to expose an agent to A2A peers and optionally to MCP clients and operators. The following walkthrough uses a local container build with the same features as the full image.
+
+#### Create a ticket through a policy check {#zero-to-governed}
 
 **Six commands** take an empty directory to a ticket created through the OpenAI Agents SDK. Install `git`, `docker` with Compose, `just` and `uv`. The client needs no model key.
 
@@ -173,7 +174,7 @@ The client opens a support ticket, requests a priority the Cedar policy forbids,
 
 Run `docker compose -f plane/compose.yaml -f agentplane/examples/frameworks/compose.tools.yaml down` when finished. To try the summariser, start the generated base Compose file with its matching released image and run one of the `quickstart.py` clients below. The base starter uses a deterministic provider. Its three listeners bind to loopback and its generated token and store credential files have mode 0600.
 
-| Framework | Door | Quickstart |
+| Framework | Client | Quickstart |
 |---|---|---|
 | OpenAI Agents SDK | MCP — `MCPServerStreamableHttp` | `examples/frameworks/openai-agents/` |
 | LangGraph | MCP — `langchain-mcp-adapters` | `examples/frameworks/langgraph/` |
@@ -181,177 +182,71 @@ Run `docker compose -f plane/compose.yaml -f agentplane/examples/frameworks/comp
 | Google ADK | MCP — `McpToolset`; A2A — `RemoteA2aAgent` | `examples/frameworks/google-adk/` |
 | Microsoft Agent Framework | MCP — `MCPStreamableHTTPTool`; A2A — `A2AAgent` | `examples/frameworks/microsoft-agent-framework/` |
 
-Each is one file that imports nothing of this project. `requirements.txt` pins
-its framework exactly; `requirements.lock` pins the whole dependency closure
-with hashes, which `uv pip install --require-hashes -r requirements.lock`
-checks — how CI installs every one before walking it against the `:full` image.
-With no `QUICKSTART_MODEL` set, each drives the framework's own MCP client
-without a model key; set it (with that provider's key) and the framework's
-model decides. The A2A half runs when `AGENTPLANE_PEER_TOKEN` holds the
-`peer-1` token. The plane governs the tool call, not the framework's loop.
+Each directory contains a `quickstart.py` and a hashed `requirements.lock`. By default, the client calls MCP directly. Set `QUICKSTART_MODEL` and the provider key to let a model choose the call. For A2A, set `AGENTPLANE_PEER_TOKEN` to the `peer-1` token. [Framework integration](@/docs/interop.md#frameworks)
 
-#### By hand
+#### Start a local server with the CLI {#by-hand}
+
+From the repository root, use a `cli-full` build and OpenSSL. Run this in a fresh shell. The temporary directory holds the credentials and the journal.
 
 ```sh
-# The shipped token file holds placeholders `serve` refuses: generate the tokens.
+work=$(mktemp -d)
 sed -e "s/replace-me:peer-a:openssl-rand-hex-32/$(openssl rand -hex 32)/" \
     -e "s/replace-me:ops-alice:openssl-rand-hex-32/$(openssl rand -hex 32)/" \
     -e "s/replace-me:app-1:openssl-rand-hex-32/$(openssl rand -hex 32)/" \
-    examples/serve-tokens.yaml > tokens.yaml
+    examples/serve-tokens.yaml > "$work/tokens.yaml"
 
 agentplane serve examples/served.yaml \
-  --url http://localhost:8080/a2a \
+  --addr 127.0.0.1:8080 \
+  --url http://127.0.0.1:8080/a2a \
   --policy examples/serve-policy.cedar \
-  --tokens tokens.yaml \
+  --tokens "$work/tokens.yaml" \
   --operator-addr 127.0.0.1:9090 \
   --mcp-addr 127.0.0.1:8081 \
-  --store ./served.redb
-
-curl http://localhost:8080/.well-known/agent-card.json
-curl "http://localhost:9090/runs?outcome=quarantined" -H 'authorization: Bearer …'
+  --store "$work/served.redb"
 ```
 
-`serve` refuses a token shorter than 32 bytes, and it refuses the file's
-placeholders by name: a credential copied out of a public repository is one
-every reader holds. The bearer for the operator surface is the `ops-alice` line
-of `tokens.yaml`.
-
-That second URL is the operator surface: **off unless asked for and on its own
-listener**, away from the address a peer holds. The separation is enforced by
-**policy**, not by the port: in `serve-policy.cedar` the `peer` role reaches the
-A2A actions and the `operator` role the API ones, so a peer token that reaches
-the operator socket is still refused.
-
-`--mcp-addr` serves every agent in the file as MCP tools over Streamable HTTP,
-at `http://127.0.0.1:8081/mcp` — the URL and bearer header an agent framework
-in any language is configured with. Same token file, same policy, asked as
-`mcp:*` actions: the `app-1` line's `framework` role reaches them. A call is
-admitted as that caller, and its arguments arrive as untrusted data from
-`peer:app-1`. It needs the `mcp-server-http` feature, which the `:full` image
-has; [MCP, being served](@/docs/interop.md#mcp-being-served) has the rest.
-
-**What the shipped policy grants.** `peer` reaches the A2A actions a peer needs,
-`framework` the `mcp:*` caller actions, and `operator` the read and task verbs
-plus the on-call verbs — `api:halt.place`, `api:halt.lift`, `api:run.cancel`,
-`api:run.abandon`, `api:effect.reconcile`, `api:hold.place`, `api:hold.release`
-— so an incident is not the first time a verb is denied. It does not permit
-`data:release`, so a run that reaches a typed release is refused: which labels
-may leave is a deployment's decision, and the file carries the rule to
-uncomment beside the [release gate](@/docs/security.md#information-flow-labels)
-it controls. Cedar denies what no rule permits, and the caller is told only that
-it was declined.
-
-`--push-host <host>` (repeatable) turns on **A2A push notifications** to that
-exact host. Without one, push is not wired and the Agent Card advertises it as
-*absent*. That flag is the whole of the configuration: `PushSender` owns
-HTTPS-only, the all-answer public-IP check, DNS pinning, manual redirects, the
-timeout and secret redaction. The grant is checked at **registration** as well
-as at delivery, so a peer learns straight away:
-
-```text
-this deployment does not permit webhooks to 'evil.example.net'
-a webhook URL must be https — the payload describes a task, and sending it in
-clear to an address the recipient chose is a disclosure
-```
-
-A peer also needs `a2a:task.push` in the policy set, and that gate runs
-**first**: a policy that omits it declines with the uniform *this request was
-not permitted*, saying nothing about the URL.
-
-A served plane also **sweeps**: deadlines warn and breach, tasks expire, dead
-letters are retired, and due timers fire, every `--sweep-every` seconds (30 by
-default, `0` to drive it from your own scheduler). Without it a run that sleeps,
-waits on an event, or opens a human task never makes progress.
-
-And it **drains**. `SIGTERM` or `SIGINT` stops it accepting, answers what it has
-in hand, and gives the runs already executing `--drain-secs` (25 by default) to
-finish. Without that a deploy cuts runs mid-tool-call, which the journal can only
-report as *this call may or may not have happened* — see [stopping an
-instance](@/docs/operations.md#stopping-an-instance).
-
-Refused rather than defaulted:
-
-- **`--policy`** — a Cedar policy file, or a bundle directory. A permissive engine and no engine are the
-  same behaviour, and only one of them looks governed.
-- **`--tokens`** — a file of bearer tokens naming callers
-  (`AGENTPLANE_TOKENS_FILE`). An unknown credential is refused rather than
-  becoming an anonymous caller. An entry may carry a
-  `scope` (and a `not_after`), which becomes that caller's own delegation
-  chain: every run it starts is admitted under it and recorded as acting for
-  the caller, not for the plane.
-- **`--store`** — a served task's id is a promise it can be fetched again, and
-  an in-memory journal breaks that promise at the next restart. `run` may
-  journal to memory because it exits with its answer.
-- **A room** — A2A serves the file's one `topology.role: orchestrator`, and
-  refuses a room without exactly one, because A2A's card path is well-known and
-  singular. `--mcp-addr` serves every agent in it, or those `--mcp-agent`
-  names.
-
-`served.yaml` differs from `summariser.yaml` in two places. `spec.input` is the
-shape a caller is offered, which serving over MCP requires. The interesting one
-is `security.max_sensitivity_egress: internal`. A message from a
-peer arrives labelled `Internal` — it came from outside — while `--input` on
-your own command line arrives `Public`. Without that line the peer's text cannot
-reach the model, and the run fails with *sensitivity Internal exceeds sink
-'model.complete' ceiling Public*. An agent that may talk to strangers says so in
-the reviewed file.
-
-Needs `--features cli,a2a-server,cedar`; a build without them says so and names
-the flag. The `:full` image is built with them.
-
-This exact file uses the deterministic fake driver, so the first run needs
-**no API key and no network**. To go live, change the provider and model in the
-file (that intentionally changes its digest) and export the matching key: the
-`cli` feature already carries every model provider, Bedrock included.
-
-A file may hold **several** manifests separated by `---`, exactly as
-Kubernetes packages resources — so a multi-agent room (an orchestrator
-granted its specialists as `tool://agent/...` tools) deploys and runs as one
-file with no Rust anywhere. Each document keeps its own digest: the file is
-packaging, not identity. `agentplane run room.yaml` starts at the room's one
-declared orchestrator; say `--capability` when the file leaves any doubt.
-
-Every verb takes only its own flags — `agentplane run --push-host …` does not
-parse, because the flag lives on `serve`'s struct. Deployment wiring also reads
-`AGENTPLANE_STORE`, `AGENTPLANE_TENANT`, `AGENTPLANE_URL`, `AGENTPLANE_POLICY`,
-`AGENTPLANE_TOKENS_FILE`, `AGENTPLANE_ADDR`, `AGENTPLANE_OPERATOR_ADDR`,
-`AGENTPLANE_MCP_ADDR`, `AGENTPLANE_SWEEP_EVERY`, `AGENTPLANE_DRILL_EVERY`, `AGENTPLANE_DRAIN_SECS` and
-`AGENTPLANE_LOG_FORMAT`, with the flag winning when both are given.
-`agentplane <verb> --help` is generated from the same structs that enforce the
-flags.
-
-The answer goes to stdout and everything else to stderr, so it pipes. A run that
-did not succeed — refused by policy, exhausted or failed — exits `1`. A run that
-stopped to **wait** — for a person, a timer or an event — exits `3`, and prints
-what it waits for and the commands that move it on, naming the store and the
-tenant it ran on (a `postgres://` password is left out; a store taken from
-`AGENTPLANE_STORE` is printed as that variable). A command this binary refuses —
-a bad flag, an unknown capability or tenant, a manifest the plane will not
-assemble from — exits `2`, a store it cannot reach `4`, and an answer `--limit`
-cut short `5` —
-the whole table is at the foot of `agentplane --help` and in
-[operations](@/docs/operations.md#exit-statuses).
-
-Every `run` opens or joins a **case**, because oversight, obligations and
-`$correlation/<namespace>` memory subjects all live on one. With no
-`--correlate` the run gets a case of its own; `--correlate customer=C-7`
-(repeatable) joins the open case that key belongs to. So a manifest with
-`spec.oversight` runs from a terminal end to end —
-`examples/approval.yaml` is one:
+In a second terminal, check the public Agent Card.
 
 ```sh
-agentplane run examples/approval.yaml --input '{"ticket": "T-1"}' --store runs.redb
-# run run_01… is waiting for a person to decide task_…   (exit 3)
-agentplane tasks  --store runs.redb                      # the worklist
-agentplane decide task_… approve --reason "checked" --actor ada --store runs.redb
-agentplane replay run_01… --manifest examples/approval.yaml --store runs.redb
-agentplane history run_01… --store runs.redb             # its journal, record by record
+curl -fsS http://127.0.0.1:8080/.well-known/agent-card.json
 ```
 
-A run that calls an A2A peer (`--peer`) also needs `--acting-as <subject>`: a
-peer call is made on somebody's behalf, and the flag names whose. `--peer`
-needs the `a2a` feature, and `--mcp` needs `mcp-stdio` for commands or `mcp-http` for URLs →
-[which verb needs which feature](@/docs/operations.md#cli-features).
+Look for the summariser and its A2A URL. Press Ctrl-C in the first terminal when finished. Keep the directory if you want to restart with the same tokens and history.
+
+`serve` requires a policy, credentials and a persistent store. It rejects the sample placeholders and tokens shorter than 32 bytes. In this example, the token identifies the caller and Cedar decides which actions the caller may take.
+
+| Listener | Caller | Access granted by the sample policy |
+|---|---|---|
+| A2A on port 8080 | `peer-a` | Send a message, read or continue a task, request push notifications |
+| [MCP over HTTP](@/docs/interop.md#mcp-being-served) on port 8081 at `/mcp` | `app-1` | List and call tools, follow tasks, read prompts and resources |
+| Operator API on port 9090 | `ops-alice` | Inspect runs, decide tasks, stop work, reconcile effects and manage holds |
+
+The sample policy denies `data:release`. Review the [release rules](@/docs/security.md#information-flow-labels) before allowing a change to a value’s sensitivity or trust. Push delivery also needs an explicit `--push-host` for each destination.
+
+`examples/served.yaml` adds two declarations to the local summariser. The `spec.input` schema tells MCP clients what to send. The `security.max_sensitivity_egress: internal` setting lets the model receive peer input, which carries the `Internal` label. The default ceiling only allows `Public` data, including local CLI input.
+
+The server checks timers, deadlines and waiting tasks every 30 seconds by default. Set `--sweep-every 0` only if you drive the sweep yourself. On shutdown it gives active runs 25 seconds to finish by default. [Configure graceful shutdown](@/docs/operations.md#stopping-an-instance).
+
+#### Resume a run after approval {#resume-after-approval}
+
+A CLI run creates its own case by default. Use `--correlate customer=C-7` to join an open case by key. The following example opens a task, prints the run and task IDs, and exits with status `3` to indicate that it’s waiting.
+
+```sh
+agentplane run examples/approval.yaml --input '{"ticket":"T-1"}' --store runs.redb
+agentplane tasks --store runs.redb
+```
+
+Replace the two IDs below with the ones from your run. After the decision, replay **without** `--strict` so the run can continue and perform new work.
+
+```sh
+TASK_ID=task_REPLACE_ME
+RUN_ID=run_REPLACE_ME
+agentplane decide "$TASK_ID" approve --reason "checked" --actor ada --store runs.redb
+agentplane replay "$RUN_ID" --manifest examples/approval.yaml --store runs.redb
+agentplane history "$RUN_ID" --store runs.redb
+```
+
+For scripts, read the answer from stdout and diagnostics from stderr. See [exit statuses](@/docs/operations.md#exit-statuses) and [CLI features](@/docs/operations.md#cli-features).
 
 ### Which credentials does my model need? {#model-credentials}
 
@@ -371,11 +266,9 @@ Ollama accepts keyless requests at `http://localhost:11434`. A custom
 Responses endpoint ignores `OPENAI_API_KEY`.
 [Run a local model and send images](@/docs/cookbook.md#run-a-hugging-face-model-locally).
 
-### Trying it on a page {#trying-it-on-a-page}
+### Inspect a run in the browser {#trying-it-on-a-page}
 
-`redb` admits one writer process, so while something holds the store the
-verbs above are locked out of it. `agentplane dev` holds it and carries them:
-it builds the plane exactly as `run` does and serves one page for it.
+Use the `dev` feature to inspect an agent on your machine. Run the following from the repository root with a binary built using `cargo install --path . --locked --features dev`.
 
 ```sh
 agentplane dev examples/approval.yaml
@@ -390,123 +283,77 @@ agentplane dev examples/approval.yaml
 <figcaption>A run of <code>examples/room.yaml</code> as a timeline, each call with its duration and the consultation linked to the sub-run that answered it.</figcaption>
 </figure>
 
-Open the printed URL. The page lists every run in the store with its status,
-and for the one you pick:
+Open the printed URL. Choose a run to see its journal, model output and tool durations. The conversation view shows the inputs and responses that produced the result. Follow a consultation to its child run.
 
-- shows what its model is writing, as it writes it;
-- shows its journal as a timeline, filterable and expandable record by record,
-  or as the conversation its model calls held — hidden characters shown as
-  `\u{…}`, each call with its duration, each consultation linked to the
-  sub-run that answered it;
-- starts, cancels and re-runs runs (the input pre-filled from the agent's
-  declared schema), and delivers the event a run waits for;
-- decides tasks — a consultation's approval showing what the consulted agent
-  may do, a call's approval taking amended arguments;
-- strict-replays a run, or every run, against the file as it is now, and
-  exports the store beside the export's verification.
+You can also start or cancel a run, deliver a waiting event, decide a task, replay against the current manifest or export and verify the store.
 
 <figure class="screenshot">
 <picture>
 <source srcset="../../dev-page-conversation-dark.png" media="(prefers-color-scheme: dark)">
 <img src="../../dev-page-conversation-light.png" alt="The dev page conversation view, showing the system prompt, the input, and the model calling the consulted agent" width="1280" height="860" loading="lazy">
 </picture>
-<figcaption>The same run as the conversation its model calls held.</figcaption>
+<figcaption>The conversation view for the same run.</figcaption>
 </figure>
 
-Saving the manifest rebuilds the plane; a file that does not parse leaves the
-running one in place and says why.
+The page reloads a valid manifest on save. If validation fails, it displays the error and keeps the previous version running.
 
-It is for the agent's author on their own machine — not a deployment surface,
-not a reviewer page and not an editor. It listens on loopback only, behind a
-token minted per process; keeps its journal in memory, or in a `--scratch
-<dir>` it created and marked, following no symbolic link; and refuses any
-other store, a tenant other than
-`dev`, and `--mcp` or `--peer` without `--allow-live`, since an approval on the
-page then performs a real effect. It needs the `dev` feature, which no
-published image carries →
-[what the page refuses](@/docs/security.md#what-a-reviewer-is-shown).
+The server binds to loopback and generates a new token on startup. It uses memory by default or a dedicated `--scratch` directory under the `dev` tenant. Keep the URL private. Connecting a tool or peer requires `--allow-live` because an approval can trigger a real call. [Reviewing a proposed action](@/docs/security.md#what-a-reviewer-is-shown)
 
-## 3. Add the crate 📦 {#add-the-crate}
+## 3. Add the crate {#add-the-crate}
 
-Everything above runs without a Rust toolchain. Past this point you are writing
-a **skill**, which is trusted code in this process — the reason there is no
-skill tier in any other language, and the line untrusted code does not cross:
-it goes behind the effect boundary as a tool instead.
+A Rust skill runs as trusted code in your process. Put untrusted implementations behind a tool boundary. The default [redb](https://github.com/cberner/redb) store supports one process. Enabling HTTPS providers also requires a C compiler for the TLS stack.
 
-An embedded [redb](https://github.com/cberner/redb) store is the default backend
-— pure Rust, two crates deep, with a stable on-disk format and no C toolchain in
-your build. Anything that speaks HTTPS (`providers`, and so `embed`) needs a C
-compiler for its TLS stack. Everything else is opt-in:
+In a Rust project, add the runtime, JSON types and an async executor.
 
 ```sh
 cargo add agentplane
 cargo add serde_json
-# The runtime is async, and which executor runs it is yours to choose — so
-# tokio is not re-exported. `async_trait` is: writing a skill starts at the
-# prelude, not in Cargo.toml.
 cargo add tokio --features macros,rt-multi-thread
 ```
 
-Everything beyond a single-node runtime is opt-in:
+Enable only the optional features you need. For example, a server might use this combination.
 
 ```sh
 cargo add agentplane --features postgres,http,mcp,providers,bedrock,media,cedar,signing
 ```
 
-| feature | gives you |
+| Cargo feature | What it enables |
 |---|---|
-| `redb` *(default)* | journal + case store, single node, embedded |
-| `embed` | the library embedding in one name: `redb`, `providers`, `mcp-stdio` and `manifest`, for coded agents that call models and tools in your own process. CI builds it with default features off |
-| `postgres` | the same contract, for several plane instances sharing a store |
-| `http` | the operator surface: worklist, decisions, run status |
-| `mcp` | MCP host: governed prompts, resources, tools, and asynchronous Tasks |
-| `mcp-stdio` | reach an MCP server by **running** it — the stdio child process most published servers are. What lets `agentplane run`/`serve` execute a declarative `tool-calling` agent with no Rust |
-| `mcp-http` | reach an MCP server over **streamable HTTP** — the transport remote servers speak |
-| `mcp-server` | the other direction: serve **this plane's agents as MCP tools** and their reviewed instructions as MCP prompts, so a host you do not run can call a governed agent |
-| `mcp-server-http` | the same catalogue over **Streamable HTTP**, behind the plane's tokens, policy and `Host`/`Origin` checks — what `serve --mcp-addr` offers an agent framework |
-| `a2a` | A2A peer transport — calling other agents |
-| `acp` | record what an agent you do **not** run reported doing: the Agent Client Protocol's session updates mapped onto observation records. Types only — the session stays with the editor that holds it |
-| `a2a-server` | being called: the public Agent Card and the A2A 1.0 JSON-RPC methods |
-| `push` | Persistent A2A registration cursors, retrying worker API, and SSRF-guarded webhook delivery; `a2a-server` includes it |
-| `providers` | Anthropic, OpenAI, Google Gemini and OpenAI-compatible model drivers, plus the `OpenAI`-compatible and Gemini **embeddings** drivers semantic retrieval needs |
-| `bedrock` | Amazon Bedrock Runtime Converse through the AWS SDK, plus Titan/Cohere **embeddings**; separate because the dependency graph is substantial |
-| `media` | governed remote-media fetch: exact grants, SSRF-safe pinned DNS, redirects, limits, validation, digest and retention |
-| `cedar` | Cedar as the authorization engine |
-| `signing` | Ed25519 record signing |
-| `manifest` | declare an agent's grants and ceilings in a reviewable YAML file, and pin it by digest |
-| `cli` | the `agentplane` binary — run a declarative agent from a YAML file with no Rust at all |
-| `dev` | `agentplane dev`: a page on your own machine for trying an agent — loopback only, behind a per-process token, over a scratch store. In no published image |
-| `witness-http` | submit checkpoints to a real witness over C2SP `tlog-witness`, and read back what it holds — the half that gives the split-view guarantee a counterparty. Included in `cli`, because the deletion check needs a checkpoint from outside the store |
-| `opendal` | content-addressed blob storage on S3, GCS, Azure or a filesystem — where bytes too large for the journal go |
-| `keyring` | envelope encryption for payload bytes, and the cryptographic erasure it makes provable — an embedded runtime can make sealed backups unreadable by destroying the last recoverable copy of their key |
-| `keyring-vault` | a key ring that is somebody else: HashiCorp Vault's transit engine over its HTTP API, so the wrapping key never leaves Vault |
-| `fake-model` | a model provider with no model behind it: deterministic answers, real usage figures. What makes `provider: fake` run without a key or a network; `cli` includes it |
-| `testkit` | fault injection, store conformance, a stub signer that proves nothing, and the plaintext-loopback exceptions. **Never in a shipped build** — no feature a release enables pulls it in, and a guard holds that |
+| `redb` (default) | Embedded journal and case store for one process |
+| `embed` | `redb`, `providers`, `mcp-stdio` and `manifest` together |
+| `postgres` | Store shared by multiple workers |
+| `http` | Operator API for runs, tasks and decisions |
+| `mcp` | MCP host for prompts, resources, tools and asynchronous tasks |
+| `mcp-stdio` | Launch an MCP server as a child process |
+| `mcp-http` | Connect to an MCP server over Streamable HTTP |
+| `mcp-server` | Expose agents as MCP tools and reviewed instructions as prompts |
+| `mcp-server-http` | Serve the MCP catalogue over authenticated Streamable HTTP |
+| `a2a` | Call A2A peers |
+| `a2a-server` | Publish an Agent Card and accept A2A 1.0 JSON-RPC requests |
+| `acp` | Record Agent Client Protocol session updates from an external client |
+| `ag-ui` | Serve a [browser conversation over AG-UI](@/docs/web-chat.md) |
+| `push` | Register A2A callbacks and retry delivery. Included in `a2a-server` |
+| `providers` | Anthropic, OpenAI, Gemini and compatible endpoints, including OpenAI-compatible and Gemini embeddings |
+| `bedrock` | Amazon Bedrock Converse and Titan or Cohere embeddings through the AWS SDK |
+| `media` | Fetch remote media under grants, network checks and size limits |
+| `cedar` | Evaluate Cedar authorization policies |
+| `signing` | Sign journal records with Ed25519 |
+| `manifest` | Declare agents in YAML and pin a revision by digest |
+| `cli` | Install the `agentplane` binary with model providers and the fake driver |
+| `cli-full` | CLI with MCP, A2A, AG-UI, operator API, Cedar, PostgreSQL and other deployment features |
+| `dev` | Local development page for inspecting runs |
+| `witness-http` | Submit and read checkpoints using C2SP `tlog-witness` |
+| `opendal` | Store large blobs on S3, GCS, Azure or a filesystem |
+| `keyring` | Encrypt payloads and manage keys for erasure |
+| `keyring-vault` | Wrap keys with HashiCorp Vault Transit |
+| `fake-model` | Return deterministic responses and simulated usage without a network call |
+| `testkit` | Fault injection, conformance tests and test-only signing and transport settings. Exclude from production builds |
 
-**Check what you got.** The MSRV is **1.94.1**, and the patch component is the
-part that bites: a workspace declaring `rust-version = "1.94"` does not fail
-against it. Cargo silently resolves an *older* agentplane and says so in a line
-that is easy to lose in a build log:
+If the API differs from this guide, check `cargo tree -p agentplane`. Set `rust-version = "1.94.1"` or later in your project. Declaring `1.94` can cause Cargo to select an older compatible release.
 
-```
-warning: ignoring agentplane@0.6.0 (which requires rustc 1.94.1)
-         to maintain <your crate>'s rust-version of 1.94
-```
+## 4. Write a skill {#write-a-skill}
 
-The first sign is that the API does not match this page. `cargo tree -p
-agentplane` says which version you have; declare `1.94.1` in your own manifest.
-Depend on the latest **published** version, which `cargo add` asks the registry
-for.
-
-## 4. Write a skill 🛠️ {#write-a-skill}
-
-A skill is one unit of work. It gets a `StepCtx`, which is how it reaches
-anything non-deterministic.
-
-`agentplane::prelude::*` is the one import: the skill you write, the context it
-is handed, the labels its data carries, and the plane that runs it. Everything
-in it is also reachable by its full path. Names likely to collide in your crate
-(`Record`, `Digest`, `Label`, `Capability`) are left out.
+A skill implements one unit of work. Put this definition in `src/main.rs`. The prelude imports `Skill`, `StepCtx` and `async_trait`.
 
 ```rust
 use agentplane::prelude::*;
@@ -517,7 +364,7 @@ struct Greet;
 
 #[async_trait]
 impl Skill for Greet {
-    // No `.provides(..)`: a skill that declares nothing answers its own name.
+    // By default the skill name is also its capability.
     fn descriptor(&self) -> SkillDescriptor {
         SkillDescriptor::new("greet")
     }
@@ -527,8 +374,7 @@ impl Skill for Greet {
         cx: &mut StepCtx<'_>,
         input: Tainted<Value>,
     ) -> Result<Outcome, SkillError> {
-        // `now()` is a journaled effect: on replay it returns the recorded
-        // instant rather than reading the clock again.
+        // Replay reads the recorded timestamp.
         let at = cx.now().await?;
 
         Ok(Outcome::done(input.map(|v| json!({
@@ -539,53 +385,37 @@ impl Skill for Greet {
 }
 ```
 
-Two things in that signature carry most of the design:
+`Tainted<Value>` carries provenance, trust and sensitivity alongside the JSON. `map` transforms the value while preserving its [labels](@/docs/concepts.md). Read the clock through `cx.now()` so strict replay can return the original time. A direct clock read could produce a different answer on each replay.
 
-**`Tainted<Value>`, not `Value`.** Input arrives labeled — where it came from,
-whether it is trusted, how sensitive it is. `peek()` reads it; `map()` transforms
-it while carrying the label along. There is no infallible unwrap, because leaving
-the lattice is a decision that gets journaled. See
-[concepts](@/docs/concepts.md).
+## 5. Run and replay the skill {#run-it}
 
-**`cx.now()`, not `SystemTime::now()`.** The ambient clock is denied crate-wide by
-lint. Anything non-deterministic goes through `cx`, which journals it — and that
-is exactly what makes replay possible.
-
-## 5. Run it ▶️ {#run-it}
+Append this entry point to `src/main.rs` and run `cargo run`. The assertion checks that the timestamp and greeting survive replay. The in-memory store lasts until the program exits.
 
 ```rust
-// Everything below is already in scope from the prelude imported above.
 use std::sync::Arc;
 
-let store: Arc<dyn JournalStore> = Arc::new(RedbStore::open_in_memory()?);
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let store: Arc<dyn JournalStore> = Arc::new(RedbStore::open_in_memory()?);
+    let runtime = Runtime::builder(store)
+        .owner("my-service")
+        .skill(Greet)
+        .try_build()?;
 
-let runtime = Runtime::builder(Arc::clone(&store))
-    .owner("my-service")
-    .skill(Greet)
-    .build();
-
-let outcome = runtime
-    .start("greet", Tainted::trusted(json!({ "name": "world" })))
-    .run()
-    .await?;
-println!("{:?} → {:?}", outcome.status, outcome.output);
-
-// Re-executes the logic, reads every effect back. Nothing is performed again.
-let replayed = runtime.replay(outcome.run_id, Mode::Strict).await?;
-assert_eq!(outcome.output, replayed.output);
+    let outcome = runtime
+        .start("greet", Tainted::trusted(json!({ "name": "world" })))
+        .run()
+        .await?;
+    let replayed = runtime.replay(outcome.run_id, Mode::Strict).await?;
+    assert_eq!(outcome.output, replayed.output);
+    println!("{}", outcome.success()?.peek());
+    Ok(())
+}
 ```
 
-`build()` **panics** on a wiring fault. A long-running service, or a plane
-assembled from a manifest that arrived at run time, uses `try_build()`, which
-returns the same checks as a `BuildError`.
+`try_build()` returns a `BuildError` if the configuration is invalid. The convenience method `build()` panics on the same error.
 
-Note `run("greet", …)` takes a **capability**. Here the capability *is* the
-skill's name, because a skill that declares nothing answers its own name.
-`.provides(..)` declares an abstract capability another step names, and
-**replaces** the name default rather than adding to it.
-
-Get it wrong and the plane tells you what it *does* have. Here, from a plane
-whose skill declared `.provides("demo.greet")`:
+`start` takes a **capability**. The descriptor above defaults to `greet`. Declaring `.provides("demo.greet")` replaces that default, so the caller must request `demo.greet`. A typo lists the available capabilities.
 
 ```text
 Error: no skill provides capability 'demo.greeet' — this plane provides:
@@ -593,17 +423,19 @@ demo.greet. `run` takes a capability, not a skill name; a skill declares its own
 with `SkillDescriptor::new(..).provides(..)`
 ```
 
-`fn main() -> Result<_, E>` reports through `Debug`, and this crate's errors
-make `Debug` and `Display` the same, so that is what `main` prints.
+In a checkout, run `cargo run --example hello_skill` for a complete example.
 
-This exact skill and run is on disk as a runnable file — `cargo run --example
-hello_skill` — so the shape above is something you execute, not only read.
+## 6. Call a tool {#do-something-to-the-outside-world}
 
-## 6. Do something to the outside world 🌍 {#do-something-to-the-outside-world}
+From a checkout, run `examples/first_tool.rs` to put one Rust tool behind a manifest grant. It needs no model, network connection or API key after compilation.
 
-The point of the journal is effects. A tool is one type — its arguments are the
-tool, so the schema the model is offered comes from the struct and the body
-receives the struct:
+```sh
+cargo run --example first_tool --features manifest
+```
+
+The example reads a ticket. For a tool that writes data, decide which arguments must come from a trusted source. The fragments below illustrate a ledger entry. The Rust struct defines the argument schema, and the `call` implementation returns a simulated receipt.
+
+Add `serde` with the `derive` feature to your project if you use the `Deserialize` derive below.
 
 ```rust
 use agentplane::prelude::*;
@@ -629,9 +461,7 @@ impl Tool for PostEntry {
 }
 ```
 
-What the tool may be handed is the **manifest's** to say, because that is the
-document a reviewer signs. The grant names the tool and protects the field that
-carries authority:
+Place this grant under `spec` in the agent manifest. The model may write the memo. The account selects where the entry is posted, so the grant requires a trusted account.
 
 ```yaml
   tools:
@@ -643,11 +473,9 @@ carries authority:
           require_trusted: true
 ```
 
-Wire the tool with `Runtime::builder(store).toolbox(ToolBox::new().with::<PostEntry>())`
-beside `.agent(Agent::new(&manifest).skill(YourSkill))`. `toolbox` derives the
-catalogue from the manifests and **refuses to build** when the code and the
-reviewed grant disagree — a tool that says it mutates granted as read-only, a
-grant nothing implements. Then, inside the skill:
+Register `.toolbox(ToolBox::new().with::<PostEntry>())` alongside `.agent(..)` on the runtime builder. The builder checks that each grant has an implementation and that its mutation declaration agrees with the tool.
+
+Inside the skill, combine the trusted account with `model_written_memo`, a labelled value returned by the model.
 
 ```rust
 use agentplane::tools::ToolId;
@@ -661,15 +489,9 @@ let result = cx
   .await?; // exact bytes, protected account
 ```
 
-`call_tool` is the governed path whole: the manifest gate refuses a tool this
-agent's declaration does not grant, the protected account must be trusted while
-an ordinary memo can keep its model provenance, the egress ceiling applies, and
-the call is journaled — so a replay reads the result back instead of posting
-twice. `mutates` defaults to **true**, the cautious treatment. A mutating call whose outcome is
-unknown escalates to an operator rather than being retried. The result comes
-back `Tainted` and untrusted, whatever the tool says about itself.
+`call_tool` checks the grant, protected fields and sensitivity ceiling. It records the call and returns an untrusted, labelled result. A completed call replays from the journal. If a mutating call has no recorded outcome, the default [recovery policy](@/docs/effects.md) calls for operator review.
 
-If a person or trusted process authorizes a label change, use a typed release:
+If the account came from an untrusted source, verify it first. Before passing `args` to `call_tool`, request a trust change limited to the verified field and destination.
 
 ```rust
 let args = cx.release(
@@ -684,11 +506,11 @@ let args = cx.release(
 ).await?;
 ```
 
-This asks policy under `data:release` — a plane with no policy engine refuses
-every release, since nothing permitted it — retains provenance, and journals the
-releaser, scope, destination, basis and evidence. It never returns a bare value.
+This requires a `data:release` policy grant. Without a policy engine the request fails. An authorized release preserves provenance and records the scope, destination, justification and evidence.
 
-## 7. Wait for a human ⏸️ {#wait-for-a-human}
+## 7. Wait for a human {#wait-for-a-human}
+
+Use `cx.task` inside a skill when a person must decide how the run continues. Supply a `Justification` that explains the decision to the reviewer.
 
 ```rust
 use agentplane::core::{Expiry, TaskSpec};
@@ -696,59 +518,35 @@ use agentplane::core::{Expiry, TaskSpec};
 let decision = cx.task(
     &TaskSpec::new("rejection-handling", justification, "decision")
         .role("ops")
-        .excluding("agent:proposer")   // four eyes; the run's own requester is barred already
-        // Escalation carries who it widens to: the roles are part of the answer.
+        .excluding("agent:proposer")   // Also exclude the proposer.
         .on_expiry(Expiry::escalate_to(["ops-lead"])),
 ).await?;
 ```
 
-The run **suspends**. Its frame goes to disk and the task is dropped — a
-suspended run costs bytes, not a thread, so a plane can hold 10⁵ of them waiting
-for approval. When someone decides, the run resumes exactly where it was.
+A waiting run stores its progress and releases the worker. After a decision, the runtime replays the earlier steps and returns the recorded decision to the skill. [Try an approval from the terminal](#resume-after-approval).
 
-`Expiry` is `Deny` unless you say otherwise. Acting without a person is spelled
-`Expiry::ProceedUnattended` — the only way to write it, so the choice is
-explicit and greppable. From a terminal, `agentplane tasks` lists what is
-waiting and `agentplane decide <task> approve --reason … --actor …` answers it.
+Expiry defaults to `Deny`. Here `escalate_to` widens eligibility to `ops-lead` when the task expires. Use `Expiry::ProceedUnattended` only for work that may proceed without review.
 
-## 8. Test it 🧪 {#test-it}
+## 8. Test replay {#test-it}
 
-The `fake-model` feature — which `testkit` and `cli` both enable — gives you a
-model provider with no model behind it, so a test can exercise the whole path
-with no key and no network:
+The `fake-model` feature provides scripted answers with usage counts, so you can test budgets and replay without a live provider. Run the complete example from a checkout.
 
-```rust
-use agentplane::model::fake::FakeProvider;
-
-let provider = FakeProvider::new();
-provider.will_say("approved");
-
-// ... run, then assert on what the run did ...
-assert_eq!(provider.calls(), 1, "replay must not ask the model again");
+```sh
+cargo run --example model_run --features fake-model
 ```
 
-It is deterministic, and it never reports a call as free, so budget tests
-count.
+For a single model call, queue an answer with `provider.will_say("approved")`. After both the live run and strict replay, `provider.calls()` should still be one. Use `provider.streaming()` to test text deltas and usage reporting. [Testing agents](@/docs/testing.md)
 
-It can stream, too, which is what makes a live view testable:
+## Runnable examples {#where-next}
 
-```rust
-provider.streaming().will_say("approved");
-// every scripted answer now arrives as text deltas and a usage snapshot
-// before the completion returns
-```
-
-Concatenating every delta reproduces the completion byte for byte.
-
-## Where next 🧭 {#where-next}
-
-Every runnable example, by the question it answers. Run one with
-`cargo run --example <name>`, adding `--features` with the set in the third
-column; none of these needs credentials or network:
+Run `cargo run --example <name>` from the repository root. Add `--features` with the values shown where required. The first group needs no credentials or external services after compilation.
 
 | Question | Example | `--features` |
 |---|---|---|
 | What is one skill, one run and one replay? | `hello_skill` | |
+| How do I approve a file write in a Rust agent? | `local_coded_agent` | `embed,fake-model` |
+| How can a skill drive its own tool loop? | `coded_tool_loop` | `embed,fake-model` |
+| How do I put a Rust tool behind a grant? | `first_tool` | `manifest` |
 | Does replay or crash recovery repeat calls? | `durable_pipeline` | |
 | Who resumes a run whose *process* died holding it? | `recovered_run` | |
 | What happens when a run hits its budget — and who un-pauses it? | `budget_pause` | |
@@ -759,11 +557,11 @@ column; none of these needs credentials or network:
 | How are plans validated and provenance propagated? | `plan_graph` | |
 | Can untrusted content accompany a trusted tool selector safely? | `governed_transfer` | `manifest` |
 | What happens after the third system in a transactionless workflow fails? | `saga_checkout` | |
-| Can several calls take together, or not at all — including an email? | `effect_group` | |
-| How does one act over many items resume without settling any twice? | `batch_run` | |
+| How do I group effects and defer an email until commit? | `effect_group` | |
+| How do I resume a partially completed batch? | `batch_run` | |
 | What stops a model that chooses its own tools? | `tool_loop` | `fake-model,manifest` |
 | How does a person approve the exact call before it happens? | `approved_call` | `fake-model,manifest` |
-| Can a prompt injection arrive and find no reader? | `planned_run` | `fake-model,manifest` |
+| How can a plan isolate untrusted instructions? | `planned_run` | `fake-model,manifest` |
 | Does a replay call the model or spend again? | `model_run` | `fake-model` |
 | How do governed media capabilities materialize without entering the journal? | `media_run` | `fake-model,media` |
 | Can prompt, model, schema and ceilings be one digest-covered file? | `manifest_run` | `fake-model,manifest` |
@@ -778,64 +576,24 @@ column; none of these needs credentials or network:
 | How does an agent call another *plane's* agent, and whose chain does the peer see? | `peer_call` | `testkit,manifest,a2a,a2a-server` |
 | How do live tokens coexist with a journal that must replay exactly? | `streaming_run` | `fake-model` |
 
-These need something from outside, and none runs in CI:
+These examples require a live service, an external test kit or a release build.
 
 | What it shows | Example | `--features` | Needs |
 |---|---|---|---|
-| The `planned_run` shape against a privileged and a quarantined model, checking at the wire which was shown the attack; `just camel-live` runs it from `.env` | `camel_live` | `providers,manifest` | `OPENAI_API_KEY`, and spends money |
-| A governed run and a strict replay against a real `OpenAI` model | `openai_live` | `providers` | `OPENAI_API_KEY`, and spends money |
+| Inspect which model receives untrusted input with `just camel-live` | `camel_live` | `providers,manifest` | `OPENAI_API_KEY`. Live calls incur charges |
+| Call OpenAI and replay the result offline | `openai_live` | `providers` | `OPENAI_API_KEY`. Live calls incur charges |
 | One Amazon Bedrock Converse call | `bedrock_live` | `bedrock` | `AGENTPLANE_LIVE=1`, `AWS_REGION`, `AGENTPLANE_BEDROCK_MODEL` and AWS credentials |
-| This plane's A2A surface, served for the official conformance kit; `just test-a2a-tck` drives it | `a2a_tck_live` | `a2a-server,manifest,testkit` | a checkout of `a2a-tck` |
-| What the gate costs, and which part dominates → [what the gate costs](@/docs/operations.md#what-the-gate-costs) | `gate_bench` | `cedar` | a `--release` build |
+| Run A2A conformance tests with `just test-a2a-tck` | `a2a_tck_live` | `a2a-server,manifest,testkit` | a checkout of `a2a-tck` |
+| [Measured cost of each policy check](@/docs/operations.md#what-the-gate-costs) | `gate_bench` | `cedar` | a `--release` build |
 
-| | |
+## Troubleshooting {#troubleshooting}
+
+| Symptom | What to check |
 |---|---|
-| 🧠 | [Concepts](@/docs/concepts.md) — runs vs cases, effects, dispositions, labels |
-| 🍳 | [Cookbook](@/docs/cookbook.md) — "how do I …" recipes |
-| 🏗️ | [Architecture](@/docs/architecture.md) — how the mechanisms actually work |
-| 🔐 | [Security model](@/docs/security.md) — the trust boundary and its limits |
-| ⚙️ | [Operations](@/docs/operations.md) — running it for real |
-
-## Troubleshooting 🔧 {#troubleshooting}
-
-**`Quarantined("non-determinism at seq …")`** — the code changed since the
-journal was written, and replay found a different effect than history records.
-That is the mechanism working. Use `Mode::Resume` for crash recovery of the
-*same* build; a changed build replaying old history is divergence, not recovery.
-
-**`Quarantined(…)` on an effect nobody can account for** — a call was announced
-and the runtime never learned whether it landed, so nothing unwinds. A resume
-will reach the same conclusion, because the missing piece is a *fact*, not a
-retry. `GET /runs/{id}` lists the effects in doubt; look one up in the system
-that would know, record the answer, and hand the run back — or write it off, in
-which case what it left standing becomes an audit finding rather than
-disappearing with the status. The whole protocol is
-[Answering a quarantine](@/docs/operations.md#answering-a-quarantine).
-
-**`StepError::Denied`** — the policy engine refused. The journal has the reason;
-the *model* is told one uniform sentence, so a refusal is no oracle for an
-injected prompt. See
-[security](@/docs/security.md).
-
-**`StepError::NotWired`** — the step asked for something this plane was not
-built with: a task store, a timer store, a case, a peer registry. Nothing was
-asked of the world. The run fails rather than relaying the error to a model,
-and an open effect group beside it is taken back cleanly. Wire the missing
-piece and resume.
-
-**`protected field ...`** — an authority-bearing path is absent, untrusted,
-derived from a source outside the allowlist, or above its own sensitivity
-ceiling. Fix the dataflow or use a narrowly scoped, policy-authorized `Release`;
-do not mark the whole object trusted.
-
-**`Exhausted(...)`** — a declared budget, or a tool's `rate_limit`, bound the
-run. This is a journaled **pause**, not a fault: its completed work stands, and
-inside an open effect group the group stays open. Raise the reviewed ceiling
-and resume — the recorded refusal is re-evaluated against the current ledger —
-or cancel, which unwinds and starts no new work. `cargo run --example budget_pause` runs the whole protocol:
-pause, re-refusal under the same ceiling, re-admission under a raise, strict
-verification.
-
-**A run that never finishes** — it is probably suspended waiting for an event,
-a timer, or a human. `GET /runs/{id}` reports *why* it is not finishing rather
-than just that it is not.
+| Replay reports non-determinism | Compare the first differing effect with the recorded request. Resume interrupted work with the original build and manifest. |
+| A run is quarantined with an unknown outcome | Look up the effect in the receiving system before retrying. [Resolve the uncertainty](@/docs/operations.md#answering-a-quarantine). |
+| `StepError::Denied` | Inspect the [policy decision](@/docs/security.md) in the journal. The model receives a generic refusal. |
+| `StepError::NotWired` | Configure the missing component, such as a task store, timer store or peer registry. |
+| Protected field refused | Check the field path, trust, sources and sensitivity. If authorized, release only the verified field. |
+| `Exhausted(…)` | Inspect the budget or tool rate limit. Completed work is preserved. Adjust the limit and resume, or cancel. Try `cargo run --example budget_pause`. |
+| A run appears stuck | Check `GET /runs/{id}` for a pending event, timer or task. Ensure the sweep is running. |

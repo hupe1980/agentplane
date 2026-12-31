@@ -212,5 +212,5 @@ pub fn wire(
     if any_peer {
         builder = builder.peers(registry, Arc::new(Peers));
     }
-    builder
+    builder.never_dispatches()
 }

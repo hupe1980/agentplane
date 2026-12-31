@@ -261,7 +261,8 @@ pub enum PolicyDecision {
         reason: String,
     },
     /// The rules could not be evaluated, so nothing may be concluded from
-    /// them — refused, but not by a rule.
+    /// them — refused, but not by a rule. The runtime answers the same for an
+    /// evaluation that panicked, passed its deadline or found no worker.
     ///
     /// A separate variant because *the rules say no* and *the rules are
     /// broken* call for opposite responses, and while both were spelled

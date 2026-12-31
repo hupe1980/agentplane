@@ -67,6 +67,630 @@ TIMEOUT_SECONDS = int(os.environ.get("MUTANTS_TIMEOUT_SECS", "900"))
 #
 # `find` must appear verbatim, exactly once.
 MUTANTS: dict[str, tuple[str, str, str, str, str]] = {
+    "AKeptStopUndoesTheWork": (
+        "src/runtime/executor.rs",
+        "a_kept_stop_sends_and_reverses_nothing",
+        "a stop that keeps the finished work unwinds it all the same, or quarantines the run because a step declares no compensation",
+        "            } => return self.keep(cx.run, status).await,",
+        "            } => {}",
+    ),
+    "AConversationNeedsNoEnd": (
+        "src/manifest/mod.rs",
+        "a_conversation_without_an_end_is_refused_at_load",
+        'a declaration that says a conversation closes after no time at all loads, and the first person who thinks before typing finds it over',
+        '        if !(1..=crate::core::MAX_WINDOW_SECONDS).contains(&talk.idle_seconds) {',
+        '        if !(0..=crate::core::MAX_WINDOW_SECONDS).contains(&talk.idle_seconds) {',
+    ),
+    "AConversationNobodyMayReadLoads": (
+        "src/manifest/mod.rs",
+        "a_conversation_without_an_end_is_refused_at_load",
+        "a conversation whose model may see only public data loads, answers once and fails on the person's second message",
+        "            < Sensitivity::Internal\n        {\n            return refuse(",
+        "            < Sensitivity::Public\n        {\n            return refuse(",
+    ),
+    "AConversationBuildsWithoutItsClock": (
+        "src/runtime/executor.rs",
+        "a_conversation_needs_its_stores",
+        "a plane that cannot hear a second message or end an idle conversation builds, and the first person to ask finds out",
+        "                    if let Some((store, remedy)) = absent {",
+        "                    if let Some((store, remedy)) = absent.filter(|_| false) {",
+    ),
+    "ASecondQuestionForgetsTheFirst": (
+        "src/runtime/declarative.rs",
+        "a_second_question_knows_the_first_across_a_restart",
+        "the person's next message starts a fresh transcript, so the model answers a follow-up question without the question it follows",
+        '                Some(message) => transcript.told(&message),',
+        '                Some(message) => {\n                    transcript = crate::model::Transcript::new(&prompt);\n                    transcript.told(&message);\n                }',
+    ),
+    "AMessageSentTwiceIsAskedTwice": (
+        "src/runtime/executor.rs",
+        "a_message_sent_twice_is_one_turn",
+        'a client that lost the reply and sent the message again is refused as busy or over instead of being given the answer it already paid for',
+        '        if message.is_some_and(|m| before.heard(&m.id)) {',
+        '        if false && message.is_some_and(|m| before.heard(&m.id)) {',
+    ),
+    "AThreadIsFoundWithoutItsUser": (
+        "src/api/agui.rs",
+        'a_foreign_thread_does_not_exist',
+        "a second user who sends the same thread id is handed the first user's conversation",
+        'let source = format!("agui/{agent}/{}", super::peer_source(&caller.actor));',
+        'let _ = caller;\n    let source = format!("agui/{agent}/peer:anyone");',
+    ),
+    "ASentMessageStartsAnotherTurn": (
+        "src/api/agui.rs",
+        'a_message_id_is_one_turn',
+        'a page that reloads is told the agent is busy or the thread is over instead of being given the answer',
+        'let saying = match message.filter(|m| !talk.heard(&m.id)) {',
+        'let saying = match message.filter(|m| !talk.heard(&m.id) || true) {',
+    ),
+    "AStreamForgetsWhatWasRecorded": (
+        "src/api/agui.rs",
+        'a_reload_on_another_instance_joins_the_same_stream',
+        'a page that comes back sees only what happens next, with the first half of its conversation gone',
+        'let next = history.last().map_or(1, |r| r.seq() + 1);',
+        'let next = history.last().map_or(4, |r| r.seq() + 1);',
+    ),
+    "AnEventStartsARunPerDelivery": (
+        "src/runtime/executor.rs",
+        'an_event_delivered_four_times_starts_one_run',
+        'a sender that retries places the order again',
+        """                &[crate::core::CorrelationKey::new("event", key)],
+            ))
+            .once(key)
+""",
+        """                &[crate::core::CorrelationKey::new("event", key)],
+            ))
+""",
+    ),
+    "AnEventIsResumedAndStarted": (
+        "src/runtime/executor.rs",
+        'a_waiting_run_comes_first',
+        'an event a waiting run took starts a second run too',
+        """            if !claimed {
+                return Ok(None);
+            }
+            match self.admit_declared""",
+        """            let _ = claimed;
+            match self.admit_declared""",
+    ),
+    "AHeldEventStartsAnother": (
+        "src/store/redb_events.rs",
+        'redb_satisfies_the_case_layer_contracts',
+        'the store lets an event a run holds start a second one',
+        'Some(([_, _, _, _, by, _, _], _, true, false)) => by == START_CLAIM,',
+        'Some(([_, _, _, _, _, _, _], _, true, false)) => true,',
+    ),
+    "AStartThatDiedIsForgotten": (
+        "src/runtime/executor.rs",
+        'a_start_that_died_is_finished_once',
+        'an event claimed by an instance that died never starts its run',
+        'let starts = self.finish_starts(events, limit).await?;',
+        'let starts = crate::runtime::Redelivered::default();',
+    ),
+    "AnEventsDataIsTrusted": (
+        "src/runtime/executor.rs",
+        'an_events_data_is_the_senders',
+        'whoever may send an event fills a field that needs a trusted source',
+        'Tainted::from_source(input, crate::core::SourceId::new(&event.source)),',
+        'Tainted::trusted(input),',
+    ),
+    "ARefusedStartKeepsTheEvent": (
+        "src/runtime/executor.rs",
+        'one_loud_sender_leaves_the_others_room',
+        'an event refused at the ceiling is held by a start that never happens',
+        """                    let admitted = self.holder_of(&key).await?;
+                    events""",
+        """                    let admitted = self.holder_of(&key).await?;
+                    if admitted.is_none() {
+                        return Err(error);
+                    }
+                    events""",
+    ),
+    "OneSenderFillsEverybodysWindow": (
+        "src/runtime/executor.rs",
+        'one_loud_sender_leaves_the_others_room',
+        'one loud sender stops every other one from starting the agent',
+        'grant: format!("event:{}/{}", declared.agent, event.source),',
+        'grant: format!("event:{}/", declared.agent),',
+    ),
+    "ARetryTakesAnotherPlace": (
+        "src/runtime/executor.rs",
+        'the_event_door_answers_what_a_sender_can_act_on',
+        'retrying one event through a halt uses up the sender\'s window',
+        """                    "event.start",
+                    key.as_bytes(),
+                ),""",
+        """                    "event.start",
+                    RunId::generate().to_string().as_bytes(),
+                ),""",
+    ),
+    "TwoAgentsAnswerOneEvent": (
+        "src/runtime/executor.rs",
+        'two_agents_for_one_event_are_refused_at_load',
+        'which of two agents an event starts depends on their names',
+        'if let Some(other) = table.iter().find(|other| other.on.overlaps(on)) {',
+        'if let Some(other) = table.iter().find(|other| other.on.overlaps(on) && false) {',
+    ),
+    "ATriggerBuildsWithoutItsStores": (
+        "src/runtime/executor.rs",
+        'a_trigger_needs_the_stores_that_keep_it_single',
+        'a plane loads an agent whose events it can never start once',
+        'if let Some((_, missing, remedy)) = stores.iter().find(|(absent, ..)| *absent) {',
+        'if let Some((_, missing, remedy)) = stores.iter().find(|(absent, ..)| *absent && false) {',
+    ),
+    "AWebhookIsNotVerified": (
+        "src/api/webhook.rs",
+        'a_sender_needs_a_grant_and_a_fresh_signature',
+        'anybody who knows a sender\'s name starts its agents',
+        """            tracing::warn!(target: "agentplane::webhook", sender, %why, "webhook refused");
+            refused()
+        })?;""",
+        """            tracing::warn!(target: "agentplane::webhook", sender, %why, "webhook refused");
+            refused()
+        })
+        .unwrap_or_else(|_| crate::push::VerifiedDelivery { id: "m".to_owned(), timestamp: 0 });""",
+    ),
+    "AWebhookStartsWithoutAsking": (
+        "src/api/webhook.rs",
+        'a_sender_needs_a_grant_and_a_fresh_signature',
+        'a sender allowed to answer waiting runs starts agents',
+        '.map(|agent| server.authorize(caller, action::EVENT_START, agent));',
+        '.map(|_| Ok(()));',
+    ),
+    "AWebhookIsNamedByItsBody": (
+        "src/api/webhook.rs",
+        'a_signed_cloud_event_is_read_and_named_by_its_signed_id',
+        'a repeat is a new event when the unsigned id differs from the signed one',
+        '    event.id = delivery.id;',
+        '    let _ = delivery.id;',
+    ),
+    "ATokenStartsWithoutAsking": (
+        "src/api/mod.rs",
+        'the_event_door_answers_what_a_sender_can_act_on',
+        'a caller allowed to answer waiting runs starts agents',
+        'let delivered = plane.deliver_from_outside(event, refused.is_none()).await;',
+        'let delivered = plane.deliver_from_outside(event, true).await;',
+    ),
+    "ASenderIsNotToldWhenToReturn": (
+        "src/api/mod.rs",
+        'the_event_door_answers_what_a_sender_can_act_on',
+        'a sender past its window retries at once, forever',
+        'if let Some(seconds) = retry {',
+        'if let Some(seconds) = retry.filter(|_| false) {',
+    ),
+    "TheLiveStartOfAnAnswerIsLost": (
+        "src/api/agui.rs",
+        'words_appear_while_they_are_written',
+        'a page shows nothing until the whole answer is there',
+        '                        for event in events {\n                            last_sent',
+        '                        for event in events.into_iter().take(0) {\n                            last_sent',
+    ),
+    "ARemarkStaysInTheThread": (
+        "src/api/agui.rs",
+        'words_that_are_not_the_answer_are_taken_back',
+        'words the model gave up on stay on the page as if the agent had answered with them',
+        '            json!({ "type": "TEXT_MESSAGE_END", "messageId": id }),\n            self.snapshot(),',
+        '            json!({ "type": "TEXT_MESSAGE_END", "messageId": id }),',
+    ),
+    "AnUnapprovedAnswerIsStreamed": (
+        "src/api/agui.rs",
+        'tool_data_and_unapproved_answers_stay_hidden',
+        'the person reads an answer while the reviewer is still deciding whether they may',
+        '.filter(|_| !talker.reviewed)',
+        '.filter(|_| !talker.reviewed || true)',
+    ),
+    "AResumeEntryIsIgnored": (
+        "src/api/agui.rs",
+        'a_wait_is_shown_without_what_is_approved',
+        'a page that answers an approval is told nothing went wrong, and the approval waits forever',
+        '} else if !self.resume.is_empty() {',
+        '} else if false && !self.resume.is_empty() {',
+    ),
+    "AFinishedStreamHidesAFailure": (
+        "src/api/agui.rs",
+        'a_failed_turn_is_an_error',
+        'a turn that failed looks to the page like one that was answered',
+        'if talk.lines.last().is_some_and(|l| l.by == Speaker::Agent) {',
+        'if talk.lines.last().is_some() {',
+    ),
+    "AFormationIsShownAsTheAnswer": (
+        "src/runtime/ctx.rs",
+        "a_formation_call_is_not_forwarded_as_the_answer",
+        "a page shows what the agent is filing in memory as if it were the agent's reply",
+        "        let schema = formation_schema(formation.max_items);\n        let completion = self\n            .sink_with(&prompt, |value| {\n                role.applied_to(\n                    crate::model::ModelCall::new(provider, role.model.clone(), value)\n",
+        "        let schema = formation_schema(formation.max_items);\n        let stream = self.model_stream();\n        let completion = self\n            .sink_with(&prompt, |value| {\n                role.applied_to(\n                    crate::model::ModelCall::new(provider, role.model.clone(), value)\n                        .observed_by(stream)\n",
+    ),
+    "APlanIsShownAsTheAnswer": (
+        "src/runtime/declarative.rs",
+        "a_plan_and_its_parse_are_not_forwarded_live",
+        "a surface shows the plan's own JSON as if the agent were speaking",
+        "        let completion = cx\n            .sink_with(&prompt, |value| {\n                let mut call = ModelCall::new(Arc::clone(&provider), role.model.clone(), value)\n                    .expecting(plan_schema(",
+        "        let stream = cx.model_stream();\n        let completion = cx\n            .sink_with(&prompt, |value| {\n                let mut call = ModelCall::new(Arc::clone(&provider), role.model.clone(), value)\n                    .observed_by(stream)\n                    .expecting(plan_schema(",
+    ),
+    "PageStreamsAreUnbounded": (
+        "src/api/agui.rs",
+        'open_streams_are_bounded_per_user',
+        'one signed-in user holds connections open until the plane has none left for anybody else',
+        '        let _held = &slot;\n        Ok::<_, std::convert::Infallible>(event.map_or_else(',
+        '        Ok::<_, std::convert::Infallible>(event.map_or_else(',
+    ),
+    "EveryOriginMayCall": (
+        "src/api/agui.rs",
+        'only_a_named_origin_may_call_from_a_page',
+        'any web page a signed-in user opens can read their threads',
+        '.filter(|origin| server.origins.contains(origin))',
+        '.filter(|_| !server.origins.is_empty())',
+    ),
+    "AnyoneTalksToAnyAgent": (
+        "src/api/agui.rs",
+        'policy_decides_who_may_talk_to_an_agent',
+        'a caller the policy bars from an agent talks to it',
+        '    server.authorize(&caller, &agent)?;\n',
+        '',
+    ),
+    "TheOpeningMessageIsForgotten": (
+        "src/journal/conversation.rs",
+        "a_message_sent_twice_is_one_turn",
+        'a client that lost the reply to its first message and sends it again asks the agent the same thing twice',
+        'lines.push(line(Speaker::Person, Some(opening.clone()), input));',
+        'let _ = opening;\n                lines.push(line(Speaker::Person, None, input));',
+    ),
+    "AMessageIdCanSpellTheEnd": (
+        "src/runtime/executor.rs",
+        "a_message_sent_twice_is_one_turn",
+        'a message whose id is `end` takes the identity of ending the conversation, so the person can no longer end it',
+        'format!("{run}/say/{}", m.id)',
+        'format!("{run}/{}", m.id)',
+    ),
+    "AnybodyContinuesAConversation": (
+        "src/runtime/executor.rs",
+        "only_who_started_it_is_heard",
+        "a second user who knows a run id reads another person's conversation and speaks in it",
+        '            .filter(|_| started_by == Some(from))',
+        '            .filter(|_| started_by.is_some() || started_by == Some(from))',
+    ),
+    "AClosedConversationLooksOpenToItsClock": (
+        "src/journal/conversation.rs",
+        "an_idle_conversation_closes_with_its_last_answer",
+        'a conversation nobody continued reports that it was full, so the person is told they used up messages they never sent',
+        '                        Err(_) => ending = Some(Ending::Idle),',
+        '                        Err(_) => {}',
+    ),
+    "AFullConversationKeepsWaiting": (
+        "src/runtime/declarative.rs",
+        "a_full_conversation_says_so",
+        'a conversation at its message ceiling waits for a message it has to refuse, and its answer is handed over only once the idle time has passed',
+        '            if turn >= talk.max_messages || !cx.may_go_on() {',
+        '            if turn > talk.max_messages || !cx.may_go_on() {',
+    ),
+    "ASpentConversationKeepsWaiting": (
+        "src/runtime/declarative.rs",
+        "a_full_conversation_says_so",
+        'a conversation whose budget is spent takes another message and fails on it, where it could have ended with its last answer',
+        '            if turn >= talk.max_messages || !cx.may_go_on() {',
+        '            if turn >= talk.max_messages {',
+    ),
+    "AOneShotCallerWaitsForAMessage": (
+        "src/runtime/executor.rs",
+        "a_caller_who_cannot_come_back_gets_one_answer",
+        'a caller with no way to send a second message waits for the idle time before it gets an answer that was ready at once',
+        '        let conversation = conversing.filter(|_| self.converses(agent));',
+        '        let conversation = conversing.or_else(|| admitted_by.clone()).filter(|_| self.converses(agent));',
+    ),
+    "AStoredStopForgetsItsMode": (
+        "src/store/redb.rs",
+        "a_stop_carries_its_mode_across_a_restart",
+        "the store reads every stop back as undoing, so the plane that drives the run reverses work somebody asked to keep",
+        "                        mode: super::decode_stop_mode(mode)?,",
+        "                        mode: super::decode_stop_mode(mode).map(|_| crate::core::StopMode::Undo)?,",
+    ),
+    "ASecondAskerIsToldTheirOwnWord": (
+        "src/runtime/executor.rs",
+        "a_second_asker_reads_the_first_word",
+        "a second asker is answered with the stop they asked for instead of the one that stands, and believes the run will be undone when it will be kept",
+        "            self.cancellation(run).await?.unwrap_or(stop)",
+        "            stop",
+    ),
+    "DoubtIsKept": (
+        "src/runtime/executor.rs",
+        "an_open_group_or_doubt_is_not_kept",
+        "a run holding a call nobody can account for is closed as kept, and leaves every worklist",
+        "        let refused = if let Some(doubt) = crate::journal::undecided_effects(&records).first() {",
+        "        let refused = if let Some(doubt) = crate::journal::undecided_effects(&[]).first() {",
+    ),
+    "HalfAGroupIsKept": (
+        "src/runtime/executor.rs",
+        "an_open_group_or_doubt_is_not_kept",
+        "a group only some of whose members landed is accepted as finished work",
+        "        } else if let Some((step, name)) = open_group(&records) {",
+        "        } else if let Some((step, name)) = open_group(&[]) {",
+    ),
+    "AKeptStopReversesTheOpenGroup": (
+        "src/runtime/group.rs",
+        "an_open_group_or_doubt_is_not_kept",
+        "a stop that reverses nothing takes the open group's members back",
+        "        if self.keeps()\n",
+        "        if false\n",
+    ),
+    "HalfAnUnwindIsKept": (
+        "src/runtime/executor.rs",
+        "a_half_unwound_run_is_not_kept",
+        "a run already partly reversed is closed as kept, which describes a state nobody chose",
+        "        } else if records.iter().any(|r| !r.body.phase.is_forward()) {",
+        "        } else if records.is_empty() {",
+    ),
+    "AStopLeavesTheCommissionedRunsWorking": (
+        "src/runtime/executor.rs",
+        "a_stop_reaches_the_runs_it_commissioned",
+        "a stop reads only its own run, so the runs it commissioned go on calling and spending",
+        "            let (mut runs, unanswered) = commissioned(&records);",
+        "            let (mut runs, unanswered) = commissioned(&records[..0]);",
+    ),
+    "AStopMissesTheCommissionNobodyNamed": (
+        "src/runtime/executor.rs",
+        "a_stop_that_dies_half_way_reaches_every_commissioned_run",
+        "a run admitted by a start whose answer a crash lost is never asked to stop",
+        "            for dispatch in unanswered {",
+        "            for dispatch in unanswered.into_iter().take(0) {",
+    ),
+    "AParentIsUndoneUnderItsChildren": (
+        "src/runtime/executor.rs",
+        "a_stop_reaches_the_runs_it_commissioned",
+        "the parent reverses its work while a run it commissioned is still building on it",
+        "        if stop.mode == crate::core::StopMode::Undo {\n            for child",
+        "        if stop.mode == crate::core::StopMode::Undo && children.is_empty() {\n            for child",
+    ),
+    "AFailureOutrunsTheStop": (
+        "src/runtime/executor.rs",
+        "a_stop_reaches_the_runs_it_commissioned",
+        "a step that fails because its commissioned run was stopped is unwound as a failure, reversing work somebody asked to keep",
+        "            RunStatus::Failed(_) => match self.cancellation(cx.run).await? {",
+        "            RunStatus::Failed(_) if cx.epoch == 0 => match self.cancellation(cx.run).await? {",
+    ),
+    "ASkillSwallowsTheStop": (
+        "src/runtime/executor.rs",
+        "a_skill_cannot_swallow_a_stop",
+        "a skill that answers a stop with an error of its own concludes the run as that error, and a strict replay disagrees with the record",
+        "        let result = found_stop_wins(&cx, result);\n",
+        "",
+    ),
+    "AResumedStopIsRecordedTwice": (
+        "src/runtime/executor.rs",
+        "a_kept_stop_sends_and_reverses_nothing",
+        "a resume after a crash journals the same stop again, so the record shows two interventions",
+        "        if recorded_cancellation(&records).is_some() {\n            return Ok(());",
+        "        if recorded_cancellation(&records[..0]).is_some() {\n            return Ok(());",
+    ),
+    "KeepingNeedsOnlyTheCancelGrant": (
+        "src/api/mod.rs",
+        "the_gate_sees_which_stop",
+        "a caller allowed to stop and undo may also accept what the run did to the world",
+        "    let s = api.gate(&headers, action::RUN_KEEP, &run).await?;",
+        "    let s = api.gate(&headers, action::RUN_CANCEL, &run).await?;",
+    ),
+    "PostgresAQueuePageIgnoresTheRoles": (
+        "src/store/postgres_cases.rs",
+        "postgres_satisfies_the_case_layer_contracts",
+        "the worklist query does not filter by role before its LIMIT, so a page fills with tasks the reviewer may not take and hides the ones they may",
+        "                             OR candidate_roles && $4::text[])",
+        "                             OR candidate_roles && $4::text[] OR TRUE)",
+    ),
+    "PostgresAClaimReadsItsWaitUnlocked": (
+        "src/store/postgres_cases.rs",
+        "postgres_a_claim_waits_for_an_event_being_matched_to_the_same_wait",
+        "a claim does not settle whether its wait already holds a message before taking one, so a wait being matched takes a second message no run ever consumes",
+        "        let parked = lock_wait(&tx, &tenant, &run, &effect).await? == WaitState::Parked;",
+        "        let parked = false;",
+    ),
+    "AJoinedCaseLearnsNoKeys": (
+        "src/store/redb_cases.rs",
+        "redb_satisfies_the_case_layer_contracts",
+        "a run that joins a case by one key leaves its other keys unclaimed, so the next run naming one of them opens a second case for the same matter",
+        "                    claim_keys(&w, &tenant, &case, &keys)?;\n                    Correlation::Attached(found)",
+        "                    Correlation::Attached(found)",
+    ),
+    "PostgresAJoinedCaseLearnsNoKeys": (
+        "src/store/postgres_cases.rs",
+        "postgres_satisfies_the_case_layer_contracts",
+        "on Postgres a run that joins a case by one key leaves its other keys unclaimed, so the next run naming one of them opens a second case for the same matter",
+        "    let case = outcome.case_id().to_string();\n    for k in keys {",
+        "    let case = outcome.case_id().to_string();\n    for k in keys.iter().filter(|_| matches!(outcome, Correlation::Opened(_))) {",
+    ),
+    "KeysOfTwoCasesJoinTheFirst": (
+        "src/case/mod.rs",
+        "redb_satisfies_the_case_layer_contracts",
+        "keys that name two open cases join whichever sorts first, so a run is filed under a matter only half of its keys name",
+        "    match matches.iter().find(|(_, other)| other != case) {",
+        "    match matches.iter().find(|(_, other)| other != case && false) {",
+    ),
+    "ACaseOfAnotherKindIsJoined": (
+        "src/case/mod.rs",
+        "redb_satisfies_the_case_layer_contracts",
+        "a run is bound to a case of a kind it did not ask for, because a shared key is taken as the whole answer",
+        "    if found == requested {",
+        "    if found == requested || !found.is_empty() {",
+    ),
+    "ARestoreSkipsAMalformedCaseBlock": (
+        "src/export.rs",
+        "a_case_block_no_plane_writes_is_refused_by_every_reader",
+        "a restore drops a case block it cannot read, so the matter and any legal hold on it vanish from a plane reported as restored",
+        "                let block = read_case(&value, &mut layer)\n                    .map_err(|problems| refused(problems.join(\"; \")))?;\n                parsed.cases.push(block);",
+        "                if let Ok(block) = read_case(&value, &mut layer) {\n                    parsed.cases.push(block);\n                }",
+    ),
+    "ARestoreIgnoresTheTrailersCaseCount": (
+        "src/export.rs",
+        "a_case_block_no_plane_writes_is_refused_by_every_reader",
+        "a restore does not hold the case blocks to the trailer's count, so a file with its matters cut out restores as faithful",
+        "    declared_cases.map_err(refused)?;",
+        "    drop(declared_cases);",
+    ),
+    "ARestoreWritesTheJournalBeforeFindingTheCaseThere": (
+        "src/export.rs",
+        "a_restore_refuses_a_case_store_already_holding_its_matter",
+        "a restore into a store that already holds one of its cases fails only after the whole journal is written, leaving half a plane behind",
+        "            if cases.case(id).await?.is_some() {",
+        "            if cases.case(id).await?.is_some() && false {",
+    ),
+    "ARestoreWritesTheJournalBeforeFindingTheKeyHeld": (
+        "src/export.rs",
+        "a_restore_refuses_a_case_store_already_holding_its_matter",
+        "a restore whose correlation key another open case holds fails only after the whole journal is written, leaving half a plane behind",
+        "            if !block.case.status.is_closed()\n                && let Some(holder)",
+        "            if block.case.status.is_closed()\n                && let Some(holder)",
+    ),
+    "TheVerifierDoesNotSayCaseBlocksAreUnproven": (
+        "src/export.rs",
+        "both_readers_name_the_case_layer_as_unauthenticated",
+        "a clean verification says nothing about its case blocks, so an edited hold or status reads as proven by the chain",
+        "        \"case blocks — {} case block(s) lie outside the hash chain and the Merkle log, so \\",
+        "        \"case blocks — {} case block(s) are in the file and the Merkle log is sound, so \\",
+    ),
+    "TheSecondReaderDoesNotSayCaseBlocksAreUnproven": (
+        "tools/verify_export.py",
+        "both_readers_name_the_case_layer_as_unauthenticated",
+        "the second reader reports a clean file without saying that nothing authenticates its case blocks",
+        "lie outside the hash chain and the \"",
+        "are in the file beside the \"",
+    ),
+    "AnErasedOpenCaseRestores": (
+        "src/export.rs",
+        "a_case_block_no_plane_writes_is_refused_by_every_reader",
+        "a case block marked erased and still open passes the Rust reader, a state no plane writes and the second reader refuses",
+        "    if erasure.is_some() && !case.status.is_closed() {",
+        "    if false && erasure.is_some() && !case.status.is_closed() {",
+    ),
+    "TheSecondReaderAcceptsAnErasedOpenCase": (
+        "tools/verify_export.py",
+        "a_case_block_no_plane_writes_is_refused_by_every_reader",
+        "the second reader accepts a case block marked erased and still open, which the Rust reader refuses",
+        "    if isinstance(case, dict) and case.get(\"status\") != \"closed\":",
+        "    if isinstance(case, dict) and case.get(\"status\") is None:",
+    ),
+    "AnErasureInstantLeavesThePublishedSpelling": (
+        "src/case/mod.rs",
+        "an_erased_matter_is_read_by_both_readers_and_restored",
+        "an export writes an erased case's instant outside RFC 3339, so the independent reader refuses every honest export that carries an erased matter",
+        "    /// The instant the erasure was asked for, as its caller stated it.\n    #[serde(with = \"time::serde::rfc3339\")]\n",
+        "    /// The instant the erasure was asked for, as its caller stated it.\n",
+    ),
+    "PostgresAWarnedObligationFillsTheDuePage": (
+        "src/store/postgres_cases.rs",
+        "postgres_satisfies_the_case_layer_contracts",
+        "an obligation that has already warned stays due until its instant, so a page of them hides a pending one that needs its warning",
+        "                   FROM (SELECT *, CASE WHEN state = $5 THEN resolved_at",
+        "                   FROM (SELECT *, CASE WHEN state = $5 THEN LEAST(resolved_at, warn_at)",
+    ),
+    "AnErasureUnparksEveryWaitOfTheRun": (
+        "src/store/redb_events.rs",
+        "redb_satisfies_the_case_layer_contracts",
+        "erasing one claimed message unparks every wait of its run, so a wait still holding its own message is matched a second one",
+        "                            .remove((tenant.as_str(), claimant.as_str(), effect.as_str()))\n                            .map_err(|e| be(&e))?;",
+        "                            .retain(|(t, r, _), _| {\n                                effect.is_empty() || t != tenant || r != claimant\n                            })\n                            .map_err(|e| be(&e))?;",
+    ),
+    "PostgresAnErasureUnparksEveryWaitOfTheRun": (
+        "src/store/postgres_cases.rs",
+        "postgres_satisfies_the_case_layer_contracts",
+        "on Postgres erasing one claimed message unparks every wait of its run, so a wait still holding its own message is matched a second one",
+        "                \"UPDATE subscriptions SET parked_at = NULL\n                  WHERE tenant = $1 AND run_id = $2 AND effect_key = $3\",",
+        "                \"UPDATE subscriptions SET parked_at = NULL\n                  WHERE tenant = $1 AND run_id = $2 AND $3::text IS NOT NULL\",",
+    ),
+    "ARunAttachesToAClosedCase": (
+        "src/store/redb_cases.rs",
+        "redb_satisfies_the_case_layer_contracts",
+        "a run is attached to a closed case, so a matter audited as settled gains history after its closure",
+        "                    refuse_erased(&w, &tenant, &c)?;\n                    if status.is_closed() {",
+        "                    refuse_erased(&w, &tenant, &c)?;\n                    if status.is_closed() && false {",
+    ),
+    "PostgresARunAttachesToAClosedCase": (
+        "src/store/postgres_cases.rs",
+        "postgres_satisfies_the_case_layer_contracts",
+        "on Postgres a run is attached to a closed case, so a matter audited as settled gains history after its closure",
+        "        if status.is_closed() {\n            return Err(StoreError::CaseClosed { case });\n        }\n        // Zero-based",
+        "        if status.is_closed() && false {\n            return Err(StoreError::CaseClosed { case });\n        }\n        // Zero-based",
+    ),
+    "ABlobIsLinkedToAnErasedCase": (
+        "src/store/redb_cases.rs",
+        "redb_satisfies_the_case_layer_contracts",
+        "bytes are linked to a case after its erasure read the list of blobs to delete, so they survive the erasure",
+        "            status_in(&w, &tenant, &key)?;\n            refuse_erased(&w, &tenant, &key)?;",
+        "            status_in(&w, &tenant, &key)?;",
+    ),
+    "PostgresABlobIsLinkedToAnErasedCase": (
+        "src/store/postgres_cases.rs",
+        "postgres_satisfies_the_case_layer_contracts",
+        "on Postgres bytes are linked to a case after its erasure read the list of blobs to delete, so they survive the erasure",
+        "        if let (_, Some(erasure)) = lock_case(&tx, &tenant, &case).await? {",
+        "        if let (CaseStatus::Escalated, Some(erasure)) = lock_case(&tx, &tenant, &case).await? {",
+    ),
+    "ARestoreForgetsAnOwedBreach": (
+        "src/store/redb_cases.rs",
+        "a_restore_keeps_the_owed_breach_and_names_what_it_lost",
+        "a restored breach whose account was still owed is taken as noted, so the case history never says the obligation was missed",
+        "                for name in &unnoted {",
+        "                for name in unnoted.iter().take(0) {",
+    ),
+    "PostgresARestoreForgetsAnOwedBreach": (
+        "src/store/postgres_cases.rs",
+        "postgres_satisfies_the_case_layer_contracts",
+        "on Postgres a restored breach whose account was still owed is taken as noted, so the case history never says the obligation was missed",
+        "                    &unnoted.contains(&deadline.name),",
+        "                    &(unnoted.contains(&deadline.name) && false),",
+    ),
+    "ARestoreDoesNotNameTheHaltsItLost": (
+        "src/export.rs",
+        "a_restore_keeps_the_owed_breach_and_names_what_it_lost",
+        "a restore does not say that halts and pending cancellations are gone, so what an operator stopped runs again unannounced",
+        "        \"standing halts and cancellations requested but not yet recorded — a tenant, agent or \\",
+        "        \"some operator decisions — a tenant, agent or \\",
+    ),
+    "AnUnreadableCaseStateReadsAsNull": (
+        "src/store/redb_cases.rs",
+        "an_unreadable_case_state_is_corrupt_rather_than_null",
+        "a case state that is not JSON is read as null, so the next run writes over the damaged matter as though it were new",
+        "                state: serde_json::from_str(&state).map_err(|e| StoreError::Corrupt {\n                    seq: 0,\n                    detail: format!(\"case {id} holds a state that is not JSON: {e}\"),\n                })?,",
+        "                state: serde_json::from_str(&state).unwrap_or(Value::Null),",
+    ),
+    "AChildRowLandsUnderNoCase": (
+        "src/store/redb_cases.rs",
+        "redb_satisfies_the_case_layer_contracts",
+        "an obligation, run or blob is recorded under a case that does not exist, where no read, sweep or erasure ever finds it",
+        "    status_from(&status.ok_or_else(|| StoreError::NotFound(case.to_owned()))?)",
+        "    status_from(&status.unwrap_or_else(|| CaseStatus::Open.as_str().to_owned()))",
+    ),
+    "AHoldListingEndsAtAReleasedCursor": (
+        "src/store/redb_cases.rs",
+        "redb_satisfies_the_case_layer_contracts",
+        "a listing of legal holds ends early when the hold it stopped at was released in between, so later holds are never shown",
+        "        let from = after.map(|c| (ts(c.placed_at), c.case.to_string()));",
+        "        let from = match after {\n            Some(c) if self.hold(c.case).await?.is_none() => return Ok(Vec::new()),\n            other => other.map(|c| (ts(c.placed_at), c.case.to_string())),\n        };",
+    ),
+    "PostgresAHoldListingSkipsAnInstant": (
+        "src/store/postgres_cases.rs",
+        "postgres_satisfies_the_case_layer_contracts",
+        "on Postgres a listing of legal holds resumes after the cursor's whole second, so other holds placed in it are never shown",
+        "                  WHERE tenant = $1 AND (placed_at, case_id) > ($2, $3)",
+        "                  WHERE tenant = $1 AND placed_at > $2 AND $3::text IS NOT NULL",
+    ),
+    "ASettledCaseIsRetriedForever": (
+        "src/runtime/executor.rs",
+        "a_run_whose_case_closed_before_attaching_is_quarantined",
+        "a run whose case closed before it was attached fails every recovery with the same error, so it is retried every tick and nobody is told",
+        "            if !settled {",
+        "            if !settled || recorded_case_id(records).is_some() {",
+    ),
+    "StreamedBedrockUsageLosesTheOneHourTier": ("src/model/bedrock.rs", "a_streamed_call_is_metered_as_the_buffered_one", "a streamed Bedrock call drops the one-hour cache-write tier, so streaming and buffered calls report different spend for the same tokens", "Self::interpret_metered(model, schema, self.schema_mode, &assembled, usage)", "Self::interpret_metered(model, schema, self.schema_mode, &assembled, Usage { cache_write_1h_tokens: 0, ..usage })"),
+    "AnUnreadablePeerSuccessIsARefusal": ("src/peers/a2a.rs", "an_unreadable_success_is_in_doubt", "a 2xx whose body cannot be read is a refusal, so a peer that did the work is asked to do it again", "    if status.is_success() {", "    if false {"),
+    "AnUnreadableStreamEventForgetsReportedUsage": ("src/model/wire.rs", "an_unreadable_stream_event_keeps_the_reported_usage", "usage the provider reported before an unreadable event is dropped, so the tenant's spend is understated", "    match reported {", "    match reported.filter(|_| false) {"),
+    "AnMcpChildInheritsTheOperatorsEnvironment": ("src/bin/agentplane.rs", "an_mcp_child_inherits_no_credential", "an MCP command inherits provider keys, peer tokens and the store password", "        .env_clear()\n", ""),
+    "AnUnsetMcpEnvVariableIsIgnored": ("src/bin/agentplane.rs", "mcp_env_names_a_set_variable_of_a_wired_command", "a misspelt --mcp-env starts the server without the credential it was meant to hold", "        if std::env::var_os(var).is_none() {", "        if false {"),
+    "ThePrintedResumeDropsItsTransports": ("src/bin/agentplane.rs", "the_printed_resume_carries_its_transports", "the command printed for a suspended run cannot reach the servers the run needs", "        at.transports.flags()\n", "        String::new()\n"),
+    "AnUnsendablePushTokenIsRegistered": ("src/push/mod.rs", "an_unsendable_push_token_is_refused_at_registration", "a push token no header can carry is accepted, so every delivery to that receiver fails later", "        config.validate_headers()", "        Ok(())"),
+    "AnUnverifiedAuthorityPinBuilds": ("src/runtime/executor.rs", "a_pinned_level_refuses_the_build_until_a_listing_verifies_it", "an embedder's pinned authority level is never compared with the server's", "        let unverified = self.unverified_authority();", "        let unverified = None::<BuildError>;"),
+    "AnAgentGrantMayPinAnMcpLevel": ("src/manifest/mod.rs", "a_level_pinned_on_an_agent_is_refused", "a manifest pins an MCP level on an agent, which publishes no listing, and reads as controlled", "        if on_an_agent {", "        if on_an_agent && false {"),
+    "ARepeatedCursorEndsAsAPageLimit": ("src/tools/mcp.rs", "an_unbounded_or_broken_listing_is_never_returned", "a server that repeats a cursor is walked to the page limit and reported as merely long", "if !cursors.insert(next.clone()) {", "if !cursors.insert(next.clone()) && false {"),
+    "ADuplicateToolPassesTheListingReview": ("src/tools/review.rs", "incomplete_discovery_never_passes_preflight", "a server listing one tool twice passes review on whichever definition came first", "(Some(_), Some(_)) => Err(ReviewProblem::DuplicateTool),", "(Some(tool), Some(_)) => Ok(tool),"),
+    "TheMcpReportCarriesServerStderr": ("src/bin/agentplane.rs", "preflight_redacts_peer_text", "text an MCP server writes to stderr reaches the check's own output", "            std::process::Stdio::null()", "            std::process::Stdio::inherit()"),
+    "ThePreflightNamesTheWrongProblem": ("src/tools/review.rs", "preflight_agrees_with_startup_on_level_only_drift", "a moved authority level is reported as a moved argument schema, so the operator reviews the wrong thing", "Drift::Authority => ReviewProblem::AuthorityMismatch,", "Drift::Authority => ReviewProblem::ArgumentsMismatch,"),
     # ── Exactly-once ────────────────────────────────────────────────────────
     "ARecordReadsPastAFieldItDoesNotKnow": (
         "src/journal/record.rs",
@@ -134,16 +758,11 @@ pub struct Label {""",
         "            let _ = self.refuse_undrivable(std::iter::once(&plan).chain(&successors));",
     ),
     "ATerminalStopIsReportedAsAFailure": (
-        "src/runtime/executor.rs",
-        "a_stop_from_a_plane_without_the_agent_is_recorded_and_not_judged",
-        "a stop recorded by a plane holding no provider for the run is reported "
-        "as an error after the request is durable, so the operator is told a "
-        "standing stop failed",
-        """                    RuntimeError::LeaseHeld { .. }
-                    | RuntimeError::NoProvider { .. }
-                    | RuntimeError::NoCaseStore { .. }""",
-        """                    RuntimeError::LeaseHeld { .. }
-                    | RuntimeError::NoCaseStore { .. }""",
+        'src/runtime/executor.rs',
+        'a_stop_from_a_plane_without_the_agent_is_recorded_and_not_judged',
+        'a stop recorded by a plane holding no provider for the run is reported as an error after the request is durable, so the operator is told a standing stop failed',
+        '                RuntimeError::LeaseHeld { .. }\n                | RuntimeError::NoProvider { .. }\n                | RuntimeError::NoCaseStore { .. }\n                | RuntimeError::PayloadsSealed { .. },\n            ) => {}\n',
+        '                RuntimeError::LeaseHeld { .. }\n                | RuntimeError::NoCaseStore { .. }\n                | RuntimeError::PayloadsSealed { .. },\n            ) => {}\n',
     ),
     "ATaskIdRefusesItsOwnDisplayForm": (
         "src/core/task.rs",
@@ -297,11 +916,11 @@ pub struct Label {""",
         "a verb starts its runtime builder itself, so whether it wires the quota "
         "store the operator's halts live in is that verb's choice to forget",
         """        let plane = backend.plane().build();
-        let first = plane""",
+        let asked = if opts.keep""",
         """        let plane = Runtime::builder_with(backend.stores())
             .tenant(backend.tenant())
             .build();
-        let first = plane""",
+        let asked = if opts.keep""",
     ),
     "AContinuationSkipsTheKindGate": (
         "src/api/a2a.rs",
@@ -716,13 +1335,7 @@ pub struct Label {""",
         'record["authority_level"] = Value::String(level.clone());',
         'record["authority_level"] = Value::Bool(level.is_empty());',
     ),
-    "McpPinIgnored": (
-        "src/bin/agentplane.rs",
-        "mcp_pin_requires_one_matching_declaration",
-        "a changed level passes the operator pin",
-        "tool.authority_level.as_deref() == Some(expected)",
-        "tool.authority_level.is_some() && !expected.is_empty()",
-    ),
+    "McpPinIgnored": ("src/manifest/mod.rs", "mcp_pin_requires_one_matching_declaration", "a changed level passes the operator pin", "grant.reviewed_authority != self.authority_level", "self.authority_level.is_none()"),
     "RemoteMcpResendsAnUncertainCall": (
         "src/tools/mcp.rs",
         "an_expired_mcp_session_never_resends_a_mutation",
@@ -1268,29 +1881,25 @@ pub struct Label {""",
     ),
     # ── The offline re-derivation (`policy check`) ──────────────────────────
     "TheEffectGateAddsAKeyOutsideTheBuilder": (
-        "src/runtime/ctx.rs",
-        "a_rebuilt_request_equals_the_one_the_gate_was_asked",
-        "the effect gate adds a context key after the shared builder returns, so "
-        "the live gate asks a question the record cannot rebuild and an offline "
-        "verdict is about a request nobody asked",
-        '        let decision = super::guard::evaluate(engine, request).await;',
-        '        let decision = super::guard::evaluate(engine, {let mut asked = request; asked.context["smuggled"] = serde_json::Value::Bool(true); asked}).await;',
+        'src/runtime/ctx.rs',
+        'a_rebuilt_request_equals_the_one_the_gate_was_asked',
+        'the effect gate adds a context key after the shared builder returns, so the live gate asks a question the record cannot rebuild and an offline verdict is about a request nobody asked',
+        '        let decision = engine.evaluate(request).await;',
+        '        let decision = engine.evaluate({let mut asked = request; asked.context["smuggled"] = serde_json::Value::Bool(true); asked}).await;',
     ),
     "TheReleaseGateAddsAKeyOutsideTheBuilder": (
-        "src/runtime/ctx.rs",
-        "a_rebuilt_request_equals_the_one_the_gate_was_asked",
-        "the release gate adds a context key after the shared builder returns, so "
-        "a release's verdict cannot be re-derived from `Released`",
-        '            Some(engine) => super::guard::evaluate(engine, request).await,',
-        '            Some(engine) => super::guard::evaluate(engine, {let mut asked = request; asked.context["smuggled"] = serde_json::Value::Bool(true); asked}).await,',
+        'src/runtime/ctx.rs',
+        'a_rebuilt_request_equals_the_one_the_gate_was_asked',
+        "the release gate adds a context key after the shared builder returns, so a release's verdict cannot be re-derived from `Released`",
+        '            Some(engine) => engine.evaluate(request).await,',
+        '            Some(engine) => engine.evaluate({let mut asked = request; asked.context["smuggled"] = serde_json::Value::Bool(true); asked}).await,',
     ),
     "TheAdmissionGateAddsAKeyOutsideTheBuilder": (
-        "src/runtime/executor.rs",
-        "a_rebuilt_request_equals_the_one_the_gate_was_asked",
-        "admission adds a context key after the shared builder returns, so the "
-        "run's admission cannot be re-derived from `RunAdmitted`",
-        '        let decision = super::guard::evaluate(engine, request).await;',
-        '        let decision = super::guard::evaluate(engine, {let mut asked = request; asked.context["smuggled"] = serde_json::Value::Bool(true); asked}).await;',
+        'src/runtime/executor.rs',
+        'a_rebuilt_request_equals_the_one_the_gate_was_asked',
+        "admission adds a context key after the shared builder returns, so the run's admission cannot be re-derived from `RunAdmitted`",
+        '        let decision = engine.evaluate(request).await;',
+        '        let decision = engine.evaluate({let mut asked = request; asked.context["smuggled"] = serde_json::Value::Bool(true); asked}).await;',
     ),
     "TheRecordKeepsTheEffectsOwnMutates": (
         "src/runtime/ctx.rs",
@@ -1616,8 +2225,8 @@ pub struct Label {""",
         "the A2A server admits every peer's run under the plane's own chain — an "
         "ambient credential with the caller's name on the message and the "
         "owner's on the record",
-        "        crate::runtime::RunTerms::served(caller.acting_as.clone()).admitted_by(&caller.actor);",
-        "        crate::runtime::RunTerms::default().admitted_by(&caller.actor);",
+        "    let terms = crate::runtime::RunTerms::served(caller.acting_as.clone())",
+        "    let terms = crate::runtime::RunTerms::default()",
     ),
     "AChainlessCallerEscapesThePlanesCeiling": (
         "src/runtime/executor.rs",
@@ -2576,12 +3185,11 @@ pub struct Label {""",
         "cancelling a run id that names nothing answers 409 instead of 404, so "
         "an operator with a typo is told somebody else got there first and goes "
         "hunting for an interventionist who does not exist",
-        """            crate::core::RuntimeError::Store(crate::core::StoreError::NotFound(_)) => {
-                not_found("run")
-            }""",
-        """            crate::core::RuntimeError::Store(crate::core::StoreError::NotFound(e)) => {
-                ApiError(StatusCode::CONFLICT, e)
-            }""",
+        """        crate::core::RuntimeError::Store(crate::core::StoreError::NotFound(_)) => not_found("run"),
+        crate::core::RuntimeError::Store(_) => store_failed(),
+        other => ApiError(StatusCode::CONFLICT, other.to_string()),""",
+        """        crate::core::RuntimeError::Store(_) => store_failed(),
+        other => ApiError(StatusCode::CONFLICT, other.to_string()),""",
     ),
     "TheApiClaimsABasisItDidNotEstablish": (
         "src/api/mod.rs",
@@ -3809,14 +4417,14 @@ pub struct Label {""",
         """                    if false && mutates && !policy.permits(attempt) {""",
     ),
     "AnAnnouncementWithNoOutcomeIsAssumedHarmless": (
-        "src/runtime/executor.rs",
-        "a_failed_steps_landed_mutation_is_undone_and_its_rejected_one_is_not",
+        "src/journal/standing.rs",
+        "an_announced_change_may_have_landed",
         "an `EffectStarted` with no terminal record is treated as having "
         "changed nothing, so the unwind skips the one call it cannot account "
         "for — which is the whole reason the announcement is durable before "
         "dispatch (I2)",
-        """                        touching.insert(key, (step, true));""",
-        """                        touching.insert(key, (step, false));""",
+        "                            disposition: None,",
+        "                            disposition: Some(Disposition::DidNotHappen),",
     ),
     "TheModelsSpellingOfAToolIsUnchecked": (
         "src/manifest/mod.rs",
@@ -3937,38 +4545,30 @@ pub struct Label {""",
     "AnErasedEventStaysClaimable": (
         "src/store/redb_events.rs",
         "redb_event_buffer_erases_payloads",
-        "erasing an event nobody had claimed nulls its payload and leaves "
-        "the row live, so the next matching waiter claims it and is handed "
-        "`null` as though the counterparty had sent it",
-        "                    if (!claimed && !dead) || undelivered_claim {",
-        "                    if (false && !claimed && !dead) || undelivered_claim {",
+        "erasing an event nobody had claimed nulls its payload and leaves the row live, so the next matching waiter claims it and is handed `null` as though the counterparty had sent it",
+        "                    if (!claimed && !dead) || held_for.is_some() {",
+        "                    if (false && !claimed && !dead) || held_for.is_some() {",
     ),
     "AnErasedClaimStaysClaimed": (
         "src/store/redb_events.rs",
         "redb_satisfies_the_case_layer_contracts",
-        "erasing a message a run claimed and never journaled leaves the "
-        "claim standing, so the crashed delivery's recovery or a redelivery "
-        "hands the run the emptied row as the counterparty's word",
-        "                    if (!claimed && !dead) || undelivered_claim {",
+        "erasing a message a run claimed and never journaled leaves the claim standing, so the crashed delivery's recovery or a redelivery hands the run the emptied row as the counterparty's word",
+        "                    if (!claimed && !dead) || held_for.is_some() {",
         "                    if !claimed && !dead {",
     ),
     "PostgresAnErasedClaimStaysClaimed": (
         "src/store/postgres_cases.rs",
         "postgres_satisfies_the_case_layer_contracts",
-        "the Postgres erasure of a claimed, undelivered message keeps its "
-        "claim, so the recovery hands the run an emptied row or the message "
-        "never reaches the dead-letter list",
-        "        let undelivered = claimed_by.is_none() || standing;",
-        "        let undelivered = claimed_by.is_none() || (standing && false);",
+        "the Postgres erasure of a claimed, undelivered message keeps its claim, so the recovery hands the run an emptied row or the message never reaches the dead-letter list",
+        "        let undelivered = claimed_by.is_none() || claimed_for.is_some();",
+        "        let undelivered = claimed_by.is_none() || (claimed_for.is_some() && false);",
     ),
     "AnErasedClaimKeepsItsWaitParked": (
         "src/store/redb_events.rs",
         "redb_satisfies_the_case_layer_contracts",
-        "erasing a claimed message releases the claim but leaves the wait "
-        "parked, so it is matchable by nothing and tried by the redelivery "
-        "pass every tick until its deadline",
-        "                        unpark_for(&w, &tenant, &claimant, &key)?;",
-        "                        let _ = (&w, &claimant);",
+        "erasing a claimed message releases the claim but leaves the wait parked, so it is matchable by nothing and tried by the redelivery pass every tick until its deadline",
+        "                    if let Some(effect) = held_for {",
+        "                    if let Some(effect) = held_for.filter(|_| false) {",
     ),
     "ASatisfiedWaiterKeepsMatching": (
         "src/store/redb_events.rs",
@@ -4189,12 +4789,12 @@ pub struct Label {""",
         '    Ok((id, PushNamespace::Caller.owns_id(id)))',
         '    Ok((id, true))',
     ),
-    "A2aCancelRefusesResumableConclusions": (
+    "A2aCancelsAFinishedTask": (
         'src/api/a2a.rs',
-        'cancel_task_reaches_a_failed_run',
-        "CancelTask refuses every concluded run on its own, so a failed/exhausted/withheld run the runtime's stop reaches cannot be stopped over A2A",
-        '    let fresh = server\n        .runtime\n        .request_cancel(',
-        '    if let RecordKind::RunConcluded { outcome, .. } = last.kind() {\n        return Err(RpcError::new(\n            code::TASK_NOT_CANCELABLE,\n            format!("this task already finished as \'{outcome}\'"),\n        ));\n    }\n    let fresh = server\n        .runtime\n        .request_cancel(',
+        'a_failed_task_stays_failed_after_its_operator_recovers_the_run',
+        'CancelTask unwinds a run whose task already ended, so FAILED becomes CANCELED under a client that was told the task was over',
+        '            code::TASK_NOT_CANCELABLE,\n            "this task has already finished",\n        ));',
+        '            code::TASK_NOT_CANCELABLE,\n            "this task has already finished",\n        ))\n        .or(Ok(Value::Null));',
     ),
     "A2aWithheldLiveIsTerminal": (
         'src/api/a2a.rs',
@@ -4211,11 +4811,11 @@ pub struct Label {""",
         '        "withheld" => TaskState::Failed,',
     ),
     "A2aPushReleasedAtWithheld": (
-        'src/api/a2a.rs',
+        'src/runtime/executor.rs',
         'a_withheld_task_is_interrupted_not_terminal',
-        "the A2A push projection treats every RunConcluded as the end, so a withheld run's registration is deleted and the peer never hears how it ends",
-        '    super::a2a_stream::closes(sealed_state(outcome))\n}',
-        '    let _ = sealed_state(outcome);\n    true\n}',
+        'a withheld run ends the task its caller watches, so streams close, push registrations are deleted and nobody hears how it ends',
+        '    !matches!(outcome, WITHHELD_OUTCOME | "suspended")',
+        '    !matches!(outcome, "suspended")',
     ),
     "A2aPerAgentCardsMissDeploymentFacts": (
         'src/api/a2a.rs',
@@ -4312,8 +4912,8 @@ pub struct Label {""",
         'src/runtime/declarative.rs',
         'a_truncated_completion_fails_rather_than_answering',
         "a completion agent settles a truncated answer as the run's output",
-        '                if cut_off {',
-        '                if false && cut_off {',
+        '        if completion.peek().truncated {\n            return Ok(Turn::Stopped(',
+        '        if false && completion.peek().truncated {\n            return Ok(Turn::Stopped(',
     ),
     "RegistryPublishUnchecked": (
         'src/store/redb_registry.rs',
@@ -4785,13 +5385,11 @@ pub struct Label {""",
             .unwrap_or(grant.max_sensitivity);""",
     ),
     "ACancelStartsNewWork": (
-        "src/runtime/ctx.rs",
-        "a_cancel_after_a_wait_ended_sends_nothing",
-        "the pass that abandons a cancelled run's open group dispatches forward "
-        "work past the frontier, so a wait that ended, a lifted withholding or a "
-        "raised ceiling lets the cancel send and commit what it was asked to stop",
-        """        let Some(stop) = self.journal().cancellation(self.run).await? else {""",
-        """        let Some(stop) = self.journal().cancellation(self.run).await?.filter(|_| !self.abandoning) else {""",
+        'src/runtime/ctx.rs',
+        'a_cancel_after_a_wait_ended_sends_nothing',
+        "the pass that abandons a cancelled run's open group dispatches forward work past the frontier, so a wait that ended, a lifted withholding or a raised ceiling lets the cancel send and commit what it was asked to stop",
+        '            .cancellation(self.run)\n            .await\n            .map_err(|e| self.store_fault(e))?\n        else {',
+        '            .cancellation(self.run)\n            .await\n            .map_err(|e| self.store_fault(e))?\n            .filter(|_| !self.abandoning)\n        else {',
     ),
     "AGroupCannotSpanAWait": (
         "src/runtime/group.rs",
@@ -4802,12 +5400,88 @@ pub struct Label {""",
         """            if open.name == name && open.resources != resources {""",
     ),
     "AStopIsNotAskedAtTheHop": (
-        "src/runtime/ctx.rs",
-        "a_stop_during_a_model_turn_ends_the_tool_loop",
-        "a stop is read only at step boundaries, so a tool-calling agent stopped "
-        "mid-loop keeps calling its model and its tools until it answers",
-        """        let Some(stop) = self.journal().cancellation(self.run).await? else {""",
-        """        let Some(stop) = self.journal().cancellation(self.run).await?.filter(|_| self.abandoning) else {""",
+        'src/runtime/ctx.rs',
+        'a_stop_during_a_model_turn_ends_the_tool_loop',
+        'a stop is read only at step boundaries, so a tool-calling agent stopped mid-loop keeps calling its model and its tools until it answers',
+        '            .cancellation(self.run)\n            .await\n            .map_err(|e| self.store_fault(e))?\n        else {',
+        '            .cancellation(self.run)\n            .await\n            .map_err(|e| self.store_fault(e))?\n            .filter(|_| self.abandoning)\n        else {',
+    ),
+    "AHaltedPlaneIsAProtocolFault": (
+        'src/tools/serve.rs',
+        'a_halted_or_draining_plane_answers_the_call',
+        'a halted plane answers an MCP call with an internal error, so a host retries what an operator stopped and its model never learns why',
+        '                return Ok(refused(crate::quota::HALTED_MESSAGE).into());',
+        '                return Err(McpError::internal_error("could not run the agent", None));',
+    ),
+    "ADisconnectCutsARun": (
+        'src/api/mod.rs',
+        'a_disconnected_peer_cuts_no_effect_and_its_retransmit_waits_for_the_end',
+        'a client that hangs up drops the run it started between a call and its record, so a call that landed is left in doubt',
+        '    use tracing::Instrument as _;\n    match tokio::spawn(',
+        '    use tracing::Instrument as _;\n    if true {\n        return work.await;\n    }\n    match tokio::spawn(',
+    ),
+    "ARecoveredRunRevivesItsTask": (
+        'src/runtime/executor.rs',
+        'a_failed_task_stays_failed_after_its_operator_recovers_the_run',
+        'a task its caller was told had failed reads as completed once an operator resumes the run, which both task protocols forbid',
+        '        records.truncate(end + 1);',
+        '        let _ = end;',
+    ),
+    "AnOpenedPayloadFailsAgentVerification": (
+        'src/journal/record.rs',
+        'another_trusted_agent_cannot_sign_this_run',
+        'verify_agent compares the payload a key ring opened with the sealed bytes, so every sealed journal fails verification',
+        '            if body.run != first.body.run',
+        '            if body != r.body\n                || body.run != first.body.run',
+    ),
+    "APolicyBurstIsRefused": (
+        'src/runtime/guard.rs',
+        'a_burst_waits_for_a_worker',
+        'a burst past the worker count is refused at once, so load ends runs as policy denials',
+        '            tokio::time::timeout_at(deadline, Arc::clone(&self.workers).acquire_owned()).await',
+        '            Ok::<_, ()>(Arc::clone(&self.workers).try_acquire_owned())',
+    ),
+    "ALabelShapedPayloadLeaves": (
+        'src/runtime/ctx.rs',
+        'a_label_shaped_payload_does_not_reach_a_peer',
+        "a peer is sent an object with a label's members, whose data_subjects the policy projection hid from every rule",
+        '        if crate::policy::requests::requires_projection(bound) {',
+        '        if false && crate::policy::requests::requires_projection(bound) {',
+    ),
+    "AnUnregisteredAgentSignsAsThePlane": (
+        'src/store/signing.rs',
+        'the_planes_own_runs_are_signed_by_the_plane',
+        "a run under no registered manifest is signed with the plane's key instead of being refused",
+        '                    .cloned()\n                    .map(Some)',
+        '                    .or(Some(plane))\n                    .cloned()\n                    .map(Some)',
+    ),
+    "ThePlaneCannotSignItsOwnActs": (
+        'src/store/signing.rs',
+        'the_planes_own_runs_are_signed_by_the_plane',
+        'a store signing by agent refuses a sweep, a lifted halt and every other act of the plane, so its sweeper is dead',
+        '                _ => Ok(Some(plane.clone())),',
+        '                _ => Err(StoreError::NotFound(plane.key_id().to_string())),',
+    ),
+    "AStepGoesOnPastAnOutage": (
+        'src/runtime/ctx.rs',
+        'an_outage_ends_the_pass_and_not_the_run',
+        'a step that swallowed a refused announcement goes on to the next call, which is journaled without the one before it and diverges on every resume',
+        '        self.outage().map_or(Ok(()), |detail| {',
+        '        self.outage().filter(|_| false).map_or(Ok(()), |detail| {',
+    ),
+    "AnOutageIsTheAgentsFailure": (
+        'src/runtime/executor.rs',
+        'an_outage_ends_the_pass_and_not_the_run',
+        "a journal that stopped answering is concluded as the agent's own failure, so a transient fault ends runs no sweep will resume",
+        '        if let Some(detail) = cx.outage() {',
+        '        if let Some(detail) = cx.outage().filter(|_| false) {',
+    ),
+    "ALateStopIsReadByNobody": (
+        'src/runtime/executor.rs',
+        'a_stop_pressed_during_the_last_call_before_a_wait_is_acted_on',
+        "a stop pressed during a pass's last call is durable and driven by nobody, so the run rests with its work standing until the wait ends",
+        '                && let Some(stopped) = self.drive_late_stop(run).await',
+        '                && let Some(stopped) = self.drive_late_stop(run).await.filter(|_| false)',
     ),
     "UndoIsRefusedUnderAStop": (
         "src/runtime/ctx.rs",
@@ -4818,34 +5492,34 @@ pub struct Label {""",
         """        if !self.writes_enabled() {""",
     ),
     "AnUnreadableStopIsIgnored": (
-        "src/runtime/ctx.rs",
-        "an_unreadable_stop_refuses_the_hop",
-        "a stop that cannot be read is taken for no stop, so a run somebody may "
-        "have stopped goes on dispatching",
-        """        let Some(stop) = self.journal().cancellation(self.run).await? else {""",
-        """        let Some(stop) = self.journal().cancellation(self.run).await.unwrap_or(None) else {""",
+        'src/runtime/ctx.rs',
+        'an_unreadable_stop_refuses_the_hop',
+        'a stop that cannot be read is taken for no stop, so a run somebody may have stopped goes on dispatching',
+        '            .cancellation(self.run)\n            .await\n            .map_err(|e| self.store_fault(e))?\n        else {',
+        '            .cancellation(self.run)\n            .await\n            .unwrap_or(None)\n        else {',
     ),
     "AStoppedHopIsNotReplayed": (
         "src/runtime/ctx.rs",
         "a_run_stopped_at_a_hop_replays_strictly_to_the_same_stop",
         "replay passes a stop recorded at a hop and dispatches what the run never "
         "did, so a stopped run diverges from its own record",
-        """            Some(EffectReplay::Cancelled { actor, reason }) => {
-                Err(StepError::Cancelled { actor, reason })
-            }
-            Some(refusal @ (EffectReplay::Refused""",
-        """            Some(EffectReplay::Cancelled { .. }) => Ok(Replayed::Continue(attempt)),
-            Some(refusal @ (EffectReplay::Refused""",
+        """            // the run, so there is no later decision for a resume to reach.
+""",
+        """            Some(EffectReplay::Cancelled { .. }) if attempt > 0 => Ok(Replayed::Continue(attempt)),
+""",
     ),
     "AStoppedStepFails": (
         "src/runtime/executor.rs",
         "a_stop_during_a_model_turn_ends_the_tool_loop",
         "a step ended by a stop concludes the run as a failure, which a failed "
         "run's resume would carry on from",
-        """        Err(SkillError::Step(StepError::Cancelled { actor, reason })) => {
-            (RunStatus::Cancelled { actor, reason }, None)""",
-        """        Err(SkillError::Step(StepError::Cancelled { reason, .. })) => {
-            (RunStatus::Failed(reason), None)""",
+        """        Err(SkillError::Step(StepError::Cancelled {
+            actor,""",
+        """        Err(SkillError::Step(StepError::Cancelled { reason, .. })) if !reason.is_empty() => {
+            (RunStatus::Quarantined(reason), None)
+        }
+        Err(SkillError::Step(StepError::Cancelled {
+            actor,""",
     ),
     "AStopAtAHopIsNotVerified": (
         "src/runtime/executor.rs",
@@ -4865,12 +5539,25 @@ pub struct Label {""",
         """            self.gate(key, key, &descriptor, true, None, None, 0)""",
     ),
     "AStopInATransactionIsAGroupFailure": (
-        "src/runtime/group.rs",
-        "an_atomic_member_is_not_committed_under_a_stop",
-        "a stop found at an atomic member leaves as a group failure, so the run "
-        "concludes failed and a resume carries on what somebody stopped",
-        """            if matches!(e, StepError::Cancelled { .. }) {""",
-        """            if matches!(e, StepError::NotWired(_)) {""",
+        'src/runtime/group.rs',
+        'an_atomic_member_is_not_committed_under_a_stop',
+        'a stop found at an atomic member leaves as a group failure, so the run concludes failed and a resume carries on what somebody stopped',
+        '            // A stop ends the run, not just the group: it leaves as itself.\n            if matches!(e, StepError::Cancelled { .. }) {',
+        '            // A stop ends the run, not just the group: it leaves as itself.\n            if matches!(e, StepError::NotWired(_)) {',
+    ),
+    "ADivergenceIsAGroupFailure": (
+        'src/runtime/group.rs',
+        'a_divergence_at_the_frontier_reverses_nothing',
+        "a divergence met at a group's frontier reverses its members and reports a group failure, hiding that the build no longer runs what the journal records",
+        '        is_pause(e) || is_divergence(e) || self.outage().is_some()',
+        '        is_pause(e) || self.outage().is_some()',
+    ),
+    "ARefusedTransactionLeavesNoRecord": (
+        'src/runtime/group.rs',
+        'a_refused_transaction_stays_refused_on_replay',
+        'a refused transaction is not journaled, so a resume asks the database again and can commit the posting under a group recorded as taken back',
+        '        self.append_all(work.refused(&refusal)).await?;',
+        '        let _ = work.refused(&refusal);',
     ),
     "ACancelReadmitsARefusal": (
         "src/runtime/ctx.rs",
@@ -4935,14 +5622,11 @@ pub struct Label {""",
         """                if false {""",
     ),
     "ASuspendedRunIsNotATask": (
-        "src/tools/serve.rs",
-        "a_suspended_run_is_a_task_that_reads_from_the_journal",
-        "a run that suspends answers the calling host as a failed tool call "
-        "rather than as a task handle, so a governed wait — an approval, a "
-        "timer, an event — reads to the caller as work that did not happen, "
-        "and the run it abandoned goes on holding its lease",
-        """            RunStatus::Suspended(ref why) => {""",
-        """            RunStatus::Suspended(ref why) if false => {""",
+        'src/tools/serve.rs',
+        'a_suspended_run_is_a_task_that_reads_from_the_journal',
+        'a run that suspends answers the calling host as a failed tool call rather than as a task handle, so a governed wait — an approval, a timer, an event — reads to the caller as work that did not happen, and the run it abandoned goes on holding its lease',
+        '            ref paused @ (RunStatus::Suspended(_) | RunStatus::Withheld { .. }) => {',
+        '            ref paused @ (RunStatus::Suspended(_) | RunStatus::Withheld { .. }) if false => {',
     ),
     "AnUngovernedPlaneIsServedOverMcp": (
         "src/tools/serve.rs",
@@ -5069,8 +5753,8 @@ pub struct Label {""",
         "a_call_agent_dispatches_its_one_grant_and_no_model",
         "a `call` agent is run as a completion, so it needs a model it does not "
         "declare and never dispatches its one grant",
-        "        match self.kind {\n            ExecutionKind::Completion => {",
-        "        match if self.kind == ExecutionKind::Call { ExecutionKind::Completion } else { self.kind } {\n            ExecutionKind::Completion => {",
+        "        match self.kind {\n            ExecutionKind::Completion | ExecutionKind::ToolCalling => {",
+        "        match if self.kind == ExecutionKind::Call { ExecutionKind::Completion } else { self.kind } {\n            ExecutionKind::Completion | ExecutionKind::ToolCalling => {",
     ),
     "ACallSkipsItsInputSchema": (
         "src/runtime/declarative.rs",
@@ -5182,15 +5866,7 @@ pub struct Label {""",
         "        && std::fs::read(&marker).is_ok_and(|bytes| bytes == DEV_MARKER_TEXT.as_bytes());",
         "        && std::fs::read(&marker).is_ok();",
     ),
-    "TheActingAsChainIsNotTheSavedFiles": (
-        "src/bin/agentplane/dev.rs",
-        "a_rebuild_scopes_the_acting_as_chain_to_the_saved_file",
-        "the --acting-as chain is scoped to less than the file the plane was "
-        "rebuilt from, so a capability added on save is refused as out of "
-        "scope until the process restarts",
-        "            .map(|subject| super::chain_for(subject, manifests, &wiring.peer))",
-        "            .map(|subject| super::chain_for(subject, &manifests[..1], &wiring.peer))",
-    ),
+    "TheActingAsChainIsNotTheSavedFiles": ("src/bin/agentplane/dev.rs", "a_rebuild_scopes_the_acting_as_chain_to_the_saved_file", "the --acting-as chain is scoped to less than the file the plane was rebuilt from, so a capability added on save is refused as out of scope until the process restarts", "super::chain_for(subject, manifests, &wiring.transports.peer)", "super::chain_for(subject, &manifests[..1], &wiring.transports.peer)"),
     "TheTimelineShowsHiddenCharactersRaw": (
         "src/api/dev.rs",
         "the_dev_timeline_escapes_hidden_characters",
@@ -7142,8 +7818,8 @@ pub struct Label {""",
         "a_tool_calling_agent_stops_when_it_will_not_converge",
         "an agent out of turns returns its half-formed reasoning as the answer "
         "instead of failing",
-        '        Ok(Outcome::fail(format!(\n            "\'{}\' did not finish within {} model turns',
-        '        return Ok(Outcome::done(crate::core::Tainted::trusted(json!({}))));\n        #[allow(unreachable_code)]\n        Ok(Outcome::fail(format!(\n            "\'{}\' did not finish within {} model turns',
+        '        Ok(Turn::Stopped(Outcome::fail(format!(\n            "\'{}\' did not finish within {} model turns',
+        '        return Ok(Turn::Stopped(Outcome::done(crate::core::Tainted::trusted(json!({})))));\n        #[allow(unreachable_code)]\n        Ok(Turn::Stopped(Outcome::fail(format!(\n            "\'{}\' did not finish within {} model turns',
     ),
     "AToolMayBeOfferedWithoutADescription": (
         "src/manifest/mod.rs",
@@ -7391,8 +8067,8 @@ pub struct Label {""",
         "compaction does not bound what the summarising model may be shown, so "
         "summarising becomes the route by which confidential memories reach a "
         "model that may not see them — while looking like housekeeping",
-        "                    .observed_by(stream.clone())\n                    .with_max_sensitivity(max_sensitivity)",
-        "                    .observed_by(stream.clone())\n                    .with_max_sensitivity(crate::core::Sensitivity::Secret)",
+        "                    .with_max_sensitivity(max_sensitivity)",
+        "                    .with_max_sensitivity(crate::core::Sensitivity::Secret)",
     ),
     "ASummaryForgetsWhatItWasMadeFrom": (
         "src/store/redb_memory.rs",
@@ -7451,22 +8127,20 @@ pub struct Label {""",
         "    let Some(name) = cx.open_group().map(|g| g.name.clone()) else {\n        return result;\n    };\n    let _ = &name;\n    if true {\n        return result;\n    }",
     ),
     "AGroupReversesThroughDoubt": (
-        "src/runtime/executor.rs",
-        "a_group_in_doubt_is_quarantined_rather_than_reversed",
-        "a group unwinds around a member whose outcome nobody can establish — "
-        "undoing a call that may or may not have landed, which is a coin flip "
-        "with the outside world's money on it",
-        "    let doubt = match &result {\n        Err(SkillError::Step(e)) => crate::runtime::group::may_have_externalised(e),\n        _ => false,\n    };",
-        "    let doubt = false;",
+        'src/runtime/executor.rs',
+        'a_group_in_doubt_is_quarantined_rather_than_reversed',
+        "a group unwinds around a member whose outcome nobody can establish — undoing a call that may or may not have landed, which is a coin flip with the outside world's money on it",
+        '            crate::runtime::group::may_have_externalised(e)\n                || crate::runtime::group::is_divergence(e)',
+        '            crate::runtime::group::is_divergence(e)',
     ),
     "AnAbortedGroupStillMarksItsStep": (
-        "src/runtime/executor.rs",
+        "src/journal/standing.rs",
         "a_cleanly_aborted_group_leaves_its_step_nothing_to_unwind",
         "the unwind evidence ignores a group's Aborted settlement, so a step "
         "whose group was taken back whole reads as having changed the world — "
         "quarantined when it declares no compensation, undone twice when it does",
-        "                    if *outcome == crate::core::GroupOutcome::Aborted {",
-        "                    if *outcome == crate::core::GroupOutcome::Committed {",
+        "                if *outcome == GroupOutcome::Aborted {",
+        "                if *outcome == GroupOutcome::Committed {",
     ),
     "ReversalsRunForwards": (
         "src/runtime/group.rs",
@@ -7979,12 +8653,9 @@ pub struct Label {""",
     "AnObligationLandsOnAClosedCase": (
         "src/store/redb_cases.rs",
         "redb_satisfies_the_case_layer_contracts",
-        "an obligation is registered on a closed case, so `close` refusing an "
-        "outstanding one is a check at an instant rather than a property of the "
-        "store — the sweep breaches the late obligation and escalates a matter "
-        "audited as settled",
-        "                    .is_some_and(|v| v.value().1 == CaseStatus::Closed.as_str());",
-        "                    .is_some_and(|v| v.value().1 == CaseStatus::AwaitingExternal.as_str());",
+        "an obligation is registered on a closed case, so `close` refusing an outstanding one is a check at an instant rather than a property of the store — the sweep breaches the late obligation and escalates a matter audited as settled",
+        "                if status_in(&w, &tenant, &case)?.is_closed() {",
+        "                if status_in(&w, &tenant, &case)? == CaseStatus::AwaitingExternal {",
     ),
     "AReopenedCaseStaysUncorrelatable": (
         "src/store/redb_cases.rs",
@@ -8185,10 +8856,10 @@ pub struct Label {""",
         "an answer is written into durable memory before oversight decides, so "
         "a reviewer's refusal fails the run while the refused answer stays a "
         "standing fact the next run reads as established",
-        "        if let Some(spec) = oversight.as_ref().filter(|s| s.gates_the_answer()) {",
+        "        if let Some(spec) = oversight.filter(|s| s.gates_the_answer()) {",
         "        self.form_answer(cx, formation, formed_source.clone(), input, role)\n"
         "            .await?;\n"
-        "        if let Some(spec) = oversight.as_ref().filter(|s| s.gates_the_answer()) {",
+        "        if let Some(spec) = oversight.filter(|s| s.gates_the_answer()) {",
     ),
     "ToolCallingSkipsOversight": (
         "src/runtime/declarative.rs",
@@ -8197,9 +8868,8 @@ pub struct Label {""",
         "declared `oversight.approval: required` is a control the runtime "
         "silently does not apply — on the execution kind that has already "
         "touched the world by the time it answers",
-        "                return self\n                    .settle(",
-        "                if true {\n                    return Ok(Outcome::done(answer));\n                }\n"
-        "                return self\n                    .settle(",
+        "            let oversight = oversight.map(|spec| spec.for_turn(turn));",
+        "            let oversight = oversight.filter(|_| self.kind != ExecutionKind::ToolCalling).map(|spec| spec.for_turn(turn));",
     ),
     "OversightNeverRegistersItsObligation": (
         'src/runtime/declarative.rs',
@@ -9455,12 +10125,11 @@ pub struct Label {""",
         '            "SELECT hashtextextended($1, 1)",',
     ),
     "AnUnreachableRateCounterAdmits": (
-        "src/runtime/ctx.rs",
-        "an_unreachable_rate_counter_refuses",
-        "an unreachable rate counter admits the call, so the ceiling is "
-        "removed by taking its store down",
-        "            },\n            Err(other) => return Err(rate_counter_unreachable(&other)),",
-        "            },\n            Err(_) => return Ok(()),",
+        'src/runtime/ctx.rs',
+        'an_unreachable_rate_counter_refuses',
+        'an unreachable rate counter admits the call, so the ceiling is removed by taking its store down',
+        '            Err(other) => return Err(self.rate_counter_unreachable(&other)),\n        };',
+        '            Err(_) => return Ok(()),\n        };',
     ),
     "ACompensationIsRateRefused": (
         "src/runtime/ctx.rs",
@@ -9825,10 +10494,9 @@ pub struct Label {""",
     "ARunJoinsAnotherTenantsCase": (
         "src/store/redb_cases.rs",
         "one_tenants_run_does_not_join_another_tenants_case",
-        "the correlation index drops the tenant, so a run joins another tenant's "
-        "case on a shared business key and they share a history and an erasure unit",
-        "                                (tenant.as_str(), k.namespace.as_str(), k.value.as_str()),\n                                case.as_str(),",
-        "                                (\"\", k.namespace.as_str(), k.value.as_str()),\n                                case.as_str(),",
+        "the correlation index drops the tenant, so a run joins another tenant's case on a shared business key and they share a history and an erasure unit",
+        "    let mut out = Vec::new();\n    for k in keys {\n        if let Some(v) = corr_open\n            .get((tenant, k.namespace.as_str(), k.value.as_str()))",
+        "    let mut out = Vec::new();\n    let _ = tenant;\n    for k in keys {\n        if let Some(v) = corr_open\n            .get((\"acme\", k.namespace.as_str(), k.value.as_str()))",
     ),
     # ── The worklist contract ───────────────────────────────────────────────
     "TaskIdIgnoresTheRun": (
@@ -9852,8 +10520,8 @@ pub struct Label {""",
         "a_decision_addressed_to_its_run_is_refused",
         "targeted delivery skips the namespace refusal, so a peer continuing a "
         "task by run id delivers the approval the run is waiting for",
-        "        refuse_reserved_kind(event)?;\n        let events = self.events",
-        "        let events = self.events",
+        "        refuse_reserved_kind(event)?;\n        self.deliver_addressed(run, event).await",
+        "        self.deliver_addressed(run, event).await",
     ),
     "ATaskTakesAnAnswerFromAnywhere": (
         "src/runtime/ctx.rs",
@@ -10197,13 +10865,14 @@ pub struct Label {""",
         "name on the surface an incident review reads",
         '        "cancelled" => recorded_cancellation(records).map_or_else(\n'
         "            || RunStatus::Quarantined(UNATTRIBUTED.to_owned()),\n"
-        "            |(actor, reason)| RunStatus::Cancelled { actor, reason },",
+        "            RunStatus::from,",
         '        "cancelled" => recorded_cancellation(records).map_or_else(\n'
         '            || RunStatus::Cancelled {\n'
         '                actor: crate::core::Operator::asserted("unknown").expect("a name"),\n'
         '                reason: "unattributed".to_owned(),\n'
+        "                mode: crate::core::StopMode::Undo,\n"
         "            },\n"
-        "            |(actor, reason)| RunStatus::Cancelled { actor, reason },",
+        "            RunStatus::from,",
     ),
     "AHaltForgetsHowItsOperatorWasNamed": (
         "src/store/redb_quota.rs",
@@ -10936,7 +11605,7 @@ pub struct Label {""",
     found.truncate(api.limit);""",
     ),
     "StreamsPerCallerAreUnbounded": (
-        "src/api/a2a.rs",
+        "src/api/streams.rs",
         "open_streams_per_caller_are_bounded_and_given_back",
         "a peer may hold any number of streams open, each a connection and a "
         "journal poll for as long as its run lives",
@@ -11320,10 +11989,12 @@ pub struct Label {""",
             // Clear: which holder a run draws as is control-plane.
             served_unchained: _,
             plane_chain: _,
+            conversation: _,
         } => vec![SealedField::Value(input)],""",
         """            admitted_by,
             served_unchained: _,
             plane_chain: _,
+            conversation: _,
         } => {
             let mut v = vec![SealedField::Value(input)];
             v.extend(admitted_by.iter_mut().map(SealedField::Text));
@@ -11641,12 +12312,9 @@ pub struct Label {""",
     "ACutCaseLayerReadsAsComplete": (
         "src/export.rs",
         "a_dropped_case_layer_is_a_finding_not_a_quiet_file",
-        "the verifier stops comparing the trailer's case count against the "
-        "blocks it read, so an export stripped of its whole case layer reads "
-        "as a complete, sound file from a plane that simply had no cases — "
-        "while its own trailer says otherwise",
-        "    if let Some(declared) = value.get(\"cases\").and_then(serde_json::Value::as_u64)\n        && declared != report.cases as u64",
-        "    if let Some(declared) = value.get(\"cases\").and_then(serde_json::Value::as_u64)\n        && false && declared != report.cases as u64",
+        "the verifier stops comparing the trailer's case count against the blocks it read, so an export stripped of its whole case layer reads as a complete, sound file from a plane that simply had no cases — while its own trailer says otherwise",
+        "        Some(declared) if declared == carried as u64 => Ok(()),",
+        "        Some(declared) if declared == carried as u64 || carried == 0 => Ok(()),",
     ),
     "AnImportForgetsCorrelation": (
         "src/store/redb_cases.rs",
@@ -12339,15 +13007,7 @@ pub struct Label {""",
         Sensitivity::Public
     }""",
     ),
-    "APushTokenNeverRides": (
-        "src/push/mod.rs",
-        "the_push_token_rides_the_delivery_as_its_own_header",
-        "the A2A per-task token is stored, sealed, redacted — and never "
-        "attached to a delivery, so a receiver that validates it rejects "
-        "every push while this plane retries thirty-two times and parks",
-        """            request = request.header(HEADER_A2A_TOKEN, value);""",
-        """            let _ = value;""",
-    ),
+    "APushTokenNeverRides": ("src/push/mod.rs", "the_push_token_rides_the_delivery_as_its_own_header", "the A2A per-task token is stored, sealed and redacted but never attached to a delivery, so a receiver that validates it rejects every push", "            request = request.header(HEADER_A2A_TOKEN, token_header(token)?);", "            let _ = token_header(token)?;"),
     "AControlCharacterForgesAPair": (
         "src/core/cloudevent.rs",
         "a_control_character_cannot_forge_another_producers_pair",
@@ -13139,13 +13799,11 @@ pub struct WrappedKey {""",
     # adding it beside the table, and documented unserved only by serving it
     # under another method.
     "ARouteIsServedBesideTheTable": (
-        "src/api/mod.rs",
-        "every_routed_operation_is_documented_and_no_other",
-        "a route is added to the operator router outside the table the OpenAPI "
-        "document is generated from, so it is served, gated and absent from the "
-        "document every generated client is built from",
-        "        router.with_state(self)",
-        '        router.route("/drills", axum::routing::get(last_drill)).with_state(self)',
+        'src/api/mod.rs',
+        'every_routed_operation_is_documented_and_no_other',
+        'a route is added to the operator router outside the table the OpenAPI document is generated from, so it is served, gated and absent from the document every generated client is built from',
+        '        router\n            .layer(axum::middleware::from_fn(',
+        '        router\n            .route("/drills", axum::routing::get(last_drill))\n            .layer(axum::middleware::from_fn(',
     ),
     "TheDocumentNamesARouteTheRouterLacks": (
         "src/api/mod.rs",
@@ -13569,8 +14227,8 @@ pub struct WrappedKey {""",
         "src/runtime/executor.rs",
         "a_resume_registers_the_destinations_its_admission_could_not",
         "a run whose admission failed to register its destinations is concluded failed, and resuming it executes the whole run with nothing watching its history",
-        "            self.register(run, recorded_case_id(records))",
-        "            let _ = (run, &records);\n            std::future::ready(Ok::<(), crate::core::StoreError>(()))",
+        "            && let Err(refusal) = self.register(run, recorded_case_id(records)).await",
+        "            && let Err(refusal) = Ok::<(), crate::core::StoreError>(())",
     ),
     "ACaselessPlaneResumesACaseBoundRun": (
         "src/runtime/executor.rs",
@@ -13796,11 +14454,11 @@ pub struct WrappedKey {""",
         "        .is_ok_and(|wire| crate::core::canon::value_bytes(&wire) != raw_bytes && raw_bytes.is_empty())",
     ),
     "ACaselessPlaneFailsARecordedStop": (
-        "src/runtime/executor.rs",
-        "a_caseless_plane_records_a_stop_for_a_case_bound_run",
+        'src/runtime/executor.rs',
+        'a_caseless_plane_records_a_stop_for_a_case_bound_run',
         "a plane with no case store records an operator's stop for a case-bound run and then reports it as failed, though the plane with the case store will honour it",
-        "                    | RuntimeError::NoCaseStore { .. }\n                    | RuntimeError::PayloadsSealed { .. },\n                ) => {}",
-        "                    | RuntimeError::PayloadsSealed { .. },\n                ) => {}",
+        '                | RuntimeError::NoCaseStore { .. }\n                | RuntimeError::PayloadsSealed { .. },\n            ) => {}\n',
+        '                | RuntimeError::PayloadsSealed { .. },\n            ) => {}\n',
     ),
     "ThePlanesOwnChainBarsItsOperator": (
         "src/runtime/ctx.rs",
@@ -16103,10 +16761,9 @@ pub struct WrappedKey {""",
         "src/runtime/ctx.rs",
         "two_parents_never_share_a_sub_run",
         "the sub-run's key does not name its parent, so a second run commissioning the same work attaches to the first run's answer",
-        """            "agentplane.commission/{}/{}",
-            provenance.run,""",
-        """            "agentplane.commission/{}/{}",
-            "parent",""",
+        """    format!("agentplane.commission/{parent}/{dispatch}")""",
+        """    let _ = parent;
+    format!("agentplane.commission/{dispatch}")""",
     ),
     "AStartedCommissionWaitsForItsAnswer": (
         "src/runtime/executor.rs",
@@ -16842,6 +17499,18 @@ def check() -> int:
                 f"function name, not a module path"
             )
             bad += 1
+
+    # A name two test programs share is resolved to the first, so the row would
+    # run the wrong test under the wrong features.
+    named = {row[1] for row in MUTANTS.values()}
+    homes: dict[str, set[str]] = {}
+    for path in (ROOT / "tests").rglob("*.rs"):
+        for test in named.intersection(re.findall(r"\bfn (\w+)\(", path.read_text())):
+            homes.setdefault(test, set()).add(path.relative_to(ROOT / "tests").parts[0])
+    for test, targets in sorted(homes.items()):
+        if len(targets) > 1:
+            print(f"{test}: a test of this name is in {' and '.join(sorted(targets))}")
+            bad += 1
     print(f"checked {len(MUTANTS)} mutations, {bad} broken")
     return 1 if bad else 0
 
@@ -16879,9 +17548,10 @@ def _locate(test: str) -> tuple[str | None, frozenset[str] | None] | None:
         target = path.relative_to(tests).parts[0]
         feats: set[str] = set()
         for sibling in sorted((tests / target).rglob("*.rs")):
-            for line in sibling.read_text().splitlines():
-                if line.startswith("#!["):
-                    feats.update(re.findall(r'feature\s*=\s*"([a-z0-9-]+)"', line))
+            # A gate may span lines, and one read by its first line alone names
+            # no feature: the module is compiled out and no test runs.
+            for gate in re.findall(r"^#!\[.*?\]$", sibling.read_text(), re.M | re.S):
+                feats.update(re.findall(r'feature\s*=\s*"([a-z0-9-]+)"', gate))
         feats.update(
             re.findall(r'feature\s*=\s*"([a-z0-9-]+)"', src[max(0, at - 400) : at])
         )
