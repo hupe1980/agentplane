@@ -21,7 +21,8 @@ Homepage = "https://hupe1980.github.io/agentplane/"
 Repository = "https://github.com/hupe1980/agentplane"
 
 [build-system]
-requires = ["maturin>=1.16,<2"]
+# 1.17 leaves the root Cargo.lock out of the source distribution.
+requires = ["maturin>=1.16,<1.17"]
 build-backend = "maturin"
 
 [tool.maturin]
