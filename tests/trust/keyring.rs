@@ -2489,6 +2489,7 @@ async fn a_tasks_evidence_is_sealed_but_its_provenance_is_not() {
         on_expiry: OnExpiry::Deny,
         created_at: agentplane::core::Timestamp::from_unix_timestamp(1_700_000_000).expect("t"),
         due_at: None,
+        escalated: false,
         withheld: None,
     };
     sealed.open(&task).await.expect("opened");
@@ -3070,6 +3071,7 @@ fn proposal(proposed: serde_json::Value) -> agentplane::core::Task {
         on_expiry: OnExpiry::Deny,
         created_at: agentplane::core::Timestamp::from_unix_timestamp(1_700_000_000).expect("t"),
         due_at: None,
+        escalated: false,
         withheld: None,
     }
 }

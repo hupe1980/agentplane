@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 #[derive(Debug, Default)]
 struct Recorder {
     calls: Mutex<Vec<(String, Value)>>,
+    told: Mutex<Vec<(String, Option<agentplane::core::Provenance>)>>,
 }
 
 impl Recorder {
@@ -37,8 +38,12 @@ impl ToolClient for Recorder {
         &self,
         tool: &ToolId,
         arguments: &Value,
-        _p: Option<&agentplane::core::Provenance>,
+        provenance: Option<&agentplane::core::Provenance>,
     ) -> Result<Value, ToolError> {
+        self.told
+            .lock()
+            .expect("told")
+            .push((tool.tool.clone(), provenance.cloned()));
         self.calls
             .lock()
             .expect("calls")
@@ -532,5 +537,278 @@ spec:
         client.calls(),
         vec![("transfer".to_owned(), json!({ "recipient": "treasury" }))],
         "the approved call did not run exactly once"
+    );
+}
+
+// ── A released call ─────────────────────────────────────────────────────────
+
+/// A call one specialist proposes and one person releases: the meter comes
+/// from the desk, the gap from the specialist.
+const CORRECTION: &str = r#"
+apiVersion: agentplane.hupe1980.github.io/v1alpha1
+kind: Agent
+metadata: { name: gap-filler, version: "1.0.0" }
+spec:
+  identity: { role: Fill one gap. }
+  capabilities: { provides: [gap.fill] }
+  input:
+    schema:
+      type: object
+      additionalProperties: false
+      required: [meter, until]
+      properties:
+        meter: { type: string }
+        until: { type: string }
+  oversight:
+    approval: tools-only
+    deadline: { name: gap-review, kind: hours, params: { n: 4 } }
+  tools:
+    - ref: tool://meters/fill
+      mutates: true
+      max_sensitivity: internal
+      requires_approval: true
+      preview: tool://meters/fill_preview
+      disclose_approver: true
+      protected_fields:
+        - path: /meter
+          allowed_sources: ["peer:desk"]
+        - path: /until
+          allowed_sources: ["agent/specialist", "task:agent.approve_call"]
+    - ref: tool://meters/fill_preview
+      mutates: false
+      max_sensitivity: internal
+  execution: { kind: call }
+  budgets: {}
+"#;
+
+struct Released {
+    client: Arc<Recorder>,
+    rt: Arc<Runtime>,
+    run: agentplane::core::RunId,
+    store: Arc<agentplane::store::RedbStore>,
+    task: agentplane::core::Task,
+}
+
+/// Runs `manifest` up to its approval.
+async fn proposed(manifest: &str) -> Released {
+    use agentplane::case::TaskStore;
+
+    let manifest = Manifest::parse(manifest).expect("parse");
+    let client = Arc::new(Recorder::default());
+    let store = Arc::new(agentplane::store::RedbStore::open_in_memory().expect("store"));
+    let rt = Runtime::builder_on(Arc::clone(&store))
+        .signing_as(Arc::new(agentplane::testkit::StubSigner::default()))
+        .tools(
+            Arc::new(ToolCatalog::from_manifest(&manifest)),
+            Arc::clone(&client) as Arc<dyn ToolClient>,
+        )
+        .agent(Agent::new(&manifest))
+        .try_build()
+        .expect("build");
+    let input = Tainted::object([
+        (
+            "meter",
+            Tainted::from_source(json!("M-1"), SourceId::new("peer:desk")),
+        ),
+        (
+            "until",
+            Tainted::from_source(json!("2026-12-01"), SourceId::new("agent/specialist")),
+        ),
+    ]);
+    let run = rt
+        .start("gap.fill", input)
+        .terms(RunTerms::default().correlated(
+            "gap",
+            &[agentplane::core::CorrelationKey::new("ref", "G-1")],
+        ))
+        .run()
+        .await
+        .expect("the run suspends on the approval")
+        .run_id;
+    let task = store.queue(&[], 10).await.expect("queue").remove(0);
+    Released {
+        client,
+        rt,
+        run,
+        store,
+        task,
+    }
+}
+
+impl Released {
+    async fn decide(&self, amendment: Value) -> RunStatus {
+        let carol = agentplane::core::Operator::asserted("carol").expect("operator");
+        let mut decision = agentplane::core::Decision::approve(carol, "checked");
+        if !amendment.is_null() {
+            decision = decision.amend(amendment);
+        }
+        self.rt
+            .decide_task(self.task.id, &decision, &[])
+            .await
+            .expect("the decision is recorded");
+        self.rt
+            .recorded_outcome(self.run)
+            .await
+            .expect("read")
+            .expect("the run concluded")
+            .status
+    }
+
+    fn sent(&self) -> Vec<Value> {
+        self.client
+            .calls()
+            .into_iter()
+            .filter(|(tool, _)| tool == "fill")
+            .map(|(_, arguments)| arguments)
+            .collect()
+    }
+}
+
+/// **A `call` shows the reviewer what its one call would do.**
+///
+/// The dry run is a second grant and not a second choice: nothing but the
+/// approval reads it, and the input still names one call.
+#[tokio::test]
+async fn a_call_shows_its_preview_before_it_is_released() {
+    let proposed = proposed(CORRECTION).await;
+    let asked = json!({ "meter": "M-1", "until": "2026-12-01" });
+    assert_eq!(
+        proposed.client.calls(),
+        vec![("fill_preview".to_owned(), asked.clone())],
+        "the preview, and only the preview, runs before the release"
+    );
+    let evidence = &proposed.task.justification.evidence;
+    assert_eq!(evidence.len(), 1, "{evidence:?}");
+    assert!(
+        evidence[0].peek().contains("tool://meters/fill_preview"),
+        "{evidence:?}"
+    );
+    let records = proposed.store.read(proposed.run, 1).await.expect("read");
+    assert!(
+        records.iter().any(|r| matches!(r.kind(),
+            RecordKind::EffectStarted { descriptor, .. }
+                if descriptor.args["tool"] == "tool://meters/fill_preview"
+                    || descriptor.args.to_string().contains("fill_preview"))),
+        "the preview is not on the record"
+    );
+
+    assert_eq!(proposed.decide(Value::Null).await, RunStatus::Succeeded);
+    assert_eq!(proposed.sent(), vec![asked]);
+}
+
+/// **Correcting one field vouches for that field.**
+///
+/// The reviewer moved the end of the gap and left the meter alone. The meter's
+/// rule admits the desk and not reviewers, so it still has to see the desk —
+/// and has to refuse a meter the reviewer did write.
+#[tokio::test]
+async fn an_amendment_keeps_the_source_of_what_it_did_not_change() {
+    let kept = proposed(CORRECTION).await;
+    let corrected = json!({ "meter": "M-1", "until": "2026-12-02" });
+    assert_eq!(kept.decide(corrected.clone()).await, RunStatus::Succeeded);
+    assert_eq!(kept.sent(), vec![corrected]);
+    let replayed = kept
+        .rt
+        .replay(kept.run, agentplane::runtime::Mode::Strict)
+        .await
+        .expect("strict replay");
+    assert_eq!(replayed.status, RunStatus::Succeeded);
+
+    let moved = proposed(CORRECTION).await;
+    let status = moved
+        .decide(json!({ "meter": "M-2", "until": "2026-12-01" }))
+        .await;
+    assert!(!matches!(status, RunStatus::Succeeded), "{status:?}");
+    assert!(
+        moved.sent().is_empty(),
+        "a meter the reviewer wrote passed a rule that admits only the desk"
+    );
+}
+
+/// **A tool is told who released the call when its grant says so.**
+///
+/// The name is inside the signed block, and a grant that does not disclose it
+/// sends none: it leaves the plane with the call.
+#[tokio::test]
+async fn a_disclosing_grant_tells_the_tool_who_released_the_call() {
+    let told = |released: &Released, tool: &str| {
+        released
+            .client
+            .told
+            .lock()
+            .expect("told")
+            .iter()
+            .find(|(name, _)| name == tool)
+            .and_then(|(_, block)| block.clone())
+            .expect("the call carried a block")
+    };
+    let released = proposed(CORRECTION).await;
+    released.decide(Value::Null).await;
+    let block = told(&released, "fill");
+    let by = block.released_by.as_ref().expect("the approver is named");
+    assert_eq!(by.by.actor(), "carol");
+    assert_eq!(by.standing, None);
+    assert!(
+        block.signature.is_some(),
+        "the name is a claim nobody signed"
+    );
+    assert_eq!(
+        told(&released, "fill_preview").released_by,
+        None,
+        "nobody had released anything when the preview ran"
+    );
+
+    let silent = proposed(&CORRECTION.replace("      disclose_approver: true\n", "")).await;
+    silent.decide(Value::Null).await;
+    assert_eq!(told(&silent, "fill").released_by, None);
+}
+
+/// **A window that closed names nobody.**
+#[tokio::test]
+async fn a_call_released_by_its_deadline_names_nobody() {
+    let unattended = proposed(&CORRECTION.replace(
+        "    approval: tools-only\n",
+        "    approval: tools-only\n    on_expiry: proceed\n    allow_unattended: true\n",
+    ))
+    .await;
+    let later =
+        agentplane::core::Timestamp::from_unix_timestamp(4_102_444_800).expect("2100-01-01");
+    unattended
+        .rt
+        .sweep(later, std::time::Duration::from_hours(8760))
+        .await
+        .expect("sweep");
+    assert_eq!(unattended.sent().len(), 1, "the policy did not proceed");
+    let told = unattended.client.told.lock().expect("told");
+    let (_, block) = told.iter().find(|(name, _)| name == "fill").expect("call");
+    assert_eq!(block.as_ref().expect("a block").released_by, None);
+}
+
+/// Two grants are one call only when one is the other's dry run.
+#[test]
+fn a_call_with_two_grants_needs_one_to_preview_the_other() {
+    Manifest::parse(CORRECTION).expect("a call and its preview");
+    let refused = |manifest: String, says: &str| {
+        let err = Manifest::parse(&manifest).expect_err(says).to_string();
+        assert!(err.contains(says), "{err}");
+    };
+    refused(
+        CORRECTION.replace("      preview: tool://meters/fill_preview\n", ""),
+        "exactly one grant",
+    );
+    refused(
+        CORRECTION.replace(
+            "  execution: { kind: call }",
+            "    - ref: tool://meters/read\n      mutates: false\n  execution: { kind: call }",
+        ),
+        "exactly one grant",
+    );
+    refused(
+        CORRECTION
+            .replace("      requires_approval: true\n", "")
+            .replace("      preview: tool://meters/fill_preview\n", "")
+            .replace("    - ref: tool://meters/fill_preview\n      mutates: false\n      max_sensitivity: internal\n", "")
+            .replace("  oversight:\n    approval: tools-only\n    deadline: { name: gap-review, kind: hours, params: { n: 4 } }\n", ""),
+        "has an approver to name",
     );
 }

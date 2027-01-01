@@ -1456,6 +1456,10 @@
             "null"
           ]
         },
+        "disclose_approver": {
+          "description": "Tell the tool whose approval released the call.",
+          "type": "boolean"
+        },
         "max_sensitivity": {
           "anyOf": [
             {

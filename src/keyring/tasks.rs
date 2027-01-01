@@ -212,8 +212,14 @@ impl TaskStore for SealedTasks {
         })
     }
 
-    async fn claim(&self, id: TaskId, actor: &str, roles: &[String]) -> Result<Task, ClaimError> {
-        let claimed = self.inner.claim(id, actor, roles).await?;
+    async fn claim(
+        &self,
+        id: TaskId,
+        actor: &str,
+        roles: &[String],
+        now: Timestamp,
+    ) -> Result<Task, ClaimError> {
+        let claimed = self.inner.claim(id, actor, roles, now).await?;
         Ok(self.opened(claimed).await?)
     }
 
@@ -223,8 +229,9 @@ impl TaskStore for SealedTasks {
         from: &str,
         actor: &str,
         roles: &[String],
+        now: Timestamp,
     ) -> Result<Task, ClaimError> {
-        let taken = self.inner.take_over(id, from, actor, roles).await?;
+        let taken = self.inner.take_over(id, from, actor, roles, now).await?;
         Ok(self.opened(taken).await?)
     }
 
@@ -251,6 +258,11 @@ impl TaskStore for SealedTasks {
 
     async fn queue(&self, roles: &[String], limit: usize) -> Result<Vec<Task>, StoreError> {
         let tasks = self.inner.queue(roles, limit).await?;
+        self.opened_all(tasks).await
+    }
+
+    async fn held(&self, actor: &str, limit: usize) -> Result<Vec<Task>, StoreError> {
+        let tasks = self.inner.held(actor, limit).await?;
         self.opened_all(tasks).await
     }
 

@@ -303,6 +303,27 @@ checked chose the key.
 It is not authorization. A verified block says who called and what they asked
 for; whether they may is the callee's decision.
 
+#### Who released the call {#who-released-the-call}
+
+A grant with `disclose_approver: true` adds the person whose approval released
+the call, under the same signature:
+
+```json
+"io.github.hupe1980.agentplane/released_by": {
+  "by": { "actor": "carol", "basis": "authenticated" }
+}
+```
+
+`basis` is `asserted` when nothing verified the name. A call
+[approved in advance](@/docs/cookbook.md#approve-a-kind-of-call-in-advance) also
+carries `standing`, the id of the authority: that person approved a rule and did
+not see this call. A call that proceeded because its window closed names nobody.
+A peer gets the same key in its provenance block. In a hand-written skill, pass a
+`core::ReleasedBy` to `ToolCall::released_by`.
+
+It is off by default because the name leaves the plane. Erasing it here does not
+erase the copy the tool keeps.
+
 ### The refusal is an output too
 
 Both gates decide whether an action is permitted. What they say when the answer
@@ -1954,10 +1975,13 @@ holds its grant, not its authority.
 
 **A decision's amendment is the call, not advice.** A reviewer who approves with
 an `amendment` has answered with the arguments that may run, and the runtime
-dispatches exactly those. Their label is the reviewer's: trusted, because the
-decision channel is authenticated and bound to this one call, with provenance
-`task:agent.approve_call` alone and the original arguments' sensitivity, so an
-edit never declassifies what it replaces. The free-text *reason* stays out of the
+dispatches exactly those. A field the reviewer changed or added carries their
+label: trusted, because the decision channel is authenticated and bound to this
+one call, with provenance `task:agent.approve_call` alone and the original
+arguments' sensitivity, so an edit never declassifies what it replaces. A field
+whose value is unchanged keeps its own label: leaving a value alone is not
+vouching for it. Array elements are compared by position. The free-text
+*reason* stays out of the
 model's context.
 
 Every gate still runs. The amendment must fit the tool's declared schema, and

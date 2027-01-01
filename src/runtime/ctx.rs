@@ -1348,6 +1348,19 @@ impl<'a> StepCtx<'a> {
         capability: &str,
         payload: &Tainted<Value>,
     ) -> Result<Tainted<Value>, StepError> {
+        self.call_peer_released(peer, capability, payload, None)
+            .await
+    }
+
+    /// [`call_peer`](Self::call_peer), telling the peer whose approval
+    /// released the call.
+    pub(crate) async fn call_peer_released(
+        &mut self,
+        peer: &crate::peers::PeerId,
+        capability: &str,
+        payload: &Tainted<Value>,
+        releaser: Option<crate::core::ReleasedBy>,
+    ) -> Result<Tainted<Value>, StepError> {
         let wiring = self.peers.clone().ok_or_else(|| {
             StepError::NotWired(
                 "this plane reaches no peers — `RuntimeBuilder::peers(registry, client)` \
@@ -1399,7 +1412,8 @@ impl<'a> StepCtx<'a> {
                 capability,
                 value,
             )
-            .map_err(|e| StepError::Effect(crate::core::EffectError::Rejected(e.to_string())))?;
+            .map_err(|e| StepError::Effect(crate::core::EffectError::Rejected(e.to_string())))?
+            .released_by(releaser);
             #[cfg(feature = "manifest")]
             let call = match safety.as_ref() {
                 Some(safety) => call.governed_by(safety),
@@ -1552,6 +1566,7 @@ impl<'a> StepCtx<'a> {
         key: EffectKey,
         ordinal: u32,
         descriptor: &EffectDescriptor,
+        releaser: Option<&crate::core::ReleasedBy>,
     ) -> crate::core::Provenance {
         // The same key with the attempt pinned to zero: one identity for the
         // logical dispatch, however many times it is attempted. A callee
@@ -1569,7 +1584,8 @@ impl<'a> StepCtx<'a> {
         );
         let block = crate::core::Provenance::new(self.run, key, self.agent.clone())
             .dispatching(dispatch)
-            .in_case(self.case.as_ref().map(|c| c.case_id));
+            .in_case(self.case.as_ref().map(|c| c.case_id))
+            .released_by(releaser.cloned());
         match &self.signer {
             Some(signer) => block.seal(signer.as_ref(), &descriptor.kind, &descriptor.args),
             None => block,
@@ -1897,7 +1913,8 @@ impl<'a> StepCtx<'a> {
             // Hand the effect what it needs to identify itself to a callee.
             // After the key is derived and before anything is announced: the key
             // is part of the block, and the block is signed for *this* call.
-            effect.attach(&self.provenance(key, ordinal, &descriptor));
+            let block = self.provenance(key, ordinal, &descriptor, effect.releaser());
+            effect.attach(&block);
 
             // ── Replay: is this attempt already in history? ────────────────
             if self.mode.is_replaying() {
@@ -6962,6 +6979,7 @@ impl StepCtx<'_> {
                                 assignee: None,
                                 priority: spec.priority,
                                 state: TaskState::Open,
+                                escalated: false,
                                 on_expiry: spec.on_expiry.policy(),
                                 created_at,
                                 due_at: Some(due_at),

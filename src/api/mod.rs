@@ -769,6 +769,9 @@ pub struct TaskView {
     pub justification: Value,
     pub priority: String,
     pub state: String,
+    /// Whether the window closed unanswered and the task went to its wider
+    /// audience. It then stays open until a person answers it.
+    pub escalated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub case: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -785,7 +788,8 @@ pub struct TaskView {
     /// Computed per caller rather than left for the client to infer: whoever
     /// proposed the action can see the task, and has to be told here that it is
     /// not theirs to approve — rather than finding out from a refusal after
-    /// they have read the case and made up their mind.
+    /// they have read the case and made up their mind. Also false once the
+    /// task is settled or its window has closed. Who holds it is `assignee`.
     pub decidable_by_you: bool,
     /// Whether any sentence in `justification` was written by something the
     /// run does not trust.
@@ -826,7 +830,10 @@ impl TaskView {
             // The same predicate the store enforces, not a re-implementation of
             // it. A second copy of an authorization rule drifts, and the copy
             // that drifts is the one people read.
-            decidable_by_you: task.may_decide(&caller.actor, &caller.roles),
+            decidable_by_you: task
+                .admits(&caller.actor, &caller.roles, now_for_account())
+                .is_ok(),
+            escalated: task.escalated,
             has_untrusted_prose: task.justification.has_untrusted_prose(),
             withheld: task.withheld,
             rendering: task.rendering(),
@@ -856,8 +863,13 @@ impl TaskView {
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct Worklist {
+    /// What this caller could take, highest priority and oldest first.
     pub tasks: Vec<TaskView>,
-    /// Whether there is more than this page.
+    /// What this caller has claimed and not decided, in the same order. A
+    /// claimed task is on nobody's open list, so this is where its holder
+    /// finds it again.
+    pub held: Vec<TaskView>,
+    /// Whether there is more than this page, of either.
     ///
     /// Determined by asking the store for one more than the page size and
     /// dropping it, so it is a fact about the queue rather than a guess from a
@@ -1087,6 +1099,9 @@ struct ReconcileAnswer {
 #[schemars(deny_unknown_fields)]
 struct DecideAnswer {
     decided_by: String,
+    /// False when this caller had already answered the task: that answer
+    /// stands, and `verdict` only repeats what this request asked for.
+    recorded: bool,
     verdict: crate::core::TaskVerdict,
 }
 
@@ -3107,14 +3122,23 @@ async fn worklist(State(api): State<Api>, headers: HeaderMap) -> Result<Json<Wor
         .queue(&s.caller.roles, api.limit.saturating_add(1))
         .await
         .map_err(|_| store_failed())?;
-    let truncated = queued.len() > api.limit;
+    let mut held = tasks
+        .held(&s.caller.actor, api.limit.saturating_add(1))
+        .await
+        .map_err(|_| store_failed())?;
+    let truncated = queued.len() > api.limit || held.len() > api.limit;
     queued.truncate(api.limit);
+    held.truncate(api.limit);
 
-    Ok(Json(Worklist {
-        tasks: queued
+    let shown = |tasks: Vec<Task>| {
+        tasks
             .into_iter()
             .map(|t| TaskView::of(t, &s.caller))
-            .collect(),
+            .collect()
+    };
+    Ok(Json(Worklist {
+        tasks: shown(queued),
+        held: shown(held),
         truncated,
     }))
 }
@@ -3160,7 +3184,7 @@ async fn claim(
     let tasks = s.plane.tasks().ok_or_else(|| unavailable("task"))?;
 
     let claimed = tasks
-        .claim(id, &s.caller.actor, &s.caller.roles)
+        .claim(id, &s.caller.actor, &s.caller.roles, now_for_account())
         .await
         .map_err(|e| claim_refused(&e))?;
     Ok(Json(TaskView::of(claimed, &s.caller)))
@@ -3209,7 +3233,13 @@ async fn take_over(
     let tasks = s.plane.tasks().ok_or_else(|| unavailable("task"))?;
 
     let taken = tasks
-        .take_over(id, &body.from, &s.caller.actor, &s.caller.roles)
+        .take_over(
+            id,
+            &body.from,
+            &s.caller.actor,
+            &s.caller.roles,
+            now_for_account(),
+        )
         .await
         .map_err(|e| claim_refused(&e))?;
     Ok(Json(TaskView::of(taken, &s.caller)))
@@ -3235,6 +3265,7 @@ fn claim_refused(e: &crate::case::ClaimError) -> ApiError {
         ClaimError::NotFound(_) => StatusCode::NOT_FOUND,
         ClaimError::AlreadyClaimed { .. }
         | ClaimError::NotPending { .. }
+        | ClaimError::WindowClosed { .. }
         | ClaimError::NotHeld { .. }
         | ClaimError::AlreadyAnswered { .. } => StatusCode::CONFLICT,
         ClaimError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -3294,7 +3325,8 @@ async fn decide(
     // checks against the store. The control lives there, not in this handler —
     // an HTTP surface that enforced it itself would be a second copy that can
     // disagree with the one the in-process caller goes through.
-    s.plane
+    let delivery = s
+        .plane
         .decide_task_at(id, &decision, &s.caller.roles, body.digest)
         .await
         .map_err(|e| match e {
@@ -3329,6 +3361,7 @@ async fn decide(
 
     Ok(Json(DecideAnswer {
         decided_by: s.caller.actor,
+        recorded: delivery != crate::core::Delivery::Duplicate,
         verdict: decision.verdict,
     }))
 }

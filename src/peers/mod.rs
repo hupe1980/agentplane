@@ -1209,9 +1209,19 @@ pub struct PeerCall {
     /// manifest grant that governs this call — see
     /// [`governed_by`](Self::governed_by). Empty for a call nothing governs.
     protected: Vec<ProtectedField>,
+    /// Whose approval released this call, when the peer is told.
+    releaser: Option<crate::core::ReleasedBy>,
 }
 
 impl PeerCall {
+    /// Tell the peer whose approval released this call, inside the signed
+    /// provenance block.
+    #[must_use]
+    pub fn released_by(mut self, releaser: Option<crate::core::ReleasedBy>) -> Self {
+        self.releaser = releaser;
+        self
+    }
+
     /// Prepare a hop, attenuating the caller's authority onto the peer and
     /// presenting the credential the chain's owner is owed.
     ///
@@ -1314,6 +1324,7 @@ impl PeerCall {
             peer,
             client,
             protected: Vec::new(),
+            releaser: None,
         })
     }
 
@@ -1420,6 +1431,10 @@ impl Effect for PeerCall {
 
     fn attach(&mut self, provenance: &crate::core::Provenance) {
         self.provenance = Some(provenance.clone());
+    }
+
+    fn releaser(&self) -> Option<&crate::core::ReleasedBy> {
+        self.releaser.as_ref()
     }
 
     fn credential_binding(&self) -> Option<CredentialBinding> {

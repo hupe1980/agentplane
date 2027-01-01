@@ -55,7 +55,7 @@ mod egress;
 pub use egress::{Egress, EgressError};
 
 mod provenance;
-pub use provenance::{NS as PROVENANCE_NS, Provenance};
+pub use provenance::{NS as PROVENANCE_NS, Provenance, ReleasedBy};
 
 pub use assessment::{Assessment, AssessmentError, Assessments, Score};
 pub use case::{

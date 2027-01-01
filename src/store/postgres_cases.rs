@@ -367,22 +367,40 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- `Withheld::as_str` when the proposal is sealed at rest; the decorator
     -- that sealed it writes it, so no argument value can spell it.
     withheld        TEXT,
+    -- The expiry policy has fired and the audience is the wider one. Beside the
+    -- state, because a claim replaces the state and must not undo this.
+    escalated       BOOLEAN NOT NULL DEFAULT FALSE,
     PRIMARY KEY (tenant, task_id)
 );
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS escalated BOOLEAN NOT NULL DEFAULT FALSE;
+-- A table whose state still spells `escalated` has the index that went with it,
+-- so the rows are rewritten once.
+DO $$ BEGIN
+    IF to_regclass('tasks_due') IS NOT NULL THEN
+        UPDATE tasks SET state = 'open', escalated = TRUE WHERE state = 'escalated';
+        DROP INDEX tasks_due;
+    END IF;
+END $$;
 
 -- The queue's read: pending work, most urgent first and oldest within a rank.
 CREATE INDEX IF NOT EXISTS tasks_queue_rank
     ON tasks (tenant, state, priority_rank, created_at);
+
+-- What one person holds, in queue order.
+CREATE INDEX IF NOT EXISTS tasks_held
+    ON tasks (tenant, assignee, priority_rank, created_at)
+    WHERE state = 'claimed';
 
 -- The worklist of one case.
 CREATE INDEX IF NOT EXISTS tasks_by_case
     ON tasks (tenant, case_id, created_at)
     WHERE case_id IS NOT NULL;
 
--- The overdue sweep's read. Partial: most tasks have no window to close.
-CREATE INDEX IF NOT EXISTS tasks_due
+-- The overdue sweep's read. Partial: most tasks have no window to close, and an
+-- escalated one has none left.
+CREATE INDEX IF NOT EXISTS tasks_awaiting_expiry
     ON tasks (tenant, due_at)
-    WHERE due_at IS NOT NULL;
+    WHERE due_at IS NOT NULL AND NOT escalated;
 
 CREATE TABLE IF NOT EXISTS batches (
     tenant      TEXT    NOT NULL,
@@ -3342,8 +3360,8 @@ impl TaskStore for PostgresStore {
                 "INSERT INTO tasks (task_id, run_id, case_id, kind, justification,
                                     candidate_roles, escalate_to, excluded_actors, assignee,
                                     priority, state, on_expiry, priority_rank, created_at,
-                                    due_at, tenant, withheld)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+                                    due_at, tenant, withheld, escalated)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
                  ON CONFLICT (tenant, task_id) DO NOTHING",
                 &[
                     &task.id.to_hex(),
@@ -3363,6 +3381,7 @@ impl TaskStore for PostgresStore {
                     &task.due_at.map(Timestamp::unix_timestamp),
                     &self.tenant_name(),
                     &task.withheld.map(crate::core::Withheld::as_str),
+                    &task.escalated,
                 ],
             )
             .await
@@ -3377,7 +3396,13 @@ impl TaskStore for PostgresStore {
         task_on(&client, &self.tenant_name(), id).await
     }
 
-    async fn claim(&self, id: TaskId, actor: &str, roles: &[String]) -> Result<Task, ClaimError> {
+    async fn claim(
+        &self,
+        id: TaskId,
+        actor: &str,
+        roles: &[String],
+        now: Timestamp,
+    ) -> Result<Task, ClaimError> {
         // One connection for the whole verb — every read below goes through
         // `task_on` rather than `Self::task`, which would take a second
         // connection while this one is held. See `task_on` for the deadlock
@@ -3395,28 +3420,8 @@ impl TaskStore for PostgresStore {
         else {
             return Err(ClaimError::NotFound(id));
         };
-        // Eligibility before availability, and the order is load-bearing — see
-        // `TaskStore::claim`.
-        //
-        // Four eyes: whoever proposed the action does not approve it.
-        if task.excluded_actors.iter().any(|a| a == actor) {
-            return Err(ClaimError::Excluded {
-                actor: actor.to_owned(),
-            });
-        }
-        if !task.candidate_roles.is_empty()
-            && !task.candidate_roles.iter().any(|r| roles.contains(r))
-        {
-            return Err(ClaimError::WrongRole {
-                actor: actor.to_owned(),
-            });
-        }
-        if !task.state.is_pending() {
-            return Err(ClaimError::NotPending {
-                task: id,
-                state: task.state,
-            });
-        }
+        // Eligibility before availability — see `TaskStore::claim`.
+        task.admits(actor, roles, now)?;
 
         // The reservation itself is one statement, guarded on the row still
         // being unheld **and still pending**. Checking above and writing here
@@ -3484,6 +3489,7 @@ impl TaskStore for PostgresStore {
         from: &str,
         actor: &str,
         roles: &[String],
+        now: Timestamp,
     ) -> Result<Task, ClaimError> {
         // One connection for the whole verb, exactly as `claim` — see `task_on`.
         let client = self
@@ -3498,27 +3504,9 @@ impl TaskStore for PostgresStore {
         else {
             return Err(ClaimError::NotFound(id));
         };
-        // Claim's eligibility-first order, unchanged: a take-over is a claim,
-        // and four-eyes exclusion does not thin because the previous reviewer
-        // left.
-        if task.excluded_actors.iter().any(|a| a == actor) {
-            return Err(ClaimError::Excluded {
-                actor: actor.to_owned(),
-            });
-        }
-        if !task.candidate_roles.is_empty()
-            && !task.candidate_roles.iter().any(|r| roles.contains(r))
-        {
-            return Err(ClaimError::WrongRole {
-                actor: actor.to_owned(),
-            });
-        }
-        if !task.state.is_pending() {
-            return Err(ClaimError::NotPending {
-                task: id,
-                state: task.state,
-            });
-        }
+        // A take-over is a claim: the ladder does not thin because the previous
+        // reviewer left.
+        task.admits(actor, roles, now)?;
 
         // The displacement is one statement, guarded on the holder still being
         // the one the caller named — the compare-and-swap that keeps a
@@ -3634,30 +3622,30 @@ impl TaskStore for PostgresStore {
         let Some(task) = task_on(&client, &tenant, id).await? else {
             return Err(StoreError::NotFound(id.to_string()));
         };
-        // A decided task stays decided — the sweep that escalates races the
-        // reviewer it is escalating past, and the decision winning that race
-        // is the outcome everybody wanted.
-        if !task.state.is_pending() {
+        // A decided task stays decided, and one already escalated keeps whoever
+        // has claimed it since.
+        if !task.awaits_expiry() {
             return Ok(task);
         }
         // `Task::escalate` is the one implementation of what escalating means;
         // this backend only persists its result. The state predicate is the
         // same compare-and-swap `claim` carries: a decision landing between
-        // the read above and this write must win, and an unguarded UPDATE
-        // would resurrect it into `escalated`.
+        // the read above and this write must win, and so must another sweeper's
+        // escalation and the claim that followed it.
         let mut updated = task;
         updated.escalate();
         let n = client
             .execute(
-                "UPDATE tasks SET state = $5, assignee = NULL, candidate_roles = $2
+                "UPDATE tasks SET state = $5, escalated = TRUE, assignee = NULL,
+                                  candidate_roles = $2
                   WHERE task_id = $1 AND tenant = $3
-                    AND state = ANY($4::text[])",
+                    AND state = ANY($4::text[]) AND NOT escalated",
                 &[
                     &id.to_hex(),
                     &updated.candidate_roles,
                     &tenant,
                     &task_states(TaskState::is_pending),
-                    &TaskState::Escalated.as_str(),
+                    &updated.state.as_str(),
                 ],
             )
             .await
@@ -3705,6 +3693,27 @@ impl TaskStore for PostgresStore {
         rows.iter().map(task_from).collect()
     }
 
+    async fn held(&self, actor: &str, limit: usize) -> Result<Vec<Task>, StoreError> {
+        let client = self.pool().get().await.map_err(|e| pool_err(&e))?;
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT {TASK_COLS} FROM tasks
+                      WHERE tenant = $1 AND assignee = $2 AND state = 'claimed'
+                      ORDER BY priority_rank ASC, created_at ASC, task_id ASC
+                      LIMIT $3"
+                ),
+                &[
+                    &self.tenant_name(),
+                    &actor,
+                    &i64::try_from(limit).unwrap_or(i64::MAX),
+                ],
+            )
+            .await
+            .map_err(|e| be(&e))?;
+        rows.iter().map(task_from).collect()
+    }
+
     async fn for_case(&self, case: CaseId) -> Result<Vec<Task>, StoreError> {
         let client = self.pool().get().await.map_err(|e| pool_err(&e))?;
         let rows = client
@@ -3736,23 +3745,21 @@ impl TaskStore for PostgresStore {
 
     async fn overdue(&self, now: Timestamp, limit: usize) -> Result<Vec<Task>, StoreError> {
         let client = self.pool().get().await.map_err(|e| pool_err(&e))?;
-        // Not `escalated`, although escalated tasks are pending and past due:
-        // this scan drives the expiry sweep, and escalation is that policy
-        // having fired — see `TaskStore::overdue` for what including them
-        // starves.
+        // `Task::awaits_expiry`, as a predicate — see `TaskStore::overdue` for
+        // what including escalated tasks starves.
         let rows = client
             .query(
                 &format!(
                     "SELECT {TASK_COLS} FROM tasks
                       WHERE tenant = $3 AND state = ANY($4::text[])
-                        AND due_at IS NOT NULL AND due_at <= $1
+                        AND NOT escalated AND due_at IS NOT NULL AND due_at <= $1
                       ORDER BY due_at ASC LIMIT $2"
                 ),
                 &[
                     &now.unix_timestamp(),
                     &i64::try_from(limit).unwrap_or(i64::MAX),
                     &self.tenant_name(),
-                    &task_states(TaskState::awaits_expiry),
+                    &task_states(TaskState::is_pending),
                 ],
             )
             .await
@@ -3763,7 +3770,7 @@ impl TaskStore for PostgresStore {
 
 const TASK_COLS: &str = "task_id, run_id, case_id, kind, justification, candidate_roles, \
                          escalate_to, excluded_actors, assignee, priority, state, on_expiry, \
-                         created_at, due_at, withheld";
+                         created_at, due_at, withheld, escalated";
 
 fn task_from(row: &tokio_postgres::Row) -> Result<Task, StoreError> {
     let id: String = row.get(0);
@@ -3791,6 +3798,7 @@ fn task_from(row: &tokio_postgres::Row) -> Result<Task, StoreError> {
         assignee: row.get(8),
         priority: priority_from(&priority)?,
         state: task_state_from(&state)?,
+        escalated: row.get(15),
         on_expiry: expiry_from(&on_expiry)?,
         created_at: Timestamp::from_unix_timestamp(row.get::<_, i64>(12))
             .map_err(|e| corrupt("unrepresentable created_at", e))?,

@@ -1570,6 +1570,19 @@ pub struct ToolGrant {
     /// declared safety), and one naming the grant itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
+    /// Tell the tool whose approval released the call.
+    ///
+    /// The signed `_meta` block of an approved call then carries the
+    /// approver's name and what established it, so the service that stores the
+    /// change can record who released it. A call released because its window
+    /// closed names nobody.
+    ///
+    /// Off by default because the name leaves the plane: an erasure here does
+    /// not reach the copy the tool keeps.
+    ///
+    /// Refused at parse without `requires_approval`, and on an agent grant.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disclose_approver: bool,
     /// A JSON Schema for the arguments, carried opaquely.
     ///
     /// Sent to providers that enforce it during generation, so a well-shaped
@@ -1622,6 +1635,7 @@ impl ToolGrant {
             description: None,
             requires_approval: false,
             preview: None,
+            disclose_approver: false,
             arguments: None,
             rate_limit: None,
         }
@@ -2612,18 +2626,35 @@ impl Manifest {
         Ok(())
     }
 
+    /// The one grant a `call` agent dispatches: its only one, or the one whose
+    /// `preview` names the other. `None` when neither holds.
+    pub(crate) fn called_grant(&self) -> Option<&ToolGrant> {
+        let previews = |call: &ToolGrant, other: &ToolGrant| {
+            call.preview.as_deref() == Some(other.reference.as_str())
+                && other.preview.is_none()
+                && !other.requires_approval
+        };
+        match self.spec.tools.as_slice() {
+            [only] => Some(only),
+            [a, b] if previews(a, b) => Some(a),
+            [a, b] if previews(b, a) => Some(b),
+            _ => None,
+        }
+    }
+
     /// A `call` agent is one grant and the input that fills it; a field a
     /// `call` run would never read is refused rather than carried.
     fn validate_call(&self) -> Result<(), ManifestError> {
         if self.spec.execution.as_ref().map(|e| e.kind) != Some(ExecutionKind::Call) {
             return Ok(());
         }
-        if self.spec.tools.len() != 1 {
+        if self.called_grant().is_none() {
             return Err(ManifestError::Unenforceable {
                 field: "spec.tools",
                 detail: "a `call` agent dispatches exactly one grant with its input as the \
                          arguments — none is nothing to call, and two is a choice nobody \
-                         makes. Grant one tool, or use `planned` for a sequence",
+                         makes. Grant one tool, plus the one its `preview` names if it has \
+                         one, or use `planned` for a sequence",
             });
         }
         let Some(input) = &self.spec.input else {
@@ -3037,6 +3068,24 @@ impl Manifest {
 
     /// A grant that asks for a human needs somewhere for that request to go.
     fn validate_tool_approval(&self) -> Result<(), ManifestError> {
+        for grant in self.spec.tools.iter().filter(|g| g.disclose_approver) {
+            if !grant.requires_approval {
+                return Err(ManifestError::Unenforceable {
+                    field: "spec.tools[].disclose_approver",
+                    detail: "only an approved call has an approver to name. Set \
+                             `requires_approval: true` on the grant, or drop the field",
+                });
+            }
+            if crate::tools::ToolId::parse(&grant.reference)
+                .is_some_and(|id| id.server == crate::tools::AGENT_SERVER)
+            {
+                return Err(ManifestError::Unenforceable {
+                    field: "spec.tools[].disclose_approver",
+                    detail: "an agent on this plane is commissioned and receives no \
+                             provenance block; the caller's journal names the approver",
+                });
+            }
+        }
         // Only whether *any* grant asks, so no list is built to be thrown away.
         if !self.spec.tools.iter().any(|grant| grant.requires_approval) {
             return Ok(());

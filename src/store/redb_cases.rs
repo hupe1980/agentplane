@@ -521,7 +521,7 @@ fn build_deadline(case: &str, name: &str, row: DeadlineRow<'_>) -> Result<Deadli
 ///
 /// redb creates a table on first *write*, so `case()` reading `CASE_RUNS` for a
 /// case with no runs yet would otherwise fail rather than return an empty list.
-pub(super) fn create_tables(w: &redb::WriteTransaction) -> Result<(), StoreError> {
+pub(super) fn open_tables(w: &impl super::redb::Tables) -> Result<(), StoreError> {
     w.open_table(CASES).map_err(super::redb::table_error)?;
     w.open_table(CORR_OPEN).map_err(super::redb::table_error)?;
     w.open_table(CORR_ALL).map_err(super::redb::table_error)?;

@@ -1179,7 +1179,9 @@ impl Runtime {
                     // stay overdue and every tick write a fresh expiry note — and a
                     // reviewer's answer puts the loss of this one on the
                     // record after the note that claimed it.
-                    let delivery = self.answer_task(task.id, &decision).await?;
+                    let delivery = self
+                        .answer_task(task.id, &decision, super::executor::now_for_admission())
+                        .await?;
                     if delivery == crate::core::Delivery::Duplicate {
                         match self.settle_answered(task.id).await? {
                             Some(crate::case::Minter::Operator(by)) => {
@@ -1257,11 +1259,15 @@ impl Runtime {
     /// is why it is not public: an answer that skipped [`decide_task`]'s claim
     /// and eligibility checks would be an approval nobody was checked for.
     ///
+    /// `at` is stored as the instant the answer arrived. For a person's it is
+    /// the one their window was checked against.
+    ///
     /// [`decide_task`]: Self::decide_task
     pub(crate) async fn answer_task(
         &self,
         id: crate::core::TaskId,
         decision: &Decision,
+        at: Timestamp,
     ) -> Result<crate::core::Delivery, RuntimeError> {
         let event = InboundEvent::new(
             // The plane itself, not an outside party: a decision comes from the
@@ -1289,7 +1295,7 @@ impl Runtime {
             None => event,
         };
 
-        self.deliver_minted(&event).await
+        self.deliver_minted(&event, at).await
     }
 
     /// Complete a task on behalf of a person, enforcing eligibility first.
@@ -1307,6 +1313,23 @@ impl Runtime {
     /// this function exists to run would pass by having nothing to test. A
     /// caller reaching this door with one is either applying an expiry from
     /// outside the sweeper or dressing a person's answer as the policy's.
+    ///
+    /// # Only inside the window
+    ///
+    /// From the second the task's deadline falls in, a decision is refused as
+    /// [`ClaimError::WindowClosed`](crate::core::ClaimError::WindowClosed),
+    /// whether or not a sweep has run: the declared expiry policy answers from
+    /// there. An escalated task has no window left and takes a decision
+    /// whenever it comes. Where the policy is to proceed unattended, a
+    /// *rejection* still counts until the sweep acts, because refusing it would
+    /// perform what a person just refused.
+    ///
+    /// # Repeating a decision
+    ///
+    /// The person whose answer is on record may send it again at any time —
+    /// after a lost response, a crash or the deadline — and gets
+    /// [`Delivery::Duplicate`](crate::core::Delivery::Duplicate): the first
+    /// answer stands and nothing was added, even when the second one differs.
     pub async fn decide_task(
         &self,
         id: crate::core::TaskId,
@@ -1384,8 +1407,7 @@ impl Runtime {
                 reason,
             });
         }
-        // Before the claim, so a refused decision leaves the row as it was:
-        // a claim and its release would reopen an escalated task.
+        // Before the claim, so a refused decision leaves the row as it was.
         if let Some(row) = &current
             && is_stale(expected, row)
         {
@@ -1394,14 +1416,45 @@ impl Runtime {
             });
         }
 
-        let claimed = tasks.claim(id, by.actor(), roles).await?;
-        if is_stale(expected, &claimed) {
+        // One instant for the claim, the window and the stored answer, so an
+        // answer on record is never later than the deadline it was held to. An
+        // expiry landing in between has stored its own answer first, and this
+        // one meets it below as a duplicate.
+        let now = super::executor::now_for_admission();
+        let claimed = match tasks.claim(id, by.actor(), roles, now).await {
+            Ok(row) => row,
+            Err(
+                refused @ (crate::core::ClaimError::WindowClosed { .. }
+                | crate::core::ClaimError::NotPending { .. }),
+            ) => {
+                return self
+                    .recorded_answer(id, by)
+                    .await?
+                    .ok_or_else(|| refused.into());
+            }
+            Err(refused) => return Err(refused.into()),
+        };
+        let give_back = async || {
             let held = current
                 .as_ref()
                 .is_some_and(|row| row.assignee.as_deref() == Some(by.actor()));
             if !held && let Err(error) = tasks.release(id, by.actor()).await {
                 tracing::warn!(task = %id, %error, "could not release the claim of a refused decision");
             }
+        };
+        // The claim admits a person past the window only where the policy is to
+        // proceed, and only their refusal says something the policy does not.
+        if decision.verdict != crate::core::TaskVerdict::Rejected
+            && let Err(refused) = claimed.in_window(now)
+        {
+            if let Some(delivery) = self.recorded_answer(id, by).await? {
+                return Ok(delivery);
+            }
+            give_back().await;
+            return Err(refused.into());
+        }
+        if is_stale(expected, &claimed) {
+            give_back().await;
             return Err(RuntimeError::TaskChanged {
                 task: id.to_string(),
             });
@@ -1413,31 +1466,11 @@ impl Runtime {
         // approval of something nobody proposed, and the run refuses it.
         let mut decision = decision.clone();
         decision.reviewed = Some(claimed.justification.digest());
-        let delivery = self.answer_task(id, &decision).await?;
-        // An answer to this task is already on record. This decider's own —
-        // a resubmission after the settlement below was lost — settles the
-        // task and succeeds. Anybody else's, or the expiry policy's applied
-        // since the claim, is the answer the run acted on: the task is settled
-        // to it and this decision is refused rather than recorded over it.
-        if matches!(delivery, crate::core::Delivery::Duplicate) {
-            let events = self.events().ok_or_else(|| {
-                RuntimeError::PlanContract("this runtime has no event store".into())
-            })?;
-            let minter = events
-                .minter(SOURCE_WORKLIST, &decision_event_id(id))
-                .await
-                .map_err(RuntimeError::from_store)?;
-            let own = matches!(
-                &minter,
-                Some(crate::case::Minter::Operator(first)) if first.actor() == by.actor()
-            );
-            self.settle_answered(id).await?;
-            if own {
-                return Ok(delivery);
-            }
-            return Err(RuntimeError::TaskClaim(
-                crate::core::ClaimError::AlreadyAnswered { task: id },
-            ));
+        let delivery = self.answer_task(id, &decision, now).await?;
+        if matches!(delivery, crate::core::Delivery::Duplicate)
+            && let Some(delivery) = self.recorded_answer(id, by).await?
+        {
+            return Ok(delivery);
         }
         let settled = tasks
             .set_state(id, TaskState::Completed)
@@ -1457,6 +1490,35 @@ impl Runtime {
             ));
         }
         Ok(delivery)
+    }
+
+    /// What `by` is told when an answer to this task is already on record, or
+    /// `None` when none is.
+    ///
+    /// Their own — sent again after a lost response or a lost settlement —
+    /// settles the task and succeeds. Anybody else's, or the expiry policy's,
+    /// is the answer the run acted on: the task is settled to it and this
+    /// decision is refused rather than recorded over it.
+    async fn recorded_answer(
+        &self,
+        id: crate::core::TaskId,
+        by: &crate::core::Operator,
+    ) -> Result<Option<crate::core::Delivery>, RuntimeError> {
+        let events = self
+            .events()
+            .ok_or_else(|| RuntimeError::PlanContract("this runtime has no event store".into()))?;
+        let Some(minter) = events
+            .minter(SOURCE_WORKLIST, &decision_event_id(id))
+            .await
+            .map_err(RuntimeError::from_store)?
+        else {
+            return Ok(None);
+        };
+        self.settle_answered(id).await?;
+        if matches!(&minter, crate::case::Minter::Operator(first) if first.actor() == by.actor()) {
+            return Ok(Some(crate::core::Delivery::Duplicate));
+        }
+        Err(crate::core::ClaimError::AlreadyAnswered { task: id }.into())
     }
 }
 

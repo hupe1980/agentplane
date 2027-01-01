@@ -310,8 +310,9 @@ impl RedbStore {
     ///
     /// # Errors
     ///
-    /// When the file does not exist or cannot be read, or its writer holds it
-    /// alone ([`StoreError::InUse`]). A file whose last writer stopped without
+    /// When the file does not exist, was written by a release with another
+    /// layout ([`StoreError::Unreadable`]), or its writer holds it alone
+    /// ([`StoreError::InUse`]). A file whose last writer stopped without
     /// closing it is [`StoreError::NeedsRepair`]: open it once with a writer,
     /// which repairs it.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StoreError> {
@@ -319,6 +320,9 @@ impl RedbStore {
             .set_concurrency_mode(ConcurrencyMode::SingleWriter)
             .open_read_only(path)
             .map_err(open_error)?;
+        // A reader creates no table, so the layout is checked here instead of
+        // at whichever read first meets a table of another shape.
+        open_every_table(&db.begin_read().map_err(|e| be(&e))?)?;
         Ok(Self::with(Db::Reader(db)))
     }
 
@@ -361,29 +365,8 @@ impl RedbStore {
     /// error the read paths would each have to special-case.
     fn init(db: Database) -> Result<Self, StoreError> {
         let w = begin_write_on(&db)?;
-        {
-            w.open_table(JOURNAL).map_err(table_error)?;
-            w.open_table(JOURNAL_BY_CASE).map_err(table_error)?;
-            w.open_table(EFFECT_ONCE).map_err(table_error)?;
-            w.open_table(RUN_LEASE).map_err(table_error)?;
-            w.open_table(RUN_SEAL).map_err(table_error)?;
-            w.open_table(RUN_BY_OUTCOME).map_err(table_error)?;
-            w.open_table(RUN_OUTCOME).map_err(table_error)?;
-            w.open_table(RUN_CAPABILITY).map_err(table_error)?;
-            w.open_table(RUN_VERDICT).map_err(table_error)?;
-            w.open_table(RUN_WAITING).map_err(table_error)?;
-            w.open_table(RUN_WAITING_AT).map_err(table_error)?;
-            w.open_table(SEAL_LOG).map_err(table_error)?;
-            w.open_table(RUN_CANCEL).map_err(table_error)?;
-            w.open_table(COUNTERS).map_err(table_error)?;
-            w.open_table(FEED).map_err(table_error)?;
-            super::redb_cases::create_tables(&w)?;
-            super::redb_events::create_tables(&w)?;
-            super::redb_tasks::create_tables(&w)?;
-            super::redb_timers::create_tables(&w)?;
-            super::redb_batches::create_tables(&w)?;
-            lapse_every_lease(&w)?;
-        }
+        open_every_table(&w)?;
+        lapse_every_lease(&w)?;
         w.commit().map_err(|e| be(&e))?;
         Ok(Self::with(Db::Writer(db)))
     }
@@ -870,14 +853,77 @@ fn open_error(e: redb::DatabaseError) -> StoreError {
     }
 }
 
+/// A transaction that can open the store's tables: a writer's creates the
+/// ones that are missing, a reader's refuses.
+pub(super) trait Tables {
+    fn open_table<K: redb::Key + 'static, V: redb::Value + 'static>(
+        &self,
+        table: TableDefinition<'_, K, V>,
+    ) -> Result<(), redb::TableError>;
+}
+
+impl Tables for redb::WriteTransaction {
+    fn open_table<K: redb::Key + 'static, V: redb::Value + 'static>(
+        &self,
+        table: TableDefinition<'_, K, V>,
+    ) -> Result<(), redb::TableError> {
+        self.open_table(table).map(drop)
+    }
+}
+
+impl Tables for redb::ReadTransaction {
+    fn open_table<K: redb::Key + 'static, V: redb::Value + 'static>(
+        &self,
+        table: TableDefinition<'_, K, V>,
+    ) -> Result<(), redb::TableError> {
+        self.open_table(table).map(drop)
+    }
+}
+
+/// Open every table this build reads, so a store of another layout is refused
+/// whole when it is opened.
+fn open_every_table(t: &impl Tables) -> Result<(), StoreError> {
+    t.open_table(JOURNAL).map_err(table_error)?;
+    t.open_table(JOURNAL_BY_CASE).map_err(table_error)?;
+    t.open_table(EFFECT_ONCE).map_err(table_error)?;
+    t.open_table(RUN_LEASE).map_err(table_error)?;
+    t.open_table(RUN_SEAL).map_err(table_error)?;
+    t.open_table(RUN_BY_OUTCOME).map_err(table_error)?;
+    t.open_table(RUN_OUTCOME).map_err(table_error)?;
+    t.open_table(RUN_CAPABILITY).map_err(table_error)?;
+    t.open_table(RUN_VERDICT).map_err(table_error)?;
+    t.open_table(RUN_WAITING).map_err(table_error)?;
+    t.open_table(RUN_WAITING_AT).map_err(table_error)?;
+    t.open_table(SEAL_LOG).map_err(table_error)?;
+    t.open_table(RUN_CANCEL).map_err(table_error)?;
+    t.open_table(COUNTERS).map_err(table_error)?;
+    t.open_table(FEED).map_err(table_error)?;
+    super::redb_cases::open_tables(t)?;
+    super::redb_events::open_tables(t)?;
+    super::redb_tasks::open_tables(t)?;
+    super::redb_timers::open_tables(t)?;
+    super::redb_batches::open_tables(t)?;
+    Ok(())
+}
+
+/// A store whose tables are not the ones this build declares: refused when it
+/// is opened, so nothing is read from it or written to it in two layouts.
+fn another_release(found: &dyn std::fmt::Display) -> StoreError {
+    StoreError::Unreadable(format!(
+        "it was written by another release, and its records were left as they are. Export it \
+         with that release and restore the export into a new store ({found})"
+    ))
+}
+
 /// A table that does not have the shape this build declares was written by
 /// another build: unreadable here, not an outage.
 pub(super) fn table_error(e: redb::TableError) -> StoreError {
     match e {
         redb::TableError::TableTypeMismatch { .. }
         | redb::TableError::TypeDefinitionChanged { .. }
+        | redb::TableError::TableDoesNotExist(_)
         | redb::TableError::TableIsMultimap(_)
-        | redb::TableError::TableIsNotMultimap(_) => StoreError::Unreadable(e.to_string()),
+        | redb::TableError::TableIsNotMultimap(_) => another_release(&e),
         other => be(&other),
     }
 }
@@ -2631,6 +2677,83 @@ mod tests {
         assert_eq!(a.origin, "plane-1/acme");
         assert_eq!(b.origin, a.origin, "builder order changed the log's name");
         assert_eq!(c.origin, a.origin, "for_tenant is not idempotent");
+    }
+
+    /// A journal whose tables have the previous layout is refused by every way
+    /// of opening it, and its rows stay readable by the release that wrote it.
+    ///
+    /// The old layout is spelled with redb's own name for the previous
+    /// `Option` encoding, which is the one table type that changed.
+    #[test]
+    fn a_journal_of_the_previous_layout_is_refused_and_left_alone() {
+        type Key = (
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static str,
+        );
+        type OldRow = (
+            &'static str,
+            u8,
+            u32,
+            &'static str,
+            &'static str,
+            i64,
+            Option<redb::Legacy<&'static str>>,
+        );
+        type Open = fn(&std::path::Path) -> Result<RedbStore, StoreError>;
+        const OLD: TableDefinition<Key, OldRow> = TableDefinition::new("subscriptions");
+        let key = ("default", "run", "effect", "order", "A-1");
+
+        let path =
+            std::env::temp_dir().join(format!("agentplane-old-layout-{}.redb", RunId::generate()));
+        {
+            let db = Database::create(&path).expect("create");
+            let w = db.begin_write().expect("write");
+            w.open_table(OLD)
+                .expect("the previous layout")
+                .insert(key, ("case", 1, 0, "forward", "order.confirmed", 7, None))
+                .expect("a row");
+            w.commit().expect("commit");
+        }
+
+        let doors: [(&str, Open); 3] = [
+            ("open", |p| RedbStore::open(p)),
+            ("open_shared", |p| RedbStore::open_shared(p)),
+            ("open_read_only", |p| RedbStore::open_read_only(p)),
+        ];
+        for (door, open) in doors {
+            match open(&path) {
+                Err(StoreError::Unreadable(why)) => assert!(
+                    why.contains("subscriptions") || door == "open_read_only",
+                    "{door} does not say what it could not read: {why}"
+                ),
+                other => panic!("{door} answered a journal of another layout {other:?}"),
+            }
+        }
+
+        let db = Database::open(&path).expect("the file still opens");
+        let r = db.begin_read().expect("read");
+        let tables: Vec<String> = redb::ReadTransaction::list_tables(&r)
+            .expect("tables")
+            .map(|t| redb::TableHandle::name(&t).to_owned())
+            .collect();
+        assert_eq!(
+            tables,
+            ["subscriptions"],
+            "a refused open left tables behind"
+        );
+        let row = r
+            .open_table(OLD)
+            .expect("the previous layout")
+            .get(key)
+            .expect("read")
+            .expect("the row survived")
+            .value()
+            .5;
+        assert_eq!(row, 7);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// A stored run id that does not parse is reported as corruption, not

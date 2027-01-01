@@ -5,7 +5,7 @@
 const POLL_MS = 1500;
 const TASK_DECIDED = 'agentplane.task.decided';
 // The task states a person can still decide.
-const DECIDABLE = ['open', 'claimed', 'escalated'];
+const DECIDABLE = ['open', 'claimed'];
 
 // The session token travels in the URL fragment, which the browser never
 // sends. It moves into this module's memory and out of the address bar before
@@ -1054,6 +1054,7 @@ function taskItem(task) {
   const shown = task.rendering;
   const title = el('div', null, 'run-title');
   title.append(el('span', task.state, 'badge ' + (DECIDABLE.includes(task.state) ? 'wait' : '')), el('strong', shown.summary));
+  if (task.escalated) title.append(el('span', 'escalated', 'badge wait'));
   item.append(title);
   item.append(pairs([
     ['task', task.id],
@@ -1122,9 +1123,11 @@ async function decide(task, approved, reason, amendmentText, result) {
 async function loadTasks() {
   const answer = await call('GET', '/api/tasks');
   if (!answer.ok) return;
-  const fingerprint = JSON.stringify(answer.data.tasks.map((t) => [t.id, t.state, t.digest]));
+  // What this caller holds is on nobody's open list, so it comes first here.
+  const tasks = [...answer.data.held, ...answer.data.tasks];
+  const fingerprint = JSON.stringify(tasks.map((t) => [t.id, t.state, t.digest]));
   const count = byId('task-count');
-  const open = answer.data.tasks.filter((t) => DECIDABLE.includes(t.state)).length;
+  const open = tasks.filter((t) => DECIDABLE.includes(t.state)).length;
   count.textContent = String(open);
   count.hidden = open === 0;
   if (fingerprint === state.tasks) return;
@@ -1137,8 +1140,8 @@ async function loadTasks() {
     if (node.dataset.key) kept.set(node.dataset.key, node);
   }
   clear(list);
-  if (!answer.data.tasks.length) list.append(el('li', 'Nothing waits on a person.', 'muted empty'));
-  for (const task of answer.data.tasks) {
+  if (!tasks.length) list.append(el('li', 'Nothing waits on a person.', 'muted empty'));
+  for (const task of tasks) {
     const key = JSON.stringify([task.id, task.state, task.digest]);
     let node = kept.get(key);
     if (!node) {

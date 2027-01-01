@@ -335,7 +335,8 @@ receiver may not take it as authority. The delegation chain is not among them:
 and the peer derives its own from the credential. The provenance block is
 separately attested and bound to the call, so a peer with the workload verifier
 can check who made that exact request; it does not substitute for the peer's own
-authorization decision.
+authorization decision. It can also name
+[the person who released the call](@/docs/security.md#who-released-the-call).
 
 #### A plane with many agents serves a card for each
 

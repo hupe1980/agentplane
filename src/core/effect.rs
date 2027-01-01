@@ -285,6 +285,13 @@ pub trait Effect: Send + Sync {
     /// a hook rather than a constructor argument.
     fn attach(&mut self, _provenance: &Provenance) {}
 
+    /// The approval that released this call, when its callee is to be told.
+    ///
+    /// Read before [`attach`](Self::attach), so the signature covers it.
+    fn releaser(&self) -> Option<&crate::core::ReleasedBy> {
+        None
+    }
+
     /// Which `OpenTelemetry` `GenAI` operation this effect is, if it is one.
     ///
     /// Returned as the value of `gen_ai.operation.name` — `execute_tool` for a
@@ -688,6 +695,7 @@ pub struct GenAiResponse {
 pub trait AnyEffect: Send + Sync {
     fn descriptor(&self) -> EffectDescriptor;
     fn attach_erased(&mut self, provenance: &Provenance);
+    fn releaser(&self) -> Option<&crate::core::ReleasedBy>;
     fn gen_ai_operation(&self) -> Option<&'static str>;
     fn gen_ai_request(&self) -> Option<GenAiRequest>;
     fn gen_ai_response_erased(&self, output: &Value) -> Option<GenAiResponse>;
@@ -722,6 +730,9 @@ where
     }
     fn attach_erased(&mut self, provenance: &Provenance) {
         Effect::attach(self, provenance);
+    }
+    fn releaser(&self) -> Option<&crate::core::ReleasedBy> {
+        Effect::releaser(self)
     }
     fn gen_ai_operation(&self) -> Option<&'static str> {
         Effect::gen_ai_operation(self)
@@ -826,6 +837,9 @@ impl Effect for Box<dyn AnyEffect + '_> {
     }
     fn attach(&mut self, provenance: &Provenance) {
         (**self).attach_erased(provenance);
+    }
+    fn releaser(&self) -> Option<&crate::core::ReleasedBy> {
+        (**self).releaser()
     }
     fn gen_ai_operation(&self) -> Option<&'static str> {
         (**self).gen_ai_operation()

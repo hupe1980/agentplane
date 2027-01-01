@@ -1105,6 +1105,8 @@ pub struct ToolCall {
     provenance: Option<crate::core::Provenance>,
     /// The model's id for the call this execution answers.
     answering: Option<String>,
+    /// Whose approval released this call, when the callee is told.
+    releaser: Option<crate::core::ReleasedBy>,
 }
 
 impl ToolCall {
@@ -1183,7 +1185,16 @@ impl ToolCall {
             client,
             provenance: None,
             answering: None,
+            releaser: None,
         })
+    }
+
+    /// Tell the tool whose approval released this call, inside the signed
+    /// provenance block.
+    #[must_use]
+    pub fn released_by(mut self, releaser: Option<crate::core::ReleasedBy>) -> Self {
+        self.releaser = releaser;
+        self
     }
 
     /// Mark this execution as the answer to a model's call made to `offered`,
@@ -1318,6 +1329,10 @@ impl Effect for ToolCall {
 
     fn attach(&mut self, provenance: &crate::core::Provenance) {
         self.provenance = Some(provenance.clone());
+    }
+
+    fn releaser(&self) -> Option<&crate::core::ReleasedBy> {
+        self.releaser.as_ref()
     }
 
     async fn perform(&self) -> Result<Value, EffectError> {

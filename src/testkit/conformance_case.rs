@@ -4555,6 +4555,9 @@ pub async fn check_tasks(store: &Arc<dyn TaskStore>, r: &mut Report) {
     a_state_write_to_a_missing_task_is_not_found(store, r).await;
     escalation_widens_the_audience_and_frees_the_reservation(store, r).await;
     an_escalated_task_leaves_the_overdue_scan(store, r).await;
+    a_claimed_escalated_task_is_not_overdue(store, r).await;
+    a_closed_window_refuses_a_claim(store, r).await;
+    a_holder_lists_what_they_hold(store, r).await;
     a_decided_task_is_not_resurrected_by_escalation(store, r).await;
     a_role_name_is_stored_verbatim(store, r).await;
     a_settled_task_is_not_settled_again(store, r).await;
@@ -4630,7 +4633,11 @@ async fn an_expired_task_is_not_resurrected_by_a_claim(store: &Arc<dyn TaskStore
         r.record("expiry", "the fixture could not expire its task");
         return;
     }
-    if store.claim(settled.id, "alice", &roles).await.is_ok() {
+    if store
+        .claim(settled.id, "alice", &roles, ts(1_500))
+        .await
+        .is_ok()
+    {
         r.record(
             "expiry",
             "a claim on an expired task succeeded — the expiry the sweep \
@@ -4646,7 +4653,10 @@ async fn an_expired_task_is_not_resurrected_by_a_claim(store: &Arc<dyn TaskStore
             return;
         }
         let (s1, s2) = (Arc::clone(store), Arc::clone(store));
-        let claim = tokio::spawn(async move { s1.claim(t.id, "alice", &["ops".to_owned()]).await });
+        let claim = tokio::spawn(async move {
+            s1.claim(t.id, "alice", &["ops".to_owned()], ts(1_500))
+                .await
+        });
         let expire = tokio::spawn(async move { s2.set_state(t.id, TaskState::Expired).await });
         let _ = claim.await;
         let _ = expire.await;
@@ -4712,13 +4722,17 @@ async fn a_take_over_names_its_holder_and_keeps_the_exclusions(
         return;
     }
     let roles = vec!["ops".to_owned()];
-    if store.claim(t.id, "alice", &roles).await.is_err() {
+    if store.claim(t.id, "alice", &roles, ts(1_500)).await.is_err() {
         r.record("tasks", "the fixture's first claim failed");
         return;
     }
 
     // A stale view: carol believes bob holds it. Nobody is displaced.
-    if store.take_over(t.id, "bob", "carol", &roles).await.is_ok() {
+    if store
+        .take_over(t.id, "bob", "carol", &roles, ts(1_500))
+        .await
+        .is_ok()
+    {
         r.record(
             "take-over",
             "a take-over naming the wrong holder displaced whoever held the task \
@@ -4727,7 +4741,7 @@ async fn a_take_over_names_its_holder_and_keeps_the_exclusions(
     }
     // The excluded proposer cannot acquire the task by displacement either.
     if store
-        .take_over(t.id, "alice", "mallory", &roles)
+        .take_over(t.id, "alice", "mallory", &roles, ts(1_500))
         .await
         .is_ok()
     {
@@ -4738,7 +4752,10 @@ async fn a_take_over_names_its_holder_and_keeps_the_exclusions(
         );
     }
     // The legitimate handover: alice is gone, carol names her and takes over.
-    match store.take_over(t.id, "alice", "carol", &roles).await {
+    match store
+        .take_over(t.id, "alice", "carol", &roles, ts(1_500))
+        .await
+    {
         Ok(taken) if taken.assignee.as_deref() == Some("carol") => {}
         Ok(taken) => r.record(
             "take-over",
@@ -4753,7 +4770,7 @@ async fn a_take_over_names_its_holder_and_keeps_the_exclusions(
     let open = task(35, None);
     let _ = store.open(&open).await;
     if store
-        .take_over(open.id, "alice", "carol", &roles)
+        .take_over(open.id, "alice", "carol", &roles, ts(1_500))
         .await
         .is_ok()
     {
@@ -4785,7 +4802,11 @@ async fn the_backlog_counts_work_somebody_is_holding(store: &Arc<dyn TaskStore>,
     let before = store.open_count().await.unwrap_or(0);
 
     let roles = vec!["ops".to_owned()];
-    if store.claim(opened.id, "reviewer", &roles).await.is_err() {
+    if store
+        .claim(opened.id, "reviewer", &roles, ts(1_500))
+        .await
+        .is_err()
+    {
         r.record("backlog", "the task could not be claimed");
         return;
     }
@@ -4852,7 +4873,11 @@ async fn a_claimed_task_is_offered_to_nobody_else(store: &Arc<dyn TaskStore>, r:
         }
     }
 
-    if store.claim(opened.id, "reviewer", &roles).await.is_err() {
+    if store
+        .claim(opened.id, "reviewer", &roles, ts(1_500))
+        .await
+        .is_err()
+    {
         r.record("queue", "the task could not be claimed");
         return;
     }
@@ -4995,14 +5020,185 @@ fn task(id: u8, excluded: Option<&str>) -> Task {
         excluded_actors: excluded.map(|a| vec![a.to_owned()]).unwrap_or_default(),
         created_at: ts(1_000),
         due_at: None,
+        escalated: false,
         withheld: None,
+    }
+}
+
+/// **A claim on an escalated task outlives the scan.**
+///
+/// The window closed once and its policy fired once. An escalated task that
+/// reads as overdue again when somebody claims it is escalated again, which
+/// takes the claim away from the reviewer the escalation was for.
+async fn a_claimed_escalated_task_is_not_overdue(store: &Arc<dyn TaskStore>, r: &mut Report) {
+    r.checked += 1;
+    let now = ts(3_000);
+    let mut t = task(70, None);
+    t.on_expiry = OnExpiry::Escalate;
+    t.escalate_to = vec!["ops-lead".into()];
+    t.due_at = Some(ts(2_000));
+    if store.open(&t).await.is_err() || store.escalate(t.id).await.is_err() {
+        r.record("escalation", "the fixture could not escalate its task");
+        return;
+    }
+    if let Err(e) = store
+        .claim(t.id, "lena", &["ops-lead".to_owned()], now)
+        .await
+    {
+        r.record(
+            "escalation",
+            format!("an escalated task is open to its wider audience, and a claim got {e}"),
+        );
+        return;
+    }
+    match store.overdue(now, 1_000).await {
+        Ok(due) if due.iter().any(|x| x.id == t.id) => r.record(
+            "escalation",
+            "a claimed escalated task is overdue again — the next sweep escalates it \
+             a second time and takes the claim away",
+        ),
+        Ok(_) => {}
+        Err(e) => r.record("escalation", format!("overdue failed: {e}")),
+    }
+    match store.task(t.id).await {
+        Ok(Some(after)) if after.escalated && after.assignee.as_deref() == Some("lena") => {}
+        other => r.record(
+            "escalation",
+            format!("a claim must keep that the task was escalated; read back {other:?}"),
+        ),
+    }
+}
+
+/// **A closed window refuses a claim at the boundary the sweep uses.**
+///
+/// `overdue` lists a task from the second its window ends, so that second is
+/// the first one a claim or a take-over is refused in. An hour earlier and a
+/// reviewer is turned away from work that is theirs; an hour later and a
+/// decision lands after the policy for silence already applied.
+async fn a_closed_window_refuses_a_claim(store: &Arc<dyn TaskStore>, r: &mut Report) {
+    r.checked += 1;
+    let roles = vec!["ops".to_owned()];
+    let mut fresh = task(71, None);
+    fresh.due_at = Some(ts(2_000));
+    let mut held = task(72, None);
+    held.due_at = Some(ts(2_000));
+    if store.open(&fresh).await.is_err() || store.open(&held).await.is_err() {
+        r.record("windows", "open failed");
+        return;
+    }
+    if store
+        .claim(held.id, "alice", &roles, ts(1_999))
+        .await
+        .is_err()
+    {
+        r.record("windows", "a claim in the window's last second was refused");
+        return;
+    }
+    for at in [ts(2_000), ts(2_001)] {
+        match store.claim(fresh.id, "bob", &roles, at).await {
+            Err(ClaimError::WindowClosed { task, due, .. })
+                if task == fresh.id && due == ts(2_000) => {}
+            other => r.record(
+                "windows",
+                format!("a claim at {at}, after the window, answered {other:?}"),
+            ),
+        }
+        match store.claim(held.id, "alice", &roles, at).await {
+            Err(ClaimError::WindowClosed { .. }) => {}
+            other => r.record(
+                "windows",
+                format!("the holder's own claim at {at}, after the window, answered {other:?}"),
+            ),
+        }
+        match store.take_over(held.id, "alice", "bob", &roles, at).await {
+            Err(ClaimError::WindowClosed { .. }) => {}
+            other => r.record(
+                "windows",
+                format!("a take-over at {at}, after the window, answered {other:?}"),
+            ),
+        }
+    }
+    match store.task(held.id).await {
+        Ok(Some(after)) if after.assignee.as_deref() == Some("alice") => {}
+        other => r.record(
+            "windows",
+            format!("a refused take-over changed the task: {other:?}"),
+        ),
+    }
+}
+
+/// **A reviewer can list what they hold.**
+///
+/// The queue omits claimed work, so this is the only read that finds it. It
+/// answers for one actor, in the queue's own order, and drops a task the moment it
+/// is released, handed over or decided.
+async fn a_holder_lists_what_they_hold(store: &Arc<dyn TaskStore>, r: &mut Report) {
+    r.checked += 1;
+    let roles = vec!["ops".to_owned()];
+    let actor = "holder-of-record";
+    let held = |label: &'static str| {
+        let store = Arc::clone(store);
+        async move {
+            store
+                .held(actor, 100)
+                .await
+                .map(|tasks| tasks.iter().map(|t| t.id).collect::<Vec<_>>())
+                .map_err(|e| format!("{label}: {e}"))
+        }
+    };
+    let newer = task(73, None);
+    let mut older = task(74, None);
+    older.created_at = ts(900);
+    let mut urgent = task(79, None);
+    urgent.priority = Priority::High;
+    let released = task(75, None);
+    let decided = task(76, None);
+    let handed = task(77, None);
+    let others = task(78, None);
+    for t in [
+        &newer, &older, &urgent, &released, &decided, &handed, &others,
+    ] {
+        let who = if t.id == others.id { "somebody" } else { actor };
+        if store.open(t).await.is_err() || store.claim(t.id, who, &roles, ts(1_500)).await.is_err()
+        {
+            r.record("held work", "the fixture could not claim its tasks");
+            return;
+        }
+    }
+    if store.release(released.id, actor).await.is_err()
+        || store
+            .set_state(decided.id, TaskState::Completed)
+            .await
+            .is_err()
+        || store
+            .take_over(handed.id, actor, "somebody", &roles, ts(1_500))
+            .await
+            .is_err()
+    {
+        r.record("held work", "the fixture could not move its tasks on");
+        return;
+    }
+    match held("list").await {
+        Ok(ids) if ids == [urgent.id, older.id, newer.id] => {}
+        Ok(ids) => r.record(
+            "held work",
+            format!(
+                "the holder is answered {ids:?}; they hold three, and the urgent one comes \
+                 before the older and the newer"
+            ),
+        ),
+        Err(e) => r.record("held work", e),
+    }
+    match store.held(actor, 1).await {
+        Ok(one) if one.len() == 1 && one[0].id == urgent.id => {}
+        other => r.record("held work", format!("the limit is not applied: {other:?}")),
     }
 }
 
 /// **Escalation is a widening, not a flag.**
 ///
-/// `TaskStore::escalate` must move three facts in one verb: the state says
-/// what happened, the stale reservation is cleared — the claim belonged to
+/// `TaskStore::escalate` must move three facts in one verb: the row records
+/// that it happened, the stale reservation is cleared — the claim belonged to
 /// the window that closed, and an escalation that leaves the task assigned
 /// to whoever sat on it has widened the audience to people who cannot claim
 /// the row — and the declared `escalate_to` roles join the audience as a
@@ -5023,7 +5219,7 @@ async fn escalation_widens_the_audience_and_frees_the_reservation(
     }
     // Claimed and sat on: the shape the sweep escalates past.
     if store
-        .claim(t.id, "alice", &["ops".to_owned()])
+        .claim(t.id, "alice", &["ops".to_owned()], ts(1_500))
         .await
         .is_err()
     {
@@ -5037,7 +5233,7 @@ async fn escalation_widens_the_audience_and_frees_the_reservation(
             return;
         }
     };
-    if escalated.state != TaskState::Escalated {
+    if !escalated.escalated || escalated.state != TaskState::Open {
         r.record("escalation", "the state does not say what happened");
     }
     if escalated.assignee.is_some() {
@@ -5063,7 +5259,7 @@ async fn escalation_widens_the_audience_and_frees_the_reservation(
     }
     // The wider audience can act on it now.
     if store
-        .claim(t.id, "lena", &["ops-lead".to_owned()])
+        .claim(t.id, "lena", &["ops-lead".to_owned()], ts(1_500))
         .await
         .is_err()
     {
@@ -5078,7 +5274,7 @@ async fn escalation_widens_the_audience_and_frees_the_reservation(
     }
     // Four-eyes does not thin because nobody answered.
     if store
-        .claim(t.id, "mallory", &["ops-lead".to_owned()])
+        .claim(t.id, "mallory", &["ops-lead".to_owned()], ts(1_500))
         .await
         .is_ok()
     {
@@ -5214,7 +5410,12 @@ async fn a_role_name_is_stored_verbatim(store: &Arc<dyn TaskStore>, r: &mut Repo
         );
     }
     if store
-        .claim(t.id, "spiffe://acme/ns,prod/agent", &["ops,eu".to_owned()])
+        .claim(
+            t.id,
+            "spiffe://acme/ns,prod/agent",
+            &["ops,eu".to_owned()],
+            ts(1_500),
+        )
         .await
         .is_ok()
     {
@@ -5225,7 +5426,7 @@ async fn a_role_name_is_stored_verbatim(store: &Arc<dyn TaskStore>, r: &mut Repo
         );
     }
     if store
-        .claim(t.id, "someone-else", &["ops,eu".to_owned()])
+        .claim(t.id, "someone-else", &["ops,eu".to_owned()], ts(1_500))
         .await
         .is_err()
     {
@@ -5241,8 +5442,8 @@ async fn a_task_is_claimed_by_one_actor_only(store: &Arc<dyn TaskStore>, r: &mut
         return;
     }
     let roles = vec!["ops".to_owned()];
-    let first = store.claim(t.id, "alice", &roles).await;
-    let second = store.claim(t.id, "bob", &roles).await;
+    let first = store.claim(t.id, "alice", &roles, ts(1_500)).await;
+    let second = store.claim(t.id, "bob", &roles, ts(1_500)).await;
     if first.is_err() {
         r.record("tasks", "an eligible actor could not claim an open task");
     }
@@ -5263,14 +5464,14 @@ async fn an_excluded_actor_cannot_claim(store: &Arc<dyn TaskStore>, r: &mut Repo
         return;
     }
     let roles = vec!["ops".to_owned()];
-    if store.claim(t.id, "alice", &roles).await.is_ok() {
+    if store.claim(t.id, "alice", &roles, ts(1_500)).await.is_ok() {
         r.record(
             "four-eyes",
             "an excluded actor claimed the task. The exclusion is the whole control: \
              whoever proposed an action must not be the one who approves it",
         );
     }
-    if store.claim(t.id, "bob", &roles).await.is_err() {
+    if store.claim(t.id, "bob", &roles, ts(1_500)).await.is_err() {
         r.record("four-eyes", "an eligible actor was refused");
     }
 }
@@ -5291,13 +5492,13 @@ async fn ineligibility_outranks_contention(store: &Arc<dyn TaskStore>, r: &mut R
         return;
     }
     let roles = vec!["ops".to_owned()];
-    if store.claim(t.id, "bob", &roles).await.is_err() {
+    if store.claim(t.id, "bob", &roles, ts(1_500)).await.is_err() {
         r.record("tasks", "an eligible actor could not claim an open task");
         return;
     }
 
     // Alice is excluded *and* the task is held. She must hear the permanent one.
-    match store.claim(t.id, "alice", &roles).await {
+    match store.claim(t.id, "alice", &roles, ts(1_500)).await {
         Err(ClaimError::Excluded { .. }) => {}
         Err(ClaimError::AlreadyClaimed { .. }) => r.record(
             "four-eyes",
@@ -5313,7 +5514,7 @@ async fn ineligibility_outranks_contention(store: &Arc<dyn TaskStore>, r: &mut R
 
     // Same for the wrong role, which is the other permanent refusal.
     let wrong = vec!["clerk".to_owned()];
-    match store.claim(t.id, "carol", &wrong).await {
+    match store.claim(t.id, "carol", &wrong, ts(1_500)).await {
         Err(ClaimError::WrongRole { .. }) => {}
         other => r.record(
             "tasks",
@@ -5335,7 +5536,7 @@ async fn only_the_holder_releases(store: &Arc<dyn TaskStore>, r: &mut Report) {
         return;
     }
     let roles = vec!["ops".to_owned()];
-    if store.claim(t.id, "bob", &roles).await.is_err() {
+    if store.claim(t.id, "bob", &roles, ts(1_500)).await.is_err() {
         r.record("tasks", "an eligible actor could not claim an open task");
         return;
     }

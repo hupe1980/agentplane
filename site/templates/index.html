@@ -60,8 +60,8 @@
   <h2>What the project tests</h2>
   <dl class="stats">
     <div><dt>14</dt><dd>TLA+ specifications</dd></div>
-    <div><dt>78</dt><dd>deliberately broken specs</dd></div>
-    <div><dt>1838</dt><dd>code mutations</dd></div>
+    <div><dt>79</dt><dd>deliberately broken specs</dd></div>
+    <div><dt>1853</dt><dd>code mutations</dd></div>
     <div><dt>0</dt><dd>unsafe blocks in the crate</dd></div>
   </dl>
   <a href="{{ get_url(path='@/docs/assurance.md') }}">Test methods and limits <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
@@ -76,6 +76,10 @@
     <details>
       <summary>Can I try it without an API key?</summary>
       <p>Yes. The <a href="{{ get_url(path='@/docs/first-agent.md') }}">first agent tutorial</a> uses a deterministic model. For live inference on your machine, <a href="{{ get_url(path='@/docs/cookbook.md') }}#run-a-hugging-face-model-locally">connect Ollama</a>.</p>
+    </details>
+    <details>
+      <summary>How do I require human approval for a tool call?</summary>
+      <p>Set <code>requires_approval: true</code> on the tool’s grant. The run waits until a person approves, edits or rejects the call, and a read-only preview can show them its effect first. <a href="{{ get_url(path='@/docs/cookbook.md') }}#show-a-reviewer-the-consequences-not-the-instruction">Preview an approval</a></p>
     </details>
     <details>
       <summary>What’s the difference between recovery and replay?</summary>

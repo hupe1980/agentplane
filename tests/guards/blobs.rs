@@ -972,6 +972,7 @@ async fn one_tenants_tasks_are_not_another_tenants_to_decide() {
         on_expiry: OnExpiry::Deny,
         created_at: ts(1_000),
         due_at: None,
+        escalated: false,
         withheld: None,
     };
     acme.open(&task).await.expect("acme opens");
@@ -983,7 +984,14 @@ async fn one_tenants_tasks_are_not_another_tenants_to_decide() {
     );
     assert!(
         matches!(
-            globex.claim(task.id, "carol", &["ops".to_owned()]).await,
+            globex
+                .claim(
+                    task.id,
+                    "carol",
+                    &["ops".to_owned()],
+                    agentplane::core::Timestamp::UNIX_EPOCH
+                )
+                .await,
             Err(ClaimError::NotFound(_))
         ),
         "a claim across the tenant boundary was answered with something other \
@@ -1010,9 +1018,14 @@ async fn one_tenants_tasks_are_not_another_tenants_to_decide() {
     );
     assert_eq!(acme.open_count().await.expect("acme count"), 1);
     assert!(
-        acme.claim(task.id, "alice", &["ops".to_owned()])
-            .await
-            .is_ok(),
+        acme.claim(
+            task.id,
+            "alice",
+            &["ops".to_owned()],
+            agentplane::core::Timestamp::UNIX_EPOCH
+        )
+        .await
+        .is_ok(),
         "the owning tenant could not claim its own task"
     );
 }

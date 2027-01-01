@@ -887,6 +887,13 @@ MUTATIONS: dict[str, tuple[str, ...]] = {
         "            /\\ IF concluded\n",
         "            /\\ IF FALSE\n",
     ),
+    "AWindowOnlyTheSweepCloses": (
+        "TaskDelivery",
+        "NoLateApproval",
+        "a decision is accepted after the deadline until a sweep happens to run",
+        "    /\\ holder = d\n    /\\ ~closed \\/ answer # Nobody\n",
+        "    /\\ holder = d\n",
+    ),
     "TaskDecidedTwice": (
         "TaskDelivery",
         "OneDecisionPerTask",

@@ -178,6 +178,7 @@ mod embedded {
             excluded_actors: Vec::new(),
             created_at: at(created),
             due_at: None,
+            escalated: false,
             withheld: None,
         }
     }
@@ -290,15 +291,21 @@ mod embedded {
         let t = task(0, Priority::Normal, 1_760_000_000);
         store.open(&t).await.expect("open");
 
-        store.claim(t.id, "alice", &[]).await.expect("first claim");
+        store
+            .claim(t.id, "alice", &[], agentplane::core::Timestamp::UNIX_EPOCH)
+            .await
+            .expect("first claim");
         let again = store
-            .claim(t.id, "alice", &[])
+            .claim(t.id, "alice", &[], agentplane::core::Timestamp::UNIX_EPOCH)
             .await
             .expect("a retried claim by the holder must converge on 'you hold it'");
         assert_eq!(again.assignee.as_deref(), Some("alice"));
         assert_eq!(again.state, TaskState::Claimed);
 
-        match store.claim(t.id, "bob", &[]).await {
+        match store
+            .claim(t.id, "bob", &[], agentplane::core::Timestamp::UNIX_EPOCH)
+            .await
+        {
             Err(ClaimError::AlreadyClaimed { holder, .. }) => {
                 assert_eq!(holder, "alice", "the refusal names the real holder");
             }
@@ -690,6 +697,7 @@ mod shared {
             excluded_actors: Vec::new(),
             created_at: at(created),
             due_at: None,
+            escalated: false,
             withheld: None,
         }
     }
@@ -713,16 +721,29 @@ mod shared {
         let held = task(0, Priority::Normal, 1_760_000_000);
         store.open(&held).await.expect("open");
         store
-            .claim(held.id, "alice", &[])
+            .claim(
+                held.id,
+                "alice",
+                &[],
+                agentplane::core::Timestamp::UNIX_EPOCH,
+            )
             .await
             .expect("first claim");
         let again = store
-            .claim(held.id, "alice", &[])
+            .claim(
+                held.id,
+                "alice",
+                &[],
+                agentplane::core::Timestamp::UNIX_EPOCH,
+            )
             .await
             .expect("a retried claim by the holder must converge on 'you hold it'");
         assert_eq!(again.assignee.as_deref(), Some("alice"));
         assert_eq!(again.state, TaskState::Claimed);
-        match store.claim(held.id, "bob", &[]).await {
+        match store
+            .claim(held.id, "bob", &[], agentplane::core::Timestamp::UNIX_EPOCH)
+            .await
+        {
             Err(ClaimError::AlreadyClaimed { holder, .. }) => assert_eq!(holder, "alice"),
             other => panic!("bob's claim on alice's task must refuse: {other:?}"),
         }

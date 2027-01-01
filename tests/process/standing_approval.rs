@@ -332,3 +332,100 @@ async fn a_rule_cannot_admit_what_the_field_rules_refuse() {
         "an approval issued in advance released an argument the grant refuses"
     );
 }
+
+/// Remembers the block each call carried.
+#[derive(Debug, Default)]
+struct Listens(std::sync::Mutex<Vec<agentplane::core::Provenance>>);
+
+#[async_trait::async_trait]
+impl agentplane::tools::ToolClient for Listens {
+    async fn call(
+        &self,
+        _: &agentplane::tools::ToolId,
+        _: &Value,
+        provenance: Option<&agentplane::core::Provenance>,
+    ) -> Result<Value, agentplane::tools::ToolError> {
+        self.0
+            .lock()
+            .expect("blocks")
+            .push(provenance.expect("a block").clone());
+        Ok(json!({}))
+    }
+
+    fn destination(&self, _: &agentplane::tools::ToolId) -> agentplane::tools::Destination {
+        agentplane::tools::Destination::Local
+    }
+}
+
+/// **A tool is not told that somebody saw a call nobody saw.**
+///
+/// The approver of a standing rule is named with the rule, so a service can
+/// tell a reviewed call from one that matched.
+#[tokio::test]
+async fn a_call_approved_in_advance_names_the_rule_beside_the_person() {
+    let manifest = agentplane::manifest::Manifest::parse(
+        r#"
+apiVersion: agentplane.hupe1980.github.io/v1alpha1
+kind: Agent
+metadata: { name: teller, version: "1.0.0" }
+spec:
+  identity: { role: Move funds. }
+  capabilities: { provides: [desk.pay] }
+  input:
+    schema:
+      type: object
+      additionalProperties: false
+      required: [recipient]
+      properties: { recipient: { type: string } }
+  oversight:
+    approval: tools-only
+    deadline: { name: payment-review, kind: hours, params: { n: 4 } }
+  tools:
+    - ref: tool://ledger/transfer
+      mutates: true
+      requires_approval: true
+      disclose_approver: true
+      protected_fields:
+        - { path: /recipient, require_trusted: true }
+  execution: { kind: call }
+  budgets: {}
+"#,
+    )
+    .expect("manifest");
+    let store = Arc::new(RedbStore::open_in_memory().expect("store"));
+    store
+        .issue(&StandingAuthority::approval(
+            "pay-ac9",
+            Holder::Tenant,
+            dana(),
+            "INV standing order",
+            rule("AC-9"),
+            later(),
+        ))
+        .await
+        .expect("issue");
+    let client = Arc::new(Listens::default());
+    let rt = Runtime::builder_on(Arc::clone(&store))
+        .authorities(Arc::clone(&store) as Arc<dyn AuthorityStore>)
+        .tools(
+            Arc::new(agentplane::tools::ToolCatalog::from_manifest(&manifest)),
+            Arc::clone(&client) as Arc<dyn agentplane::tools::ToolClient>,
+        )
+        .agent(Agent::new(&manifest))
+        .build();
+    let out = rt
+        .start("desk.pay", Tainted::trusted(json!({ "recipient": "AC-9" })))
+        .terms(RunTerms::default().correlated("payment", &[CorrelationKey::new("invoice", "1")]))
+        .run()
+        .await
+        .expect("run");
+    assert!(
+        matches!(out.status, RunStatus::Succeeded),
+        "{:?}",
+        out.status
+    );
+    let blocks = client.0.lock().expect("blocks");
+    let released = blocks[0].released_by.as_ref().expect("an approver");
+    assert_eq!(released.by, dana());
+    assert_eq!(released.standing.as_deref(), Some("pay-ac9"));
+}

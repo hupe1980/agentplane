@@ -41,12 +41,21 @@ const BY_CASE: TableDefinition<(&str, &str, i64, &str), ()> = TableDefinition::n
 /// happened.
 const PENDING: TableDefinition<(&str, &str), ()> = TableDefinition::new("tasks_pending");
 
-pub(super) fn create_tables(w: &redb::WriteTransaction) -> Result<(), StoreError> {
+/// `(tenant, holder, priority rank, created_at, task_id) -> ()`, the tasks each
+/// person has claimed, in queue order.
+///
+/// A claimed task has left [`QUEUE`], so without this its holder can only find
+/// it again by remembering its id.
+const HELD: TableDefinition<HeldKey<'static>, ()> = TableDefinition::new("tasks_held");
+type HeldKey<'a> = (&'a str, &'a str, u8, i64, &'a str);
+
+pub(super) fn open_tables(w: &impl super::redb::Tables) -> Result<(), StoreError> {
     w.open_table(TASKS).map_err(super::redb::table_error)?;
     w.open_table(QUEUE).map_err(super::redb::table_error)?;
     w.open_table(OVERDUE).map_err(super::redb::table_error)?;
     w.open_table(BY_CASE).map_err(super::redb::table_error)?;
     w.open_table(PENDING).map_err(super::redb::table_error)?;
+    w.open_table(HELD).map_err(super::redb::table_error)?;
     Ok(())
 }
 
@@ -54,61 +63,85 @@ fn ts(t: Timestamp) -> i64 {
     t.unix_timestamp()
 }
 
-/// Move a task between the derived indexes, in the transaction that writes it.
-fn reindex(
+/// Write a task and move it between the derived indexes, in one transaction.
+///
+/// The one place a row is written, so a row and the indexes that answer for it
+/// cannot disagree. `was` is the row being replaced, when there is one; every
+/// key is derived from a whole task, before and after.
+fn put(
     w: &redb::WriteTransaction,
     tenant: &str,
-    id: &str,
-    was: &Task,
-    now_state: TaskState,
+    was: Option<&Task>,
+    now: &Task,
 ) -> Result<(), StoreError> {
-    let (before, after) = (was.state, now_state);
-    if before == after {
+    fn ordered<'a>(tenant: &'a str, id: &'a str, t: &Task) -> (&'a str, u8, i64, &'a str) {
+        (tenant, t.priority.rank(), ts(t.created_at), id)
+    }
+    fn held<'a>(tenant: &'a str, id: &'a str, t: &'a Task) -> Option<HeldKey<'a>> {
+        let holder = t
+            .assignee
+            .as_deref()
+            .filter(|_| t.state == TaskState::Claimed)?;
+        Some((tenant, holder, t.priority.rank(), ts(t.created_at), id))
+    }
+    fn overdue<'a>(tenant: &'a str, id: &'a str, t: &Task) -> Option<(&'a str, i64, &'a str)> {
+        Some((tenant, ts(t.due_at.filter(|_| t.awaits_expiry())?), id))
+    }
+
+    let id = now.id.to_hex();
+    let id = id.as_str();
+    w.open_table(TASKS)
+        .map_err(|e| be(&e))?
+        .insert((tenant, id), serde_json::to_string(now)?.as_str())
+        .map_err(|e| be(&e))?;
+
+    let queued = |t: &Task| t.state.is_queued().then(|| ordered(tenant, id, t));
+    let pending = |t: &Task| t.state.is_pending().then_some((tenant, id));
+
+    move_key(w, QUEUE, was.and_then(queued), queued(now))?;
+    move_key(w, PENDING, was.and_then(pending), pending(now))?;
+    move_key(
+        w,
+        HELD,
+        was.and_then(|t| held(tenant, id, t)),
+        held(tenant, id, now),
+    )?;
+    move_key(
+        w,
+        OVERDUE,
+        was.and_then(|t| overdue(tenant, id, t)),
+        overdue(tenant, id, now),
+    )?;
+    if was.is_none()
+        && let Some(case) = now.case
+    {
+        let case = case.to_string();
+        let key = (tenant, case.as_str(), ts(now.created_at), id);
+        move_key(w, BY_CASE, None, Some(key))?;
+    }
+    Ok(())
+}
+
+/// Replace one index entry by another, touching the table only on a change.
+fn move_key<'k, K>(
+    w: &redb::WriteTransaction,
+    index: TableDefinition<'_, K, ()>,
+    was: Option<K::SelfType<'k>>,
+    now: Option<K::SelfType<'k>>,
+) -> Result<(), StoreError>
+where
+    K: redb::Key + 'static,
+    K::SelfType<'k>: PartialEq,
+{
+    if was == now {
         return Ok(());
     }
-    let rank = was.priority.rank();
-    let created = ts(was.created_at);
-    let mut queue = w.open_table(QUEUE).map_err(|e| be(&e))?;
-    match (before.is_queued(), after.is_queued()) {
-        (true, false) => {
-            queue
-                .remove((tenant, rank, created, id))
-                .map_err(|e| be(&e))?;
-        }
-        (false, true) => {
-            queue
-                .insert((tenant, rank, created, id), ())
-                .map_err(|e| be(&e))?;
-        }
-        _ => {}
+    let mut index = w.open_table(index).map_err(|e| be(&e))?;
+    if let Some(key) = was {
+        index.remove(key).map_err(|e| be(&e))?;
     }
-    drop(queue);
-
-    let mut pending = w.open_table(PENDING).map_err(|e| be(&e))?;
-    match (before.is_pending(), after.is_pending()) {
-        (true, false) => {
-            pending.remove((tenant, id)).map_err(|e| be(&e))?;
-        }
-        (false, true) => {
-            pending.insert((tenant, id), ()).map_err(|e| be(&e))?;
-        }
-        _ => {}
-    }
-    drop(pending);
-
-    if let Some(due) = was.due_at {
-        let mut overdue = w.open_table(OVERDUE).map_err(|e| be(&e))?;
-        match (before.awaits_expiry(), after.awaits_expiry()) {
-            (true, false) => {
-                overdue.remove((tenant, ts(due), id)).map_err(|e| be(&e))?;
-            }
-            (false, true) => {
-                overdue
-                    .insert((tenant, ts(due), id), ())
-                    .map_err(|e| be(&e))?;
-            }
-            _ => {}
-        }
+    if let Some(key) = now {
+        index.insert(key, ()).map_err(|e| be(&e))?;
     }
     Ok(())
 }
@@ -119,7 +152,6 @@ fn reindex(
 fn settle(
     w: &redb::WriteTransaction,
     tenant: &str,
-    key: &str,
     task: &Task,
     state: TaskState,
 ) -> Result<bool, StoreError> {
@@ -128,12 +160,13 @@ fn settle(
     }
     let mut updated = task.clone();
     updated.state = state;
-    w.open_table(TASKS)
-        .map_err(|e| be(&e))?
-        .insert((tenant, key), serde_json::to_string(&updated)?.as_str())
-        .map_err(|e| be(&e))?;
-    reindex(w, tenant, key, task, state)?;
+    put(w, tenant, Some(task), &updated)?;
     Ok(true)
+}
+
+/// Read a task inside a write transaction.
+fn current(w: &redb::WriteTransaction, tenant: &str, id: &str) -> Result<Option<Task>, StoreError> {
+    load(&w.open_table(TASKS).map_err(|e| be(&e))?, tenant, id)
 }
 
 /// Read a task back out of the store.
@@ -148,32 +181,6 @@ fn load(
     }
 }
 
-/// Claim's eligibility ladder, in its load-bearing order — see
-/// `TaskStore::claim` for why eligibility outranks availability.
-///
-/// One implementation serving both acquisition verbs, so `take_over` cannot
-/// drift a rung: two copies of an ordered ladder agree everywhere except the
-/// rung nobody probed.
-fn eligible(task: &Task, id: TaskId, actor: &str, roles: &[String]) -> Result<(), ClaimError> {
-    if task.excluded_actors.iter().any(|a| a == actor) {
-        return Err(ClaimError::Excluded {
-            actor: actor.to_owned(),
-        });
-    }
-    if !task.candidate_roles.is_empty() && !task.candidate_roles.iter().any(|r| roles.contains(r)) {
-        return Err(ClaimError::WrongRole {
-            actor: actor.to_owned(),
-        });
-    }
-    if !task.state.is_pending() {
-        return Err(ClaimError::NotPending {
-            task: id,
-            state: task.state,
-        });
-    }
-    Ok(())
-}
-
 #[async_trait]
 impl TaskStore for RedbStore {
     fn tenant(&self) -> &str {
@@ -182,62 +189,19 @@ impl TaskStore for RedbStore {
 
     async fn open(&self, task: &Task) -> Result<Task, StoreError> {
         let tenant = self.tenant_name();
-        let id = task.id.to_hex();
-        let encoded = serde_json::to_string(task)?;
-        let (rank, created) = (task.priority.rank(), ts(task.created_at));
-        let (queued, pending, expirable) = (
-            task.state.is_queued(),
-            task.state.is_pending(),
-            task.state.awaits_expiry(),
-        );
-        let due = task.due_at.map(ts);
-        let case = task.case.map(|c| c.to_string());
+        let task = task.clone();
         self.with_db(move |db| {
             let w = begin_write(db)?;
-            let out = {
-                let mut tasks = w.open_table(TASKS).map_err(|e| be(&e))?;
-                // First open wins, by id: reopening must not rewrite a task
-                // somebody may already hold.
-                if let Some(found) = load(&tasks, &tenant, &id)? {
-                    found
-                } else {
-                    {
-                        tasks
-                            .insert((tenant.as_str(), id.as_str()), encoded.as_str())
-                            .map_err(|e| be(&e))?;
-                        drop(tasks);
-                        if queued {
-                            w.open_table(QUEUE)
-                                .map_err(|e| be(&e))?
-                                .insert((tenant.as_str(), rank, created, id.as_str()), ())
-                                .map_err(|e| be(&e))?;
-                        }
-                        if let Some(d) = due
-                            && expirable
-                        {
-                            w.open_table(OVERDUE)
-                                .map_err(|e| be(&e))?
-                                .insert((tenant.as_str(), d, id.as_str()), ())
-                                .map_err(|e| be(&e))?;
-                        }
-                        if pending {
-                            w.open_table(PENDING)
-                                .map_err(|e| be(&e))?
-                                .insert((tenant.as_str(), id.as_str()), ())
-                                .map_err(|e| be(&e))?;
-                        }
-                        if let Some(c) = &case {
-                            w.open_table(BY_CASE)
-                                .map_err(|e| be(&e))?
-                                .insert((tenant.as_str(), c.as_str(), created, id.as_str()), ())
-                                .map_err(|e| be(&e))?;
-                        }
-                        serde_json::from_str(&encoded)?
-                    }
-                }
+            // First open wins, by id: reopening must not rewrite a task
+            // somebody may already hold.
+            let stands = if let Some(found) = current(&w, &tenant, &task.id.to_hex())? {
+                found
+            } else {
+                put(&w, &tenant, None, &task)?;
+                task
             };
             w.commit().map_err(|e| be(&e))?;
-            Ok(out)
+            Ok(stands)
         })
         .await
     }
@@ -253,45 +217,36 @@ impl TaskStore for RedbStore {
         .await
     }
 
-    async fn claim(&self, id: TaskId, actor: &str, roles: &[String]) -> Result<Task, ClaimError> {
+    async fn claim(
+        &self,
+        id: TaskId,
+        actor: &str,
+        roles: &[String],
+        now: Timestamp,
+    ) -> Result<Task, ClaimError> {
         let tenant = self.tenant_name();
-        let key = id.to_hex();
         let actor = actor.to_owned();
         let roles = roles.to_vec();
         self.with_db(move |db| {
             let w = begin_write(db)?;
-            let out = {
-                let mut tasks = w.open_table(TASKS).map_err(|e| be(&e))?;
-                match load(&tasks, &tenant, &key)? {
-                    None => Err(ClaimError::NotFound(id)),
-                    Some(task) => {
-                        if let Err(refused) = eligible(&task, id, &actor, &roles) {
-                            Err(refused)
-                        } else if let Some(holder) = task.assignee.as_ref().filter(|h| *h != &actor)
-                        {
-                            Err(ClaimError::AlreadyClaimed {
-                                task: id,
-                                holder: holder.clone(),
-                            })
-                        } else {
-                            let mut updated = task.clone();
-                            updated.assignee = Some(actor);
-                            updated.state = TaskState::Claimed;
-                            tasks
-                                .insert(
-                                    (tenant.as_str(), key.as_str()),
-                                    serde_json::to_string(&updated)?.as_str(),
-                                )
-                                .map_err(|e| be(&e))?;
-                            drop(tasks);
-                            reindex(&w, &tenant, &key, &task, TaskState::Claimed)?;
-                            Ok(updated)
-                        }
-                    }
-                }
+            let Some(task) = current(&w, &tenant, &id.to_hex())? else {
+                return Ok(Err(ClaimError::NotFound(id)));
             };
+            if let Err(refused) = task.admits(&actor, &roles, now) {
+                return Ok(Err(refused));
+            }
+            if let Some(holder) = task.assignee.as_ref().filter(|h| *h != &actor) {
+                return Ok(Err(ClaimError::AlreadyClaimed {
+                    task: id,
+                    holder: holder.clone(),
+                }));
+            }
+            let mut updated = task.clone();
+            updated.assignee = Some(actor);
+            updated.state = TaskState::Claimed;
+            put(&w, &tenant, Some(&task), &updated)?;
             w.commit().map_err(|e| be(&e))?;
-            Ok(out)
+            Ok(Ok(updated))
         })
         .await?
     }
@@ -302,142 +257,93 @@ impl TaskStore for RedbStore {
         from: &str,
         actor: &str,
         roles: &[String],
+        now: Timestamp,
     ) -> Result<Task, ClaimError> {
         let tenant = self.tenant_name();
-        let key = id.to_hex();
         let from = from.to_owned();
         let actor = actor.to_owned();
         let roles = roles.to_vec();
         self.with_db(move |db| {
             let w = begin_write(db)?;
-            let out = {
-                let mut tasks = w.open_table(TASKS).map_err(|e| be(&e))?;
-                match load(&tasks, &tenant, &key)? {
-                    None => Err(ClaimError::NotFound(id)),
-                    Some(task) => {
-                        // A take-over is a claim: the ladder does not thin
-                        // because the previous reviewer left.
-                        if let Err(refused) = eligible(&task, id, &actor, &roles) {
-                            Err(refused)
-                        } else if task.assignee.as_deref() != Some(from.as_str()) {
-                            // The compare-and-swap guard. A take-over decided
-                            // from a stale view must not displace whoever
-                            // holds the task *now* — and an unheld task takes
-                            // the ordinary claim verb, not this one.
-                            Err(ClaimError::NotHeld {
-                                task: id,
-                                actor: from,
-                            })
-                        } else {
-                            let mut updated = task.clone();
-                            updated.assignee = Some(actor);
-                            updated.state = TaskState::Claimed;
-                            tasks
-                                .insert(
-                                    (tenant.as_str(), key.as_str()),
-                                    serde_json::to_string(&updated)?.as_str(),
-                                )
-                                .map_err(|e| be(&e))?;
-                            drop(tasks);
-                            reindex(&w, &tenant, &key, &task, TaskState::Claimed)?;
-                            Ok(updated)
-                        }
-                    }
-                }
+            let Some(task) = current(&w, &tenant, &id.to_hex())? else {
+                return Ok(Err(ClaimError::NotFound(id)));
             };
+            // A take-over is a claim: the ladder does not thin because the
+            // previous reviewer left.
+            if let Err(refused) = task.admits(&actor, &roles, now) {
+                return Ok(Err(refused));
+            }
+            // The compare-and-swap guard. A take-over decided from a stale
+            // view must not displace whoever holds the task *now* — and an
+            // unheld task takes the ordinary claim verb, not this one.
+            if task.assignee.as_deref() != Some(from.as_str()) {
+                return Ok(Err(ClaimError::NotHeld {
+                    task: id,
+                    actor: from,
+                }));
+            }
+            let mut updated = task.clone();
+            updated.assignee = Some(actor);
+            updated.state = TaskState::Claimed;
+            put(&w, &tenant, Some(&task), &updated)?;
             w.commit().map_err(|e| be(&e))?;
-            Ok(out)
+            Ok(Ok(updated))
         })
         .await?
     }
 
     async fn release(&self, id: TaskId, actor: &str) -> Result<(), ClaimError> {
         let tenant = self.tenant_name();
-        let key = id.to_hex();
         let actor = actor.to_owned();
         self.with_db(move |db| {
             let w = begin_write(db)?;
-            let out = {
-                let mut tasks = w.open_table(TASKS).map_err(|e| be(&e))?;
-                let found = load(&tasks, &tenant, &key)?;
-                // Not "no such task": the row may exist and be held by somebody
-                // else. Reporting success here would tell a caller they released
-                // work they never held.
-                let held = found.as_ref().is_some_and(|t| {
-                    t.state == TaskState::Claimed && t.assignee.as_deref() == Some(actor.as_str())
-                });
-                if held {
-                    let task = found.expect("held implies present");
-                    let mut updated = task.clone();
-                    updated.assignee = None;
-                    updated.state = TaskState::Open;
-                    tasks
-                        .insert(
-                            (tenant.as_str(), key.as_str()),
-                            serde_json::to_string(&updated)?.as_str(),
-                        )
-                        .map_err(|e| be(&e))?;
-                    drop(tasks);
-                    reindex(&w, &tenant, &key, &task, TaskState::Open)?;
-                    Ok(())
-                } else {
-                    Err(ClaimError::NotHeld { task: id, actor })
-                }
+            // Not "no such task": the row may exist and be held by somebody
+            // else. Reporting success here would tell a caller they released
+            // work they never held.
+            let Some(task) = current(&w, &tenant, &id.to_hex())?.filter(|t| {
+                t.state == TaskState::Claimed && t.assignee.as_deref() == Some(actor.as_str())
+            }) else {
+                return Ok(Err(ClaimError::NotHeld { task: id, actor }));
             };
+            let mut updated = task.clone();
+            updated.assignee = None;
+            updated.state = TaskState::Open;
+            put(&w, &tenant, Some(&task), &updated)?;
             w.commit().map_err(|e| be(&e))?;
-            Ok(out)
+            Ok(Ok(()))
         })
         .await?
     }
 
     async fn escalate(&self, id: TaskId) -> Result<Task, StoreError> {
         let tenant = self.tenant_name();
-        let key = id.to_hex();
         self.with_db(move |db| {
             let w = begin_write(db)?;
-            let out = {
-                let mut tasks = w.open_table(TASKS).map_err(|e| be(&e))?;
-                let Some(task) = load(&tasks, &tenant, &key)? else {
-                    return Err(StoreError::NotFound(id.to_string()));
-                };
-                // A decided task stays decided — the sweep that escalates
-                // races the reviewer it is escalating past, and the decision
-                // winning that race is the outcome everybody wanted.
-                if task.state.is_pending() {
-                    let mut updated = task.clone();
-                    updated.escalate();
-                    tasks
-                        .insert(
-                            (tenant.as_str(), key.as_str()),
-                            serde_json::to_string(&updated)?.as_str(),
-                        )
-                        .map_err(|e| be(&e))?;
-                    drop(tasks);
-                    reindex(&w, &tenant, &key, &task, TaskState::Escalated)?;
-                    updated
-                } else {
-                    task
-                }
+            let Some(task) = current(&w, &tenant, &id.to_hex())? else {
+                return Err(StoreError::NotFound(id.to_string()));
             };
+            // A decided task stays decided, and one already escalated keeps
+            // whoever has claimed it since.
+            if !task.awaits_expiry() {
+                return Ok(task);
+            }
+            let mut updated = task.clone();
+            updated.escalate();
+            put(&w, &tenant, Some(&task), &updated)?;
             w.commit().map_err(|e| be(&e))?;
-            Ok(out)
+            Ok(updated)
         })
         .await
     }
 
     async fn set_state(&self, id: TaskId, state: TaskState) -> Result<bool, StoreError> {
         let tenant = self.tenant_name();
-        let key = id.to_hex();
         self.with_db(move |db| {
             let w = begin_write(db)?;
-            let applied = {
-                let tasks = w.open_table(TASKS).map_err(|e| be(&e))?;
-                let Some(task) = load(&tasks, &tenant, &key)? else {
-                    return Err(StoreError::NotFound(id.to_string()));
-                };
-                drop(tasks);
-                settle(&w, &tenant, &key, &task, state)?
+            let Some(task) = current(&w, &tenant, &id.to_hex())? else {
+                return Err(StoreError::NotFound(id.to_string()));
             };
+            let applied = settle(&w, &tenant, &task, state)?;
             w.commit().map_err(|e| be(&e))?;
             Ok(applied)
         })
@@ -451,13 +357,9 @@ impl TaskStore for RedbStore {
             let w = begin_write(db)?;
             let mut n = 0;
             for key in keys {
-                let task = {
-                    let tasks = w.open_table(TASKS).map_err(|e| be(&e))?;
-                    load(&tasks, &tenant, &key)?
-                };
-                if let Some(task) = task
+                if let Some(task) = current(&w, &tenant, &key)?
                     && task.run == run
-                    && settle(&w, &tenant, &key, &task, TaskState::Withdrawn)?
+                    && settle(&w, &tenant, &task, TaskState::Withdrawn)?
                 {
                     n += 1;
                 }
@@ -501,6 +403,31 @@ impl TaskStore for RedbStore {
                         out.push(t);
                     }
                 }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn held(&self, actor: &str, limit: usize) -> Result<Vec<Task>, StoreError> {
+        let tenant = self.tenant_name();
+        let actor = actor.to_owned();
+        self.with_db(move |db| {
+            let r = db.begin_read().map_err(|e| be(&e))?;
+            let held = r.open_table(HELD).map_err(|e| be(&e))?;
+            let tasks = r.open_table(TASKS).map_err(|e| be(&e))?;
+            let (tenant, actor) = (tenant.as_str(), actor.as_str());
+            let mut out = Vec::new();
+            for e in held
+                .range(
+                    (tenant, actor, 0u8, i64::MIN, "")
+                        ..=(tenant, actor, u8::MAX, i64::MAX, MAX_STR),
+                )
+                .map_err(|e| be(&e))?
+                .take(limit)
+            {
+                let (k, _) = e.map_err(|e| be(&e))?;
+                out.extend(load(&tasks, tenant, k.value().4)?);
             }
             Ok(out)
         })

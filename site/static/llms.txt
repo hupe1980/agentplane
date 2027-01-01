@@ -43,7 +43,7 @@ Pre-alpha. Install the CLI with `brew install hupe1980/tap/agentplane` or `cargo
 
 - [Operations](https://hupe1980.github.io/agentplane/docs/operations/): Deploy with Docker or Helm, configure PostgreSQL, monitor runs and recover from failures.
 - [Compatibility](https://hupe1980.github.io/agentplane/docs/status/): Pin a pre-alpha deployment and keep the artifacts you need to verify older exports.
-- [Upgrading](https://hupe1980.github.io/agentplane/docs/upgrading/): Plan a build change, verify exported records and prepare a rollback before replacing a store.
+- [Upgrading](https://hupe1980.github.io/agentplane/docs/upgrading/): Move a redb or PostgreSQL store to a new release, verify exported records and prepare a rollback.
 
 ## Reference
 

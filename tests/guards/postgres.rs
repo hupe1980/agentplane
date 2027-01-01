@@ -960,6 +960,82 @@ async fn postgres_satisfies_the_case_layer_contracts() {
     report.assert_conforms("PostgresStore (case layer)");
 }
 
+/// **A tasks table that spelled escalation as a state keeps its escalations.**
+///
+/// Opening it turns each into an open task marked escalated. Read as plain
+/// open tasks they would be overdue, and the next sweep would escalate them
+/// again.
+#[tokio::test]
+async fn postgres_an_older_tasks_table_keeps_its_escalations_at_open() {
+    use agentplane::case::TaskStore;
+    use agentplane::core::{
+        EffectDescriptor, EffectKey, Justification, OnExpiry, Phase, Priority, RunId, StepId,
+        Tainted, Task, TaskId, TaskState, Timestamp,
+    };
+
+    let Some(database) = start_postgres().await else {
+        return;
+    };
+    let port = database.port;
+    let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
+    let store = connect_retrying(&url).await;
+    let at = |seconds| Timestamp::from_unix_timestamp(seconds).expect("instant");
+    let run = RunId::generate();
+    let nothing = serde_json::json!({});
+    let asked = EffectDescriptor::new("approval", nothing.clone());
+    let task = Task {
+        id: TaskId::derive(
+            run,
+            EffectKey::for_effect(StepId(0), Phase::Forward, 0, 1, &asked),
+        ),
+        run,
+        case: None,
+        kind: "approval".into(),
+        justification: Justification::new(Tainted::trusted("needs a person".to_owned()), nothing),
+        candidate_roles: vec!["ops".into()],
+        assignee: None,
+        priority: Priority::Normal,
+        state: TaskState::Open,
+        on_expiry: OnExpiry::Escalate,
+        escalate_to: vec!["lead".into()],
+        excluded_actors: Vec::new(),
+        created_at: at(500),
+        due_at: Some(at(1_000)),
+        escalated: false,
+        withheld: None,
+    };
+    store.open(&task).await.expect("open");
+    drop(store);
+
+    let (raw, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .expect("raw connection");
+    tokio::spawn(connection);
+    raw.batch_execute(
+        "DROP INDEX tasks_awaiting_expiry;
+         ALTER TABLE tasks DROP COLUMN escalated;
+         CREATE INDEX tasks_due ON tasks (tenant, due_at) WHERE due_at IS NOT NULL;
+         UPDATE tasks SET state = 'escalated';",
+    )
+    .await
+    .expect("the older layout");
+
+    for _ in 0..2 {
+        let store = connect_retrying(&url).await;
+        let read = store.task(task.id).await.expect("read").expect("the task");
+        assert!(read.escalated, "the escalation was forgotten");
+        assert_eq!(read.state, TaskState::Open);
+        assert!(
+            store
+                .overdue(at(2_000), 10)
+                .await
+                .expect("overdue")
+                .is_empty(),
+            "an escalated task is overdue again"
+        );
+    }
+}
+
 /// **A subscriptions table an older build created gains the wait's sender at
 /// open**, as every late column in this schema does, rather than failing at
 /// the first wait that names one.
@@ -2407,6 +2483,7 @@ async fn postgres_task_claim_admits_exactly_one_reviewer() {
         excluded_actors: Vec::new(),
         created_at: agentplane::core::Timestamp::from_unix_timestamp(1_760_000_000).expect("time"),
         due_at: None,
+        escalated: false,
         withheld: None,
     };
     store.open(&task).await.expect("open");
@@ -2417,7 +2494,16 @@ async fn postgres_task_claim_admits_exactly_one_reviewer() {
         let store = Arc::clone(&store);
         let roles = roles.clone();
         let id = task.id;
-        claims.spawn(async move { store.claim(id, &format!("reviewer-{n}"), &roles).await });
+        claims.spawn(async move {
+            store
+                .claim(
+                    id,
+                    &format!("reviewer-{n}"),
+                    &roles,
+                    agentplane::core::Timestamp::UNIX_EPOCH,
+                )
+                .await
+        });
     }
     let (mut held, mut contended) = (0u32, 0u32);
     while let Some(outcome) = claims.join_next().await {

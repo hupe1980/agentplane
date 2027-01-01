@@ -1529,7 +1529,8 @@ did it anyway" is greppable. An escalation carries its roles
 (`Expiry::escalate_to([..])`) — one naming nobody is refused at the task.
 
 From a terminal, `agentplane tasks --store …` lists the worklist (`--role` to
-see it as a reviewer holding that role does, `--show <task>` for one task whole)
+see it as a reviewer holding that role does, `--actor` for what that person has
+claimed, `--show <task>` for one task whole)
 and `agentplane decide <task> approve|reject --reason … --actor …` answers it.
 
 ## Ask a person a question {#ask-a-person-a-question}
@@ -1602,6 +1603,23 @@ is the opposite of a dry run, so a `preview` naming a grant this manifest
 declares `mutates: true` is refused at parse — along with a `preview` without
 `requires_approval` (nothing would call it) and one naming a tool the manifest
 does not grant (a call with no declared safety, ceiling or field rules).
+
+**An amendment is not previewed.** The dry run describes the arguments the
+reviewer was shown. If they change them, the answer on the task is about the
+call they replaced.
+
+**In a `call` agent** the preview is the one grant allowed beside the call:
+
+```yaml
+execution: { kind: call }
+tools:
+  - ref: tool://archive/purge
+    requires_approval: true
+    preview: tool://archive/purge_preview
+    protected_fields: [{ path: /older_than, allowed_sources: ["peer:desk"] }]
+  - ref: tool://archive/purge_preview
+    mutates: false
+```
 
 **If the preview fails**, the task opens anyway and says so in the evidence.
 Refusing the call because its preview was unavailable would turn a read-only
@@ -2478,7 +2496,7 @@ than the control.
 The worklist's claim protocol has three verbs, and the third has its own
 policy action on purpose. A reviewer `claim`s a task and only the holder can
 `release` it — which leaves the absent-holder case: a task claimed by someone
-who is not coming back is parked until its deadline breaches. `POST
+who is not coming back is parked until its deadline passes. `POST
 /tasks/{task}/takeover` (`api:task.takeover`) displaces a **named** holder —
 the body's `from` is a compare-and-swap, so a stale queue view fails rather
 than displacing whoever holds it now — and re-checks eligibility in full: a
@@ -2644,8 +2662,8 @@ polling every 200 ms, since the writer's own wake-ups live in its memory.
 
 **The trade:** a shared writer commits in two phases so a reader can follow
 it, which costs about twice `open`'s commit time — measured 8 ms against 4 ms
-per append on one laptop disk with redb 4.4 (`ConcurrencyMode::SingleWriter`
-against `ExclusiveWriter`, 500 durable single-row commits). A writer opened
+per append on one laptop disk (`ConcurrencyMode::SingleWriter` against
+`ExclusiveWriter`, 500 durable single-row commits). A writer opened
 with `open` holds the file alone, and a reader beside it is refused as
 `StoreError::InUse`, as is a second writer beside either.
 
@@ -2653,7 +2671,9 @@ with `open` holds the file alone, and a reader beside it is refused as
 file for the next writer to repair, and a reader cannot repair it: the reader
 is refused as `StoreError::NeedsRepair` until a writer has opened the file
 once. Nothing is lost. Never recreate the file for this; `StoreError::Unreadable`
-is the error for a file that is damaged or another build's.
+is the error for a file that is damaged or another release's. Stop every process
+on the file, readers too, before a new release opens it
+→ [upgrading](@/docs/upgrading.md#embedded-store).
 
 ## Emit an event per run, without an outbox table {#emit-an-event-per-run-without-an-outbox-table}
 

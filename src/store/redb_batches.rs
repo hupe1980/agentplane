@@ -22,7 +22,7 @@ type ItemRow<'a> = (&'a str, &'a str, u8, &'a str, u64, u64);
 const ITEMS: TableDefinition<(&str, &str, &str), ItemRow<'static>> =
     TableDefinition::new("batch_items");
 
-pub(super) fn create_tables(w: &redb::WriteTransaction) -> Result<(), StoreError> {
+pub(super) fn open_tables(w: &impl super::redb::Tables) -> Result<(), StoreError> {
     w.open_table(BATCHES).map_err(super::redb::table_error)?;
     w.open_table(ITEMS).map_err(super::redb::table_error)?;
     Ok(())

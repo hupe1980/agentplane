@@ -410,7 +410,7 @@ covers the agent *entirely* rather than only its boundary.
 | `completion` | one model call, answered in the declared shape | the task is a prompt and a result shape |
 | `tool-calling` | call tools until the model stops asking | the shape of the work *is* the discovery |
 | `planned` | plan once over trusted input, then execute with data routed by reference | the shape is known up front and the data is hostile |
-| `call` | dispatch the one granted tool with the input as its arguments; no model | a framework with its own model routes a tool call through the plane |
+| `call` | dispatch one granted tool with the input as its arguments; no model | a framework with its own model routes a tool call through the plane |
 
 The set is closed on purpose: a config format whose behaviours are open-ended
 is one nobody can review. Everything else in this page applies unchanged —

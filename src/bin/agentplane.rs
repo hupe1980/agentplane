@@ -200,6 +200,7 @@ fn runtime_fault(e: agentplane::core::RuntimeError) -> Fault {
         | E::Delegation(_)
         | E::TaskClaim(
             ClaimError::NotPending { .. }
+            | ClaimError::WindowClosed { .. }
             | ClaimError::AlreadyClaimed { .. }
             | ClaimError::Excluded { .. }
             | ClaimError::WrongRole { .. }
@@ -606,7 +607,13 @@ struct TasksArgs {
     #[arg(long = "role")]
     roles: Vec<String>,
 
-    /// How many to list, highest priority and oldest first.
+    /// Also list, under `held`, the tasks this person has claimed and not
+    /// decided. A claimed task is not on the open list.
+    #[arg(long, value_name = "NAME")]
+    actor: Option<String>,
+
+    /// How many to list, highest priority and oldest first. Bounds the open
+    /// list and the held one each.
     #[arg(long, default_value_t = 100)]
     limit: usize,
 }
@@ -3428,6 +3435,7 @@ fn task_json(task: &agentplane::core::Task, whole: bool) -> serde_json::Value {
         "case": task.case.map(|c| c.to_string()),
         "kind": task.kind,
         "state": task.state.as_str(),
+        "escalated": task.escalated,
         "priority": task.priority.as_str(),
         "summary": shown.summary,
         "proposed_action": shown.proposed_action,
@@ -3482,17 +3490,34 @@ fn tasks_verb(opts: &TasksArgs) -> Result<ExitCode, Fault> {
             .queue(&opts.roles, opts.limit.saturating_add(1))
             .await
             .map_err(|e| e.to_string())?;
+        let mut held = match &opts.actor {
+            Some(actor) => tasks
+                .held(actor, opts.limit.saturating_add(1))
+                .await
+                .map_err(|e| e.to_string())?,
+            None => Vec::new(),
+        };
         // One past the page, so *there is more* is a fact rather than an
         // inference from a full page.
-        let truncated = queued.len() > opts.limit;
+        let truncated = queued.len() > opts.limit || held.len() > opts.limit;
         queued.truncate(opts.limit);
+        held.truncate(opts.limit);
+        let listed = |tasks: &[agentplane::core::Task]| {
+            tasks
+                .iter()
+                .map(|t| task_json(t, false))
+                .collect::<Vec<_>>()
+        };
+        let mut page = serde_json::json!({
+            "tasks": listed(&queued),
+            "truncated": truncated,
+        });
+        if opts.actor.is_some() {
+            page["held"] = serde_json::json!(listed(&held));
+        }
         println!(
             "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "tasks": queued.iter().map(|t| task_json(t, false)).collect::<Vec<_>>(),
-                "truncated": truncated,
-            }))
-            .map_err(|e| e.to_string())?
+            serde_json::to_string_pretty(&page).map_err(|e| e.to_string())?
         );
         Ok(listed_status(truncated))
     })
@@ -3569,10 +3594,12 @@ fn decide_verb(opts: &DecideArgs) -> Result<ExitCode, Fault> {
             }
             Err(e) => return Err(runtime_fault(e)),
         };
+        let recorded = delivery != agentplane::core::Delivery::Duplicate;
         println!(
             "{}",
             serde_json::json!({
                 "task": id.to_string(),
+                "recorded": recorded,
                 "verdict": decision.verdict,
                 "by": by.actor(),
                 "basis": by.basis().as_str(),
@@ -3582,7 +3609,12 @@ fn decide_verb(opts: &DecideArgs) -> Result<ExitCode, Fault> {
                 "delivery": format!("{delivery:?}"),
             })
         );
-        if delivery.resumed_run().is_none()
+        if !recorded {
+            eprintln!(
+                "{} already answered this task. That answer stands and this one was not recorded.",
+                by.actor()
+            );
+        } else if delivery.resumed_run().is_none()
             && let Some(task) = backend.tasks().task(id).await.map_err(|e| e.to_string())?
         {
             eprintln!(
@@ -9918,6 +9950,7 @@ spec:
             excluded_actors: Vec::new(),
             created_at: time::OffsetDateTime::UNIX_EPOCH,
             due_at: None,
+            escalated: false,
             withheld,
         }
     }

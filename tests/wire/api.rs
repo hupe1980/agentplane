@@ -651,6 +651,57 @@ async fn the_worklist_says_which_items_this_caller_may_decide() {
     assert_eq!(body["tasks"][0]["decidable_by_you"], true);
 }
 
+/// A reviewer's own claims are on their worklist.
+///
+/// The queue omits claimed work, so without this a reviewer who closed the tab
+/// has no way back to what they hold.
+#[tokio::test]
+async fn the_worklist_lists_what_the_caller_holds() {
+    let f = fixture();
+    let task = f.pending_task().await;
+    let router = f.router();
+    let (status, _) = send(
+        &router,
+        post(&format!("/tasks/{task}/claim"), Some("bob"), &json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, body) = send(&router, get("/tasks", Some("bob"))).await;
+    assert_eq!(body["tasks"].as_array().unwrap().len(), 0, "{body}");
+    assert_eq!(body["held"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["held"][0]["id"], task.as_str());
+    assert_eq!(body["held"][0]["decidable_by_you"], true, "{body}");
+
+    let (_, body) = send(&router, get("/tasks", Some("alice"))).await;
+    assert_eq!(
+        body["held"].as_array().unwrap().len(),
+        0,
+        "alice was shown bob's work: {body}"
+    );
+}
+
+/// Sending a decision again says that the first one stands.
+#[tokio::test]
+async fn a_repeated_decision_says_the_first_stands() {
+    let f = fixture();
+    let task = f.pending_task().await;
+    let router = f.router();
+    for (approve, recorded) in [(true, true), (false, false)] {
+        let (status, body) = send(
+            &router,
+            post(
+                &format!("/tasks/{task}/decide"),
+                Some("bob"),
+                &json!({ "approved": approve, "reason": "checked" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["recorded"], recorded, "{body}");
+    }
+}
+
 /// A page that was cut off says so.
 ///
 /// The crate refuses silent truncation everywhere else, and a bare JSON array
@@ -4327,6 +4378,7 @@ async fn listed_task(
         excluded_actors: Vec::new(),
         created_at: time::OffsetDateTime::now_utc(),
         due_at: None,
+        escalated: false,
         withheld,
     };
     (Arc::clone(store) as Arc<dyn TaskStore>)

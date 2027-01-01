@@ -46,7 +46,11 @@ pub trait TaskStore: Send + Sync + Debug {
     /// **Eligibility is checked before availability**, and the order is part of
     /// the contract rather than an artefact of how it was written:
     ///
-    /// `NotFound` → `Excluded` → `WrongRole` → `NotPending` → `AlreadyClaimed`
+    /// `NotFound` → `Excluded` → `WrongRole` → `NotPending` → `WindowClosed` →
+    /// `AlreadyClaimed`
+    ///
+    /// [`Task::admits`] is the middle of that ladder, and a store calls it
+    /// rather than spelling it again.
     ///
     /// Told "held by Bob", a barred reviewer waits for Bob to release it and
     /// tries again — and is refused, for a reason nobody has yet mentioned. The
@@ -64,10 +68,20 @@ pub trait TaskStore: Send + Sync + Debug {
     /// the verb exists for is untouched: a task held by anybody *else* is
     /// still refused with [`ClaimError::AlreadyClaimed`].
     ///
+    /// **`now` is the caller's clock, never the store's.** It decides whether
+    /// the window is closed, and the runtime records a decision under the same
+    /// instant it claimed with.
+    ///
     /// # Errors
     ///
     /// [`ClaimError`], per the order above.
-    async fn claim(&self, id: TaskId, actor: &str, roles: &[String]) -> Result<Task, ClaimError>;
+    async fn claim(
+        &self,
+        id: TaskId,
+        actor: &str,
+        roles: &[String],
+        now: Timestamp,
+    ) -> Result<Task, ClaimError>;
 
     /// Release a claim without deciding.
     ///
@@ -114,6 +128,7 @@ pub trait TaskStore: Send + Sync + Debug {
         from: &str,
         actor: &str,
         roles: &[String],
+        now: Timestamp,
     ) -> Result<Task, ClaimError>;
 
     /// Settle a pending task, returning whether this call settled it.
@@ -149,11 +164,11 @@ pub trait TaskStore: Send + Sync + Debug {
     /// leaves a task telling the wider audience it exists while the old
     /// holder's claim still bars them from taking it.
     ///
-    /// Escalating a task that is no longer pending is a **no-op returning the
-    /// task as it stands**: the sweep that escalates races the reviewer it is
-    /// escalating past, and the decision winning that race is the outcome
-    /// everybody wanted — resurrecting a completed task into `escalated`
-    /// would un-decide it.
+    /// Escalating a task that no longer [awaits its
+    /// expiry](Task::awaits_expiry) is a **no-op returning the task as it
+    /// stands**: the sweep that escalates races the reviewer it is escalating
+    /// past. Reopening a completed task would un-decide it, and escalating
+    /// twice would take the claim from whoever the first one reached.
     ///
     /// # Errors
     ///
@@ -162,6 +177,13 @@ pub trait TaskStore: Send + Sync + Debug {
 
     /// Open work, highest priority and oldest first.
     async fn queue(&self, roles: &[String], limit: usize) -> Result<Vec<Task>, StoreError>;
+
+    /// The tasks `actor` has claimed and not decided, in queue order.
+    ///
+    /// A claim takes a task out of [`queue`](Self::queue), so this is how a
+    /// person finds their own work again — after a restart, on another
+    /// machine. An exact match on the holder: no role widens it.
+    async fn held(&self, actor: &str, limit: usize) -> Result<Vec<Task>, StoreError>;
 
     /// Everything pending on one matter.
     async fn for_case(&self, case: CaseId) -> Result<Vec<Task>, StoreError>;
@@ -174,8 +196,8 @@ pub trait TaskStore: Send + Sync + Debug {
 
     /// Tasks whose window has closed and whose expiry policy has not yet fired.
     ///
-    /// `open` and `claimed` only — **never `escalated`**, although escalated
-    /// tasks are pending and past due. This list drives the sweep that applies
+    /// Pending and **never escalated**, claimed since or not, although an
+    /// escalated task is past due. This list drives the sweep that applies
     /// each task's declared expiry policy, and escalation *is* that policy
     /// having fired: an escalated task is answered by a person or it is
     /// answered never, and no further tick has anything to do to it. Included,

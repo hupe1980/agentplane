@@ -372,6 +372,11 @@ const CLAIMS: &[(&str, &str, &str)] = &[
     ),
     (
         "TaskDelivery",
+        "NoLateApproval",
+        "a_late_approval_is_refused_before_a_sweep",
+    ),
+    (
+        "TaskDelivery",
         "WithdrawnStaysWithdrawn",
         "a_cancelled_runs_open_task_is_withdrawn",
     ),
@@ -3916,4 +3921,19 @@ fn every_model_call_the_runtime_builds_is_observed() {
         NOT_THE_ANSWER.len(),
         "a function listed as not answering builds no model call any more: {quiet:?}"
     );
+}
+
+/// The embedded store runs on a redb feature set its authors support.
+///
+/// Experimental features carry no compatibility promise, and this one holds
+/// the journal.
+#[test]
+fn the_embedded_store_uses_no_experimental_feature() {
+    let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+        .expect("Cargo.toml");
+    let line = manifest
+        .lines()
+        .find(|l| l.starts_with("redb = "))
+        .expect("the redb dependency");
+    assert!(!line.contains("experimental"), "{line}");
 }

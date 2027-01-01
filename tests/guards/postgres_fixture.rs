@@ -46,6 +46,15 @@ pub(super) async fn start_postgres() -> Option<PostgresFixture> {
             Err(error) => panic!("PostgreSQL host port unavailable: {error}"),
         }
     };
+    // Docker's port proxy accepts a connection before the server behind it does.
+    let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
+    while let Err(error) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await {
+        assert!(
+            Instant::now() < deadline,
+            "PostgreSQL does not answer on its published port: {error}"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
     Some(PostgresFixture {
         port,
         _container: container,

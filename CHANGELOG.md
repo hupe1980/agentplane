@@ -4,6 +4,31 @@ Release notes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). P
 
 `Assurance` covers changes to verification. `Known` lists shipped limitations. Entries for 0.1.0–0.9.0 were reconstructed from tags and commit history.
 
+## [0.68.0] — 2027-01-01
+
+A redb file written by 0.67.0 or earlier is refused. Stop every process on it, export it with the old release, and restore the export into a new file. A PostgreSQL store is updated when it is opened; stop the old instances first. [Upgrading](https://hupe1980.github.io/agentplane/docs/upgrading/#embedded-store)
+
+### Added
+
+- `GET /tasks` answers `held`, what the caller has claimed and not decided. `agentplane tasks --actor NAME` prints it, and a custom `TaskStore` implements `held`. The dev page shows held tasks too.
+- A `call` agent may hold a second grant when the first names it as its `preview`. The reviewer sees the dry run, and its answer is journaled with the approval.
+- `disclose_approver: true` on a grant tells the tool or peer who released the call, inside the signed provenance block under `released_by`. A call approved in advance names the standing authority too. It is off by default. In Rust, use `ToolCall::released_by`. [Who released the call](https://hupe1980.github.io/agentplane/docs/security/#who-released-the-call)
+- The decide answer carries `recorded`. It is false when the caller had already answered the task, and the first answer stands.
+
+### Changed
+
+- **BREAKING** The embedded store uses redb 5 without an experimental feature, so an application on redb 5 links one copy.
+- **BREAKING** An amendment keeps the label of every field whose value is unchanged. Only changed and added fields are the reviewer's. A rule that listed `task:agent.approve_call` for a field nobody changes must list the field's own source.
+- **BREAKING** `TaskState::Escalated` is gone. `Task::escalated` and `escalated` in task views say that the window closed, and the state is `open` or `claimed`.
+- **BREAKING** `TaskStore::claim` and `take_over` take the instant they are judged at. `Task::admits` replaces `Task::may_decide`, and `Task::awaits_expiry` replaces the method on `TaskState`. `ClaimError` gains `WindowClosed`.
+
+### Fixed
+
+- A decision after the task's deadline is refused with `409` whether or not a sweep has run. It used to be accepted until the next sweep. A rejection still counts for a task that proceeds unattended, until the sweep acts.
+- A read-only open of a redb file with another layout is refused at once instead of failing at a later read.
+- A claim on an escalated task is no longer taken away by the next sweep.
+- A reviewer who repeats a decision that is already on record gets success instead of an error once the task is settled.
+
 ## [0.67.0] — 2026-12-31
 
 ### Added

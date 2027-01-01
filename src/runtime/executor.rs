@@ -12812,7 +12812,9 @@ impl Runtime {
         may_start: bool,
     ) -> Result<Delivery, RuntimeError> {
         refuse_reserved_kind(event)?;
-        let delivery = self.deliver_buffered(event, true).await?;
+        let delivery = self
+            .deliver_buffered(event, true, now_for_admission())
+            .await?;
         #[cfg(feature = "manifest")]
         if may_start
             && let fresh @ (Delivery::Buffered | Delivery::Duplicate) = &delivery
@@ -13003,8 +13005,9 @@ impl Runtime {
     pub(crate) async fn deliver_minted(
         &self,
         event: &InboundEvent,
+        at: crate::core::Timestamp,
     ) -> Result<Delivery, RuntimeError> {
-        self.deliver_buffered(event, false).await
+        self.deliver_buffered(event, false, at).await
     }
 
     /// Store `event`, then offer it to the oldest eligible waiter.
@@ -13018,14 +13021,13 @@ impl Runtime {
         &self,
         event: &InboundEvent,
         rematch: bool,
+        now: crate::core::Timestamp,
     ) -> Result<Delivery, RuntimeError> {
         let events = self.events.as_ref().ok_or_else(|| {
             RuntimeError::PlanContract(
                 "this runtime has no event store — build it with `.events(store)`".into(),
             )
         })?;
-
-        let now = now_for_admission();
 
         // Durable first. Deduplication by event id makes a counterparty's retry
         // — and they all retry — harmless.

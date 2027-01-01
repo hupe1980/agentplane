@@ -455,6 +455,7 @@ impl Declarative {
                 // arguments about to be sent — not a description of them, and
                 // not the answer they will produce.
                 let mut approved: Option<crate::core::Reach> = None;
+                let mut released = None;
                 // Unless a person approved this call in advance: see
                 // `dispatch_granted` for why a consulted agent is never.
                 let standing = if grant.requires_approval && id.server != crate::tools::AGENT_SERVER
@@ -463,7 +464,9 @@ impl Declarative {
                 } else {
                     None
                 };
-                if grant.requires_approval && standing.is_none() {
+                if let Some(standing) = standing {
+                    released = Some(answered_in_advance(standing));
+                } else if grant.requires_approval {
                     let Some(spec) = oversight else {
                         // Unreachable through the parser, which refuses the
                         // pair. Stated rather than unwrapped: a panic here
@@ -498,6 +501,7 @@ impl Declarative {
                         );
                         continue;
                     }
+                    released = released_now(&decision);
                     // What dispatches is what the approval authorized — the
                     // reviewer's amendment when there is one. The exchange the
                     // model reads back keeps its own request verbatim (some
@@ -544,8 +548,9 @@ impl Declarative {
                 // the delegation ceiling, and is held to this grant's fields
                 // and ceiling at the sink. After the approval gate, for the
                 // same reason a consultation is.
+                let told = released.filter(|_| grant.disclose_approver);
                 if let Some(peer) = cx.peer_named(&id.server) {
-                    match cx.call_peer(&peer, &id.tool, &args).await {
+                    match cx.call_peer_released(&peer, &id.tool, &args, told).await {
                         Ok(answer) => {
                             transcript.answered(asked, &answer);
                         }
@@ -568,6 +573,7 @@ impl Declarative {
                             egress.as_deref(),
                         )
                         .and_then(|call| call.answering(&asked, declaration))
+                        .map(|call| call.released_by(told))
                         .map_err(|e| {
                             crate::core::StepError::Effect(crate::core::EffectError::Rejected(
                                 e.to_string(),
@@ -841,9 +847,9 @@ impl Declarative {
             let m = cx
                 .manifest()
                 .ok_or_else(|| SkillError::Other("a `call` agent ran without a manifest".into()))?;
-            let [grant] = m.spec.tools.as_slice() else {
+            let Some(grant) = m.called_grant() else {
                 return Err(SkillError::Other(
-                    "a `call` agent grants exactly one tool, and the parser holds it to that"
+                    "a `call` agent dispatches exactly one grant, and the parser holds it to that"
                         .into(),
                 ));
             };
@@ -1649,15 +1655,17 @@ fn bounded_evidence(preview: &str, rendered: &str) -> String {
 /// run. Dispatching the model's original while recording the reviewer's
 /// would be a declared answer nothing applies.
 ///
-/// The substitute is a different *value* with a different *author*, which is
-/// what its label says:
+/// A field the reviewer left as it was keeps its own label: approving a value
+/// is not writing it, and an approval without an amendment changes no label
+/// either. A field they changed or added is a different *value* with a
+/// different *author*, which is what its label says:
 ///
 /// * **trusted** — the decision channel is authenticated, actor-attributed,
 ///   and bound to this one call; that is the authority basis run input and
 ///   `release` already rest on, not the ambient human free text this design
 ///   keeps untrusted (the reviewer's `reason` stays out of the loop for
 ///   exactly that reason);
-/// * **provenance `task:agent.approve_call`** alone — the model's value is
+/// * **provenance `task:agent.approve_call`** alone — the replaced value is
 ///   gone, and a source-constrained field admits the substitute only where
 ///   the operator listed the decision channel;
 /// * **the original arguments' sensitivity** — the reviewer wrote the value
@@ -1665,8 +1673,7 @@ fn bounded_evidence(preview: &str, rendered: &str) -> String {
 ///
 /// Every sink gate then runs on the substitute exactly as it would on any
 /// value: the schema is checked here, menus, ceilings and field rules at
-/// dispatch. Approval still releases nothing — an *un*-amended approval
-/// changes no label at all.
+/// dispatch. Approval releases nothing.
 ///
 /// A rejection's amendment is recorded advice ("no, and here is what would
 /// pass"); it dispatches nothing.
@@ -1686,7 +1693,24 @@ fn approved_arguments(
         "task:{APPROVE_CALL_KIND}"
     )));
     label.sensitivity = original.label().sensitivity;
-    Ok(Tainted::with_label(decision.amendment.clone(), label))
+    label
+        .data_subjects
+        .clone_from(&original.label().data_subjects);
+    Ok(original.rewritten(decision.amendment.clone(), &label))
+}
+
+/// Who released a call they were shown. Nobody, when a closed window did.
+fn released_now(decision: &crate::core::Decision) -> Option<crate::core::ReleasedBy> {
+    decision
+        .decided
+        .operator()
+        .cloned()
+        .map(crate::core::ReleasedBy::of_this_call)
+}
+
+/// Who released a call by approving ones like it beforehand.
+fn answered_in_advance(standing: crate::authority::StandingApproval) -> crate::core::ReleasedBy {
+    crate::core::ReleasedBy::in_advance(standing.issued_by, standing.authority.0)
 }
 
 /// The fixed instruction a `parse` step's model receives.
@@ -2144,6 +2168,7 @@ async fn dispatch_granted(
 ) -> Result<Result<Tainted<Value>, String>, SkillError> {
     let reference = id.reference();
     let mut approved: Option<crate::core::Reach> = None;
+    let mut released = None;
     // A call somebody approved in advance opens no task. Not a consulted
     // agent's: its approval pins the revision the reviewer was shown, and a
     // rule issued beforehand showed nobody one.
@@ -2152,7 +2177,9 @@ async fn dispatch_granted(
     } else {
         None
     };
-    if grant.requires_approval && standing.is_none() {
+    if let Some(standing) = standing {
+        released = Some(answered_in_advance(standing));
+    } else if grant.requires_approval {
         let Some(spec) = oversight else {
             return Err(SkillError::Other(
                 "a tool grant requires approval but the agent declares no oversight \
@@ -2175,16 +2202,19 @@ async fn dispatch_granted(
                 decision.decided, decision.reason
             )));
         }
+        released = released_now(&decision);
         // The approval's amendment is the call.
         assembled = match approved_arguments(&decision, parameters, assembled) {
             Ok(assembled) => assembled,
             Err(detail) => return Ok(Err(format!("{step}: {detail}"))),
         };
     }
+    let told = released.filter(|_| grant.disclose_approver);
     let out = if id.server == crate::tools::AGENT_SERVER {
         consult(cx, &id.tool, assembled, approved.as_ref()).await?
     } else if let Some(peer) = cx.peer_named(&id.server) {
-        cx.call_peer(&peer, &id.tool, &assembled).await?
+        cx.call_peer_released(&peer, &id.tool, &assembled, told)
+            .await?
     } else {
         let egress = cx.tool_egress();
         cx.sink_with(&assembled, |value| {
@@ -2195,6 +2225,7 @@ async fn dispatch_granted(
                 value,
                 egress.as_deref(),
             )
+            .map(|call| call.released_by(told))
             .map_err(|e| {
                 crate::core::StepError::Effect(crate::core::EffectError::Rejected(e.to_string()))
             })

@@ -720,16 +720,20 @@ reviewer or stops applying an expiry policy plane-wide.
 |---|---|---|---|
 | `open` | ✅ | ✅ | ✅ |
 | `claimed` | — | ✅ | ✅ |
-| `escalated` | ✅ | ✅ | — |
+| `open` or `claimed`, and `escalated` | as its state | ✅ | — |
 | `completed`, `expired`, `withdrawn` | — | — | — |
 
 A claimed task leaves the queue because it is nobody else's to take, and stays
-in the backlog because it is still a decision the plane is waiting on. An
-escalated one is queued again — escalation releases the claim and widens the
+in the backlog because it is still a decision the plane is waiting on. Its holder
+finds it with `TaskStore::held`, which `GET /tasks` answers as `held`. `escalated`
+is a field and not a state, so a claim does not undo it. An escalated task is
+queued again — escalation releases the claim and widens the
 audience, which is only a remedy if somebody can then see it — and is owed
 nothing further by the sweep, because its expiry policy has already fired. The
-three predicates are `TaskState::is_queued`, `is_pending` and `awaits_expiry`;
-an implementation of `TaskStore` should call them rather than re-deciding.
+three predicates are `TaskState::is_queued`, `TaskState::is_pending` and
+`Task::awaits_expiry`, and `Task::admits` says who may act on a task at an
+instant ([deciding in time](@/docs/operations.md#deciding-in-time)). An
+implementation of `TaskStore` should call them rather than re-deciding.
 
 A task is `withdrawn` when the run waiting on it concludes closed — cancelled,
 abandoned, or finished some other way — before anybody answered it: nobody can

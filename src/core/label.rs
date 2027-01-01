@@ -1197,6 +1197,42 @@ impl Tainted<serde_json::Value> {
         })
     }
 
+    /// This value as `author` rewrote it: what the rewrite left alone keeps
+    /// its label, and everything else is the author's.
+    ///
+    /// Compared by position, so an array element that moved is a changed one.
+    /// A container with anything changed, added or removed also carries the
+    /// author's label, so a removal cannot lower it.
+    #[cfg(feature = "manifest")]
+    pub(crate) fn rewritten(self, new: serde_json::Value, author: &Label) -> Self {
+        use serde_json::Value;
+        if self.value == new {
+            return self;
+        }
+        let mut rewritten = match (&self.value, new) {
+            (Value::Object(_), Value::Object(new)) => {
+                Self::object(new.into_iter().map(|(k, v)| {
+                    let field = match self.project_field(&k) {
+                        Some(old) => old.rewritten(v, author),
+                        None => Self::with_label(v, author.clone()),
+                    };
+                    (k, field)
+                }))
+            }
+            (Value::Array(_), Value::Array(new)) => {
+                Self::array(new.into_iter().enumerate().map(|(i, v)| {
+                    match self.project_pointer(&format!("/{i}")) {
+                        Some(old) => old.rewritten(v, author),
+                        None => Self::with_label(v, author.clone()),
+                    }
+                }))
+            }
+            (_, new) => return Self::with_label(new, author.clone()),
+        };
+        rewritten.label = rewritten.label.join(author);
+        rewritten
+    }
+
     /// Apply an authorized release. The runtime owns the only call site.
     ///
     /// The release does not improve trust or sensitivity in place — it
@@ -1309,6 +1345,91 @@ mod tests {
 
     fn src(s: &str) -> SourceId {
         SourceId::new(s)
+    }
+
+    /// **A rewrite vouches for what it wrote and nothing else.**
+    #[cfg(feature = "manifest")]
+    #[test]
+    fn a_rewrite_relabels_only_what_changed() {
+        use serde_json::json;
+
+        let of = |v: serde_json::Value, s: &str| Tainted::from_source(v, src(s));
+        let old = || {
+            Tainted::object([
+                ("kept", of(json!("a"), "model")),
+                ("changed", of(json!("b"), "model")),
+                ("gone", of(json!("c"), "model")),
+                (
+                    "list",
+                    Tainted::array([of(json!(1), "one"), of(json!(2), "two")]),
+                ),
+                (
+                    "deep",
+                    Tainted::object([
+                        ("same", of(json!("x"), "model")),
+                        ("other", of(json!("y"), "model")),
+                    ]),
+                ),
+            ])
+        };
+        let mut author = Label::trusted().with_sensitivity(Sensitivity::Confidential);
+        author.provenance.insert(src("author"));
+        let sources = |value: &Tainted<serde_json::Value>, path: &str| {
+            let label = value.label_at(path).expect(path);
+            (
+                label.trust,
+                label
+                    .provenance
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let theirs = (Trust::Trusted, vec!["author".to_owned()]);
+
+        let new = old().rewritten(
+            json!({
+                "kept": "a", "changed": "B", "added": true,
+                "list": [1, 3, 4], "deep": { "same": "x", "other": "z" },
+            }),
+            &author,
+        );
+        assert_eq!(
+            sources(&new, "/kept"),
+            (Trust::Untrusted, vec!["model".to_owned()])
+        );
+        assert_eq!(
+            sources(&new, "/list/0"),
+            (Trust::Untrusted, vec!["one".to_owned()])
+        );
+        assert_eq!(
+            sources(&new, "/deep/same"),
+            (Trust::Untrusted, vec!["model".to_owned()])
+        );
+        for path in ["/changed", "/added", "/list/1", "/list/2", "/deep/other"] {
+            assert_eq!(sources(&new, path), theirs, "{path}");
+        }
+        // A container is as untrusted as what was kept in it, and names both.
+        assert_eq!(
+            sources(&new, "/deep"),
+            (
+                Trust::Untrusted,
+                vec!["author".to_owned(), "model".to_owned()]
+            )
+        );
+
+        // Nothing changed, nothing relabelled.
+        let value = old().peek().clone();
+        assert_eq!(old().rewritten(value, &author), old());
+        // Removing everything does not clear what the value was derived from.
+        let emptied = old().rewritten(json!({}), &author);
+        assert_eq!(emptied.label().sensitivity, Sensitivity::Confidential);
+        assert_eq!(sources(&emptied, ""), theirs);
+        // Another shape is another value.
+        assert_eq!(
+            sources(&old().rewritten(json!(["a"]), &author), "/0"),
+            theirs
+        );
     }
 
     /// A level has one name, and a refusal must use the one the file uses.

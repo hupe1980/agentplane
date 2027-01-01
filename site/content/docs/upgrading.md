@@ -1,6 +1,6 @@
 +++
 title = "Upgrading"
-description = "Plan a build change, verify exported records and prepare a rollback before replacing a store."
+description = "Move a redb or PostgreSQL store to a new release, verify exported records and prepare a rollback."
 weight = 24
 
 [extra]
@@ -109,6 +109,17 @@ traffic. Lift the halt when the plane is serving:
 ```sh
 agentplane halt --store "$DATABASE_URL" --tenant acme --lift --actor ops-carol
 ```
+
+## The embedded store's file format {#embedded-store}
+
+Release 0.68.0 and later refuse a redb file written by 0.67.0 or earlier with
+`StoreError::Unreadable`. Its records stay intact: export them with the release
+that wrote them and restore into a new file, as above. Stop **every** process on
+the file first, readers included. The two releases lock it in incompatible ways,
+so nothing keeps an old process and a new one apart.
+
+A PostgreSQL store is updated when the new release opens it. Stop the old
+release's instances first: they write task rows the new one does not read.
 
 ## When the format moves {#format-moves}
 

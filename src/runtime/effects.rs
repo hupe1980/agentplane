@@ -986,6 +986,7 @@ impl Effect for OpenTask {
                 assignee: None,
                 priority: self.spec.priority,
                 state: crate::core::TaskState::Open,
+                escalated: false,
                 on_expiry: self.spec.on_expiry.policy(),
                 created_at: self.at,
                 due_at: Some(self.due_at),

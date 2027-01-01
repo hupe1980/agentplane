@@ -2074,9 +2074,15 @@ chase a counterparty, or page somebody.
 **The worklist says when it was cut off.** The response is an object carrying
 `truncated`, taken by asking the store for one more than the page.
 
+**It lists what the caller holds.** `tasks` is what they could take; `held` is
+what they have claimed and not decided. A claimed task is on nobody else's list,
+so this is how its holder finds it again. At a terminal:
+`agentplane tasks --store … --actor rita`.
+
 **Each worklist item says whether *this* caller may decide it.** A reviewer
 barred by four-eyes still sees the task and is told on the item. The flag calls
-`Task::may_decide`, the same predicate the store enforces.
+`Task::admits`, the same check the store enforces: false for a barred reviewer, a
+missing role, a settled task and a closed window.
 
 **Each item carries the text a person should read, beside the value a program
 reads.** `justification` is the structured value; `rendering` is the same task
@@ -2101,6 +2107,24 @@ recorded — `412`, or exit `1` naming the `tasks --show` that re-reads it — a
 if it changes between the read and the claim, the claim taken is released.
 Naming no digest compares nothing.
 
+#### Deciding in time {#deciding-in-time}
+
+A decision counts until the second the task's deadline falls in. From then on a
+claim, a take-over and a decision answer `409` (`ClaimError::WindowClosed`, which
+names the deadline and the declared policy), **whether or not a sweep has run**.
+A stopped sweeper delays what the policy does; it never extends a window.
+
+Two cases are different:
+
+- An **escalated** task has no window left. It takes a decision whenever one comes.
+- A task that **proceeds unattended** still accepts a *rejection* until the sweep
+  acts. Refusing it as late would perform what somebody just refused.
+
+Send a decision again when its response was lost, even after the deadline. The
+person whose answer is on record gets success with `"recorded": false`: the first
+answer stands, including when the second one differs. Anybody else is told the
+task was already answered.
+
 ### No authenticator is shipped
 
 `Authenticator` is handed the whole header map, so a deployment may
@@ -2123,7 +2147,7 @@ again, or ask the holder*), and the permanent refusal is checked first. The orde
 holds both backends to it:
 
 ```
-NotFound → Excluded → WrongRole → NotPending → AlreadyClaimed
+NotFound → Excluded → WrongRole → NotPending → WindowClosed → AlreadyClaimed
 ```
 
 Every verb that can refuse follows the same classification: an id that names
@@ -2139,10 +2163,12 @@ was opened with. `deny` and `proceed` record a decision and resume the run.
 `escalate` does three things in one store transaction: the declared
 `escalate_to` roles **join** the audience (a union — the original reviewers
 remain eligible), the stale claim is cleared so the widened audience can
-actually take the row, and the state moves to `escalated`. Four-eyes survives
+actually take the row, and the task is marked `escalated`. Four-eyes survives
 it: whoever proposed the action stays barred, however wide the audience gets.
-The escalated row stays in the ordinary queue, ranked and claimable — that
+The escalated row is open again in the ordinary queue, ranked and claimable — that
 queue, filtered by the caller's roles, is where the wider audience meets it.
+`escalated` is a field beside the state and stays set when somebody claims the
+task, so a claim on it is never swept away.
 
 An escalated task does **not** reappear in the overdue scan, although it is
 still pending and past due; otherwise escalated rows would fill the scan's

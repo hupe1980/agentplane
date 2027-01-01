@@ -12,6 +12,13 @@
 (* tasks (`TaskStore::withdraw_run`). A decider is told the decision landed *)
 (* only when a waiting run can still receive it: one that lost to the       *)
 (* run's conclusion between the claim and the answer is refused.            *)
+(*                                                                          *)
+(* The task's window closes on its own clock, before any sweep. A first     *)
+(* answer after that is the expiry policy's: a person's is refused, and one *)
+(* recorded in time is still acknowledged when it is sent again.            *)
+(*                                                                          *)
+(* Not modelled: an escalated task, which has no window, and a rejection of *)
+(* a task that proceeds unattended, which counts until the sweep acts.      *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -29,12 +36,14 @@ VARIABLES
     journaled,   (* the answers the run journaled                           *)
     concluded,   (* the run's conclusion is durable                         *)
     retired,     (* its waits retired and its tasks withdrawn               *)
+    closed,      (* the task's window has ended                             *)
+    overdue,     (* history: a person's answer stored after the window      *)
     late,        (* history: an answer journaled after the conclusion       *)
     told,        (* deciders told their decision landed                     *)
     reopened     (* history: a withdrawn task was settled to another state  *)
 
 vars == <<state, holder, answer, journaled, concluded, retired, late, told,
-          reopened>>
+          reopened, closed, overdue>>
 
 TypeOK ==
     /\ state \in {"pending", "completed", "expired", "withdrawn"}
@@ -47,6 +56,7 @@ Init ==
     /\ state = "pending" /\ holder = Nobody /\ answer = Nobody
     /\ journaled = {} /\ concluded = FALSE /\ retired = FALSE
     /\ late = FALSE /\ told = {} /\ reopened = FALSE
+    /\ closed = FALSE /\ overdue = FALSE
 
 -----------------------------------------------------------------------------
 
@@ -58,12 +68,28 @@ Settle(from, to) ==
 (* A run not yet concluded journals the answer.                            *)
 Receivable == ~concluded
 
-(* A decider takes the claim on a pending task.                             *)
+(* The window ends. No sweep has to run for it to count.                    *)
+Close ==
+    /\ ~closed
+    /\ closed' = TRUE
+    /\ UNCHANGED <<state, holder, answer, journaled, concluded, retired, late,
+                   told, reopened, overdue>>
+
+(* A decider takes the claim on a pending task, inside its window or to     *)
+(* send an answer again (`Task::admits`, `recorded_answer`).                *)
 Claim(d) ==
     /\ state = "pending" /\ holder = Nobody
+    /\ ~closed \/ answer # Nobody
     /\ holder' = d
     /\ UNCHANGED <<state, answer, journaled, concluded, retired, late, told,
-                   reopened>>
+                   reopened, closed, overdue>>
+
+(* A first answer after the window is refused and the claim given back.     *)
+Refuse(d) ==
+    /\ holder = d /\ closed /\ answer = Nobody
+    /\ holder' = Nobody
+    /\ UNCHANGED <<state, answer, journaled, concluded, retired, late, told,
+                   reopened, closed, overdue>>
 
 (* The claim holder's answer is delivered and the task settled. A run whose *)
 (* conclusion is durable journals nothing: the delivery finishes it,        *)
@@ -72,6 +98,7 @@ Claim(d) ==
 (* else's is refused.                                                       *)
 Answer(d) ==
     /\ holder = d
+    /\ ~closed \/ answer # Nobody
     /\ IF answer = Nobody
        THEN /\ answer' = d
             /\ IF concluded
@@ -90,36 +117,39 @@ Answer(d) ==
             /\ told' = IF answer = d THEN told \cup {d} ELSE told
     /\ late' = (late \/ (concluded /\ journaled' # journaled))
     /\ holder' = Nobody
-    /\ UNCHANGED concluded
+    /\ overdue' = (overdue \/ (closed /\ answer' # answer))
+    /\ UNCHANGED <<concluded, closed>>
 
 (* The expiry policy answers a task nobody decided in time.                 *)
 Expire ==
-    /\ state = "pending" /\ answer = Nobody
+    /\ state = "pending" /\ answer = Nobody /\ closed
     /\ answer' = Expiry
     /\ journaled' = IF Receivable THEN journaled \cup {Expiry} ELSE journaled
     /\ Settle(state, "expired")
-    /\ UNCHANGED <<holder, concluded, retired, late, told>>
+    /\ UNCHANGED <<holder, concluded, retired, late, told, closed, overdue>>
 
 (* The run concludes — cancelled, say — and later withdraws its tasks.      *)
 Conclude ==
     /\ ~concluded
     /\ concluded' = TRUE
     /\ UNCHANGED <<state, holder, answer, journaled, retired, late, told,
-                   reopened>>
+                   reopened, closed, overdue>>
 
 Withdraw ==
     /\ concluded /\ ~retired
     /\ retired' = TRUE
     /\ state' = IF state = "pending" THEN "withdrawn" ELSE state
-    /\ UNCHANGED <<holder, answer, journaled, concluded, late, told, reopened>>
+    /\ UNCHANGED <<holder, answer, journaled, concluded, late, told, reopened,
+                   closed, overdue>>
 
 Next ==
-    \/ \E d \in Deciders : Claim(d) \/ Answer(d)
-    \/ Expire \/ Conclude \/ Withdraw
+    \/ \E d \in Deciders : Claim(d) \/ Answer(d) \/ Refuse(d)
+    \/ Close \/ Expire \/ Conclude \/ Withdraw
     \/ UNCHANGED vars
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Withdraw)
-                              /\ \A d \in Deciders : WF_vars(Answer(d))
+                              /\ \A d \in Deciders :
+                                    WF_vars(Answer(d) \/ Refuse(d))
 
 -----------------------------------------------------------------------------
 
@@ -139,8 +169,13 @@ WithdrawnStaysWithdrawn == ~reopened
 DeciderToldTheTruth ==
     \A d \in told : answer = d /\ state # "withdrawn"
 
+(* A person's answer is stored only inside the window, sweep or no sweep    *)
+(* (`decide_task_at`, `Task::admits`).                                      *)
+NoLateApproval == ~overdue
+
 Safety ==
     /\ TypeOK
+    /\ NoLateApproval
     /\ OneDecisionPerTask
     /\ NoDecisionReachesAConcludedRun
     /\ WithdrawnStaysWithdrawn

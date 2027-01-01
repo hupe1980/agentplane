@@ -1494,8 +1494,8 @@ pub struct Label {""",
         "src/store/redb.rs",
         "a_lease_from_an_earlier_open_is_lapsed",
         "a CLI killed mid-run and started again finds its own run held for the rest of a lease nobody can renew, and recovery cannot see it",
-        "            lapse_every_lease(&w)?;",
-        "            let _ = lapse_every_lease;",
+        """        lapse_every_lease(&w)?;""",
+        """        let _ = lapse_every_lease;""",
     ),
     "APromptBreakpointNeverReachesAnthropic": (
         "src/model/anthropic.rs",
@@ -2411,10 +2411,10 @@ pub struct Label {""",
         "a grant naming a registered peer is dispatched as a tool call, which "
         "extends no chain, counts against no delegation ceiling, and reaches "
         "a router that knows no such server",
-        "                if let Some(peer) = cx.peer_named(&id.server) {\n"
-        "                    match cx.call_peer(&peer, &id.tool, &args).await {",
-        "                if let Some(peer) = cx.peer_named(&id.server).filter(|_| false) {\n"
-        "                    match cx.call_peer(&peer, &id.tool, &args).await {",
+        """                if let Some(peer) = cx.peer_named(&id.server) {
+                    match cx""",
+        """                if let Some(peer) = cx.peer_named(&id.server).filter(|_| false) {
+                    match cx""",
     ),
     "AGovernedSkillCallsAnyPeer": (
         "src/runtime/ctx.rs",
@@ -3162,8 +3162,8 @@ pub struct Label {""",
         "src/api/mod.rs",
         "a_truncated_worklist_says_it_was_truncated",
         "a worklist page that was cut off reports itself as the whole queue",
-        "    let truncated = queued.len() > api.limit;",
-        "    let truncated = false;",
+        """    let truncated = queued.len() > api.limit || held.len() > api.limit;""",
+        """    let truncated = false;""",
     ),
     "WorklistIgnoresCallerRoles": (
         "src/api/mod.rs",
@@ -3176,8 +3176,10 @@ pub struct Label {""",
         "src/api/mod.rs",
         "the_worklist_says_which_items_this_caller_may_decide",
         "every worklist item claims this caller may decide it",
-        "            decidable_by_you: task.may_decide(&caller.actor, &caller.roles),",
-        "            decidable_by_you: true,",
+        """            decidable_by_you: task
+                .admits(&caller.actor, &caller.roles, now_for_account())
+                .is_ok(),""",
+        """            decidable_by_you: true,""",
     ),
     "AMistypedRunReadsAsAConflict": (
         "src/api/mod.rs",
@@ -3220,14 +3222,18 @@ pub struct Label {""",
         "denial, so a task id that names nothing reads as 'you are not "
         "allowed' — the permanent answer for the transient mistake — and no "
         "surface downstream can tell a typo from a four-eyes exclusion",
-        """        let claimed = tasks.claim(id, by.actor(), roles).await?;""",
-        """        let claimed = tasks.claim(id, by.actor(), roles).await.map_err(|e| {
-            RuntimeError::PolicyDenied(crate::core::PolicyError::Denied {
-                principal: by.actor().to_owned(),
-                action: "task/decide".into(),
-                resource: format!("{id}: {e}"),
-            })
-        })?;""",
+        """            Err(refused) => return Err(refused.into()),
+        };
+        let give_back""",
+        """            Err(refused) => {
+                return Err(RuntimeError::PolicyDenied(crate::core::PolicyError::Denied {
+                    principal: by.actor().to_owned(),
+                    action: "task/decide".into(),
+                    resource: format!("{id}: {refused}"),
+                }));
+            }
+        };
+        let give_back""",
     ),
     "AnApprovalOfAnEditedTaskAuthorizes": (
         "src/runtime/ctx.rs",
@@ -4510,10 +4516,8 @@ pub struct Label {""",
         "the take-over ignores which holder the caller named, so a decision "
         "made from a stale queue view displaces whoever holds the task now — "
         "and an unheld task is 'taken over' where the honest verb is claim",
-        """                        } else if task.assignee.as_deref() != Some(from.as_str()) {""",
-        """                        } else if task.assignee.is_none()
-                            && task.assignee.as_deref() != Some(from.as_str())
-                        {""",
+        """            if task.assignee.as_deref() != Some(from.as_str()) {""",
+        """            if task.assignee.is_none() && task.assignee.as_deref() != Some(from.as_str()) {""",
     ),
     "ATakeOverThinsTheLadder": (
         "src/store/redb_tasks.rs",
@@ -4521,16 +4525,10 @@ pub struct Label {""",
         "a take-over skips the eligibility ladder, so the four-eyes exclusion "
         "thins the moment a reviewer leaves — the proposer acquires the "
         "decision on their own action by displacing its reviewer",
-        """                        // A take-over is a claim: the ladder does not thin
-                        // because the previous reviewer left.
-                        if let Err(refused) = eligible(&task, id, &actor, &roles) {
-                            Err(refused)
-                        } else if task.assignee.as_deref() != Some(from.as_str()) {""",
-        """                        // A take-over is a claim: the ladder does not thin
-                        // because the previous reviewer left.
-                        if let Err(refused) = eligible(&task, id, &actor, &roles).or(Ok::<(), ClaimError>(())) {
-                            Err(refused)
-                        } else if task.assignee.as_deref() != Some(from.as_str()) {""",
+        """            // previous reviewer left.
+            if let Err(refused) = task.admits(&actor, &roles, now) {""",
+        """            // previous reviewer left.
+            if let Err(refused) = task.admits(&actor, &roles, now).or(Ok::<(), ClaimError>(())) {""",
     ),
     "AHostGrantSkipsIdnaCanonicalisation": (
         "src/netguard/mod.rs",
@@ -7958,8 +7956,8 @@ pub struct Label {""",
         "a_cancelled_runs_open_task_is_withdrawn",
         "a cancelled run's awaited task stays open, offered for a decision no "
         "answer can reach and counted in the backlog",
-        "                    && settle(&w, &tenant, &key, &task, TaskState::Withdrawn)?",
-        "                    && false",
+        """                    && settle(&w, &tenant, &task, TaskState::Withdrawn)?""",
+        """                    && false""",
     ),
     "AnAnsweredTaskIsWithdrawn": (
         "src/runtime/executor.rs",
@@ -7994,8 +7992,10 @@ pub struct Label {""",
         "a decision the run never consumed is reported delivered and recorded "
         "as completed, so the worklist names a decider whose approval nothing "
         "acted on",
-        "        if matches!(delivery, crate::core::Delivery::Duplicate) {",
-        "        if false {",
+        """        if matches!(delivery, crate::core::Delivery::Duplicate)
+            && let Some""",
+        """        if false
+            && let Some""",
     ),
     "ASweepClaimsAnotherTenantsTimer": (
         "src/store/redb_timers.rs",
@@ -8611,8 +8611,8 @@ pub struct Label {""",
         "a decider resubmitting their own answer after its settlement was "
         "lost is refused as already answered, so the task their answer "
         "decided stays pending with no door left to settle it",
-        "            if own {",
-        "            if false && own {",
+        """        if matches!(&minter, crate::case::Minter::Operator(first) if first.actor() == by.actor()) {""",
+        """        if matches!(&minter, crate::case::Minter::Operator(first) if false && first.actor() == by.actor()) {""",
     ),
     "AWarnedObligationKeepsItsWarningKey": (
         "src/store/redb_cases.rs",
@@ -8930,20 +8930,20 @@ pub struct Label {""",
         "a tool grant asking for a human is dispatched without asking, so the "
         "mutation happens and the only review left is of the answer — which "
         "arrives after the money moved",
-        """                if grant.requires_approval && standing.is_none() {""",
-        """                if false && grant.requires_approval && standing.is_none() {""",
+        """                    released = Some(answered_in_advance(standing));
+                } else if grant.requires_approval {""",
+        """                    released = Some(answered_in_advance(standing));
+                } else if false && grant.requires_approval {""",
     ),
     "APlannedCallSkipsItsApproval": (
         "src/runtime/declarative.rs",
         "a_planned_step_waits_for_its_approval",
         "a planned step whose grant asks for a human dispatches without asking "
         "— the plan was reviewed by nobody and the call by nobody either",
-        """        None
-    };
-    if grant.requires_approval && standing.is_none() {""",
-        """        None
-    };
-    if false && grant.requires_approval && standing.is_none() {""",
+        """        released = Some(answered_in_advance(standing));
+    } else if grant.requires_approval {""",
+        """        released = Some(answered_in_advance(standing));
+    } else if false && grant.requires_approval {""",
     ),
     "TheAuditIsSilentAboutReleases": (
         "src/audit.rs",
@@ -10543,15 +10543,23 @@ pub struct Label {""",
         "src/store/redb_tasks.rs",
         "redb_satisfies_the_case_layer_contracts",
         "a barred reviewer is told the task is held rather than that it is not theirs",
-        "    if task.excluded_actors.iter().any(|a| a == actor) {",
-        "    if task.assignee.is_none() && task.excluded_actors.iter().any(|a| a == actor) {",
+        """            if let Err(refused) = task.admits(&actor, &roles, now) {
+                return Ok(Err(refused));
+            }
+            if let Some(holder) = task.assignee.as_ref().filter(|h| *h != &actor) {""",
+        """            if task.assignee.is_none()
+                && let Err(refused) = task.admits(&actor, &roles, now)
+            {
+                return Ok(Err(refused));
+            }
+            if let Some(holder) = task.assignee.as_ref().filter(|h| *h != &actor) {""",
     ),
     "AnyoneCanReleaseAClaim": (
         "src/store/redb_tasks.rs",
         "redb_satisfies_the_case_layer_contracts",
         "a claim can be released by somebody who does not hold it",
-        "                    t.state == TaskState::Claimed && t.assignee.as_deref() == Some(actor.as_str())",
-        "                    t.state == TaskState::Claimed",
+        """                t.state == TaskState::Claimed && t.assignee.as_deref() == Some(actor.as_str())""",
+        """                t.state == TaskState::Claimed""",
     ),
     "SuspensionScansHistory": (
         "src/runtime/executor.rs",
@@ -12738,15 +12746,16 @@ pub struct Label {""",
         "redb_satisfies_the_case_layer_contracts",
         "a claimed task is offered to the queue again, so two reviewers are "
         "shown one decision and the second finds it already held",
-        """    pub const fn is_queued(self) -> bool {
-        match self {
-            Self::Open | Self::Escalated => true,
+        """            Self::Open => true,
             Self::Claimed | Self::Completed | Self::Expired | Self::Withdrawn => false,
         }
-    }""",
-        """    pub const fn is_queued(self) -> bool {
-        self.is_pending()
-    }""",
+    }
+}""",
+        """            Self::Open | Self::Claimed => true,
+            Self::Completed | Self::Expired | Self::Withdrawn => false,
+        }
+    }
+}""",
     ),
     "AnUnreadableObligationLeavesTheIndex": (
         "src/store/redb_cases.rs",
@@ -12789,15 +12798,8 @@ pub struct Label {""",
         "has already fired; they accumulate at the head of the bounded "
         "oldest-first batch until it holds nothing else, and the deny/proceed "
         "policies of every task behind them silently stop firing",
-        """    pub const fn awaits_expiry(self) -> bool {
-        match self {
-            Self::Open | Self::Claimed => true,
-            Self::Completed | Self::Expired | Self::Escalated | Self::Withdrawn => false,
-        }
-    }""",
-        """    pub const fn awaits_expiry(self) -> bool {
-        self.is_pending()
-    }""",
+        """        self.state.is_pending() && !self.escalated""",
+        """        self.state.is_pending()""",
     ),
     "PostgresKeepsEscalatedTasksOverdue": (
         "src/store/postgres_cases.rs",
@@ -12805,17 +12807,17 @@ pub struct Label {""",
         "the shared-store overdue scan keeps returning escalated tasks — the "
         "same starvation as the embedded store's, on the backend the redb "
         "mutation cannot reach",
-        """                    &task_states(TaskState::awaits_expiry),""",
-        """                    &task_states(TaskState::is_pending),""",
+        """                        AND NOT escalated AND due_at IS NOT NULL AND due_at <= $1""",
+        """                        AND due_at IS NOT NULL AND due_at <= $1""",
     ),
     "EscalationKeepsTheStaleReservation": (
         "src/core/task.rs",
         "redb_satisfies_the_case_layer_contracts",
         "escalation leaves the task assigned to whoever sat on it, so the "
         "widened audience is shown a row only the absent holder can claim",
-        """        self.state = TaskState::Escalated;
+        """        self.state = TaskState::Open;
         self.assignee = None;""",
-        """        self.state = TaskState::Escalated;""",
+        """        self.state = TaskState::Open;""",
     ),
     "EscalationWidensNobody": (
         "src/core/task.rs",
@@ -12830,6 +12832,120 @@ pub struct Label {""",
             }
         }""",
         """        let _ = &self.escalate_to;""",
+    ),
+    "AClosedWindowStillTakesAClaim": (
+        "src/core/task.rs",
+        "redb_satisfies_the_case_layer_contracts",
+        "a claim is admitted after the window, so the deadline holds only when a sweeper happens to run",
+        """        if self.on_expiry != OnExpiry::Proceed {""",
+        """        if false {""",
+    ),
+    "TheWindowEndsASecondLate": (
+        "src/core/task.rs",
+        "redb_satisfies_the_case_layer_contracts",
+        "a claim is admitted in the second the sweep already selects the task in, so an approval races the policy for silence",
+        """                .is_some_and(|due| due.unix_timestamp() <= now.unix_timestamp())""",
+        """                .is_some_and(|due| due.unix_timestamp() < now.unix_timestamp())""",
+    ),
+    "ALateApprovalOfAProceedingTaskCounts": (
+        "src/runtime/sweeper.rs",
+        "a_late_approval_is_refused_before_a_sweep",
+        "a task that proceeds unattended records a late approval as a person having approved it in time",
+        """            && let Err(refused) = claimed.in_window(now)""",
+        """            && let Err(refused) = claimed.in_window(now).or(Ok::<(), crate::core::ClaimError>(()))""",
+    ),
+    "ALateRefusalIsTurnedAway": (
+        "src/core/task.rs",
+        "a_late_rejection_stops_an_unattended_proceed",
+        "a person refuses an action before the unattended policy performed it, is told they are late, and the plane performs it",
+        """        if self.on_expiry != OnExpiry::Proceed {""",
+        """        if true {""",
+    ),
+    "ATimelyAnswerIsForgottenAfterTheWindow": (
+        "src/runtime/sweeper.rs",
+        "a_timely_answer_is_recovered_after_the_deadline",
+        "a reviewer whose response was lost retries after the deadline and is told they are late, over an approval the run acted on",
+        """                return self
+                    .recorded_answer(id, by)
+                    .await?
+                    .ok_or_else(|| refused.into());""",
+        """                return Err(refused.into());""",
+    ),
+    "AHoldersClaimIsOnNoIndex": (
+        "src/store/redb_tasks.rs",
+        "redb_satisfies_the_case_layer_contracts",
+        "a claimed task is on no list its holder can read, so a closed tab loses the work",
+        """            .filter(|_| t.state == TaskState::Claimed)?;""",
+        """            .filter(|_| false)?;""",
+    ),
+    "TheWorklistHidesWhatYouHold": (
+        "src/api/mod.rs",
+        "the_worklist_lists_what_the_caller_holds",
+        "the worklist answers with an empty held list, so a claimed task is reachable only by an id nobody kept",
+        """        held: shown(held),""",
+        """        held: shown(held.into_iter().take(0).collect()),""",
+    ),
+    "ARepeatedDecisionClaimsToBeRecorded": (
+        "src/api/mod.rs",
+        "a_repeated_decision_says_the_first_stands",
+        "a second, different decision answers as recorded while the first one stands",
+        """        recorded: delivery != crate::core::Delivery::Duplicate,""",
+        """        recorded: delivery != crate::core::Delivery::Duplicate || true,""",
+    ),
+    "AReaderSkipsTheLayoutCheck": (
+        "src/store/redb.rs",
+        "a_journal_of_the_previous_layout_is_refused_and_left_alone",
+        "a journal of another layout opens read-only and fails later, at whichever read meets the table that changed",
+        """        open_every_table(&db.begin_read().map_err(|e| be(&e))?)?;""",
+        """        let _ = &db;""",
+    ),
+    "AnAmendmentRelabelsWhatItKept": (
+        "src/core/label.rs",
+        "an_amendment_keeps_the_source_of_what_it_did_not_change",
+        "correcting one field makes the reviewer the source of all of them, so a field rule cannot tell a kept value from a rewritten one",
+        """        if self.value == new {
+            return self;
+        }""",
+        """        if false {
+            return self;
+        }""",
+    ),
+    "ARewrittenContainerLosesItsAuthor": (
+        "src/core/label.rs",
+        "a_rewrite_relabels_only_what_changed",
+        "emptying a confidential object yields a public one, so a removal declassifies what it was derived from",
+        """        rewritten.label = rewritten.label.join(author);""",
+        """        let _ = &mut rewritten;""",
+    ),
+    "AReleaserIsToldWithoutAsking": (
+        "src/runtime/declarative.rs",
+        "a_disclosing_grant_tells_the_tool_who_released_the_call",
+        "every approved call sends its approver's name off the plane, where no erasure reaches it",
+        """    let told = released.filter(|_| grant.disclose_approver);
+    let out""",
+        """    let told = released;
+    let out""",
+    ),
+    "TheReleaserIsUnsigned": (
+        "src/core/provenance.rs",
+        "the_releaser_is_covered_by_the_signature",
+        "the approver travels beside the signature instead of under it, so any hop can name somebody else",
+        """            claim["released_by"] = json!(approval);""",
+        """            let _ = (&mut claim, approval);""",
+    ),
+    "AStandingApprovalReadsAsAReview": (
+        "src/runtime/declarative.rs",
+        "a_call_approved_in_advance_names_the_rule_beside_the_person",
+        "a callee is told a person released this call when they approved a rule it matched",
+        """    crate::core::ReleasedBy::in_advance(standing.issued_by, standing.authority.0)""",
+        """    crate::core::ReleasedBy::of_this_call(standing.issued_by)""",
+    ),
+    "ACallTakesAnyTwoGrants": (
+        "src/manifest/mod.rs",
+        "a_call_with_two_grants_needs_one_to_preview_the_other",
+        "a `call` with two unrelated grants parses and dispatches the first, a choice nobody made",
+        """            [a, b] if previews(a, b) => Some(a),""",
+        """            [a, _] => Some(a),""",
     ),
     "AnEscalationNamingNobodyIsAccepted": (
         "src/runtime/ctx.rs",

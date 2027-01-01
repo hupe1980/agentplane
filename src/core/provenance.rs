@@ -42,7 +42,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::core::{CaseId, Digest, EffectKey, KeySignature, RunId, Signer, Verifier, canon};
+use crate::core::{
+    CaseId, Digest, EffectKey, KeySignature, Operator, RunId, Signer, Verifier, canon,
+};
 
 /// The `_meta` key prefix this crate writes under.
 ///
@@ -68,6 +70,39 @@ use crate::core::{CaseId, Digest, EffectKey, KeySignature, RunId, Signer, Verifi
 /// space MCP reserves (`modelcontextprotocol` or `mcp`).
 pub const NS: &str = "io.github.hupe1980.agentplane/";
 
+/// The person whose approval released a call, as its callee is told.
+///
+/// Only a person: a call released because its window closed has none, and its
+/// block carries no approval. A name leaves the plane with the call, where no
+/// erasure here reaches it, so a grant has to ask for this
+/// (`disclose_approver`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleasedBy {
+    pub by: Operator,
+    /// The standing authority the call was drawn on, when the person approved
+    /// calls like it in advance rather than seeing this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing: Option<String>,
+}
+
+impl ReleasedBy {
+    /// `by` saw this call and approved it.
+    #[must_use]
+    pub const fn of_this_call(by: Operator) -> Self {
+        Self { by, standing: None }
+    }
+
+    /// `by` approved calls like this one in advance, under `authority`.
+    #[must_use]
+    pub fn in_advance(by: Operator, authority: impl Into<String>) -> Self {
+        Self {
+            by,
+            standing: Some(authority.into()),
+        }
+    }
+}
+
 /// Who is calling, on whose behalf, for which piece of work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Provenance {
@@ -91,6 +126,9 @@ pub struct Provenance {
     pub dispatch: Option<EffectKey>,
     /// The agent, as the deployment names it.
     pub agent: String,
+    /// Whose approval released the call, when its grant discloses that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released_by: Option<ReleasedBy>,
     /// The signature over [`payload`](Self::payload), if the plane has a signer.
     ///
     /// `None` is honest rather than convenient: a plane with no workload
@@ -110,8 +148,16 @@ impl Provenance {
             effect,
             dispatch: None,
             agent: agent.into(),
+            released_by: None,
             signature: None,
         }
+    }
+
+    /// Name the approval that released this call.
+    #[must_use]
+    pub fn released_by(mut self, approval: Option<ReleasedBy>) -> Self {
+        self.released_by = approval;
+        self
     }
 
     /// Name the logical dispatch this call belongs to.
@@ -150,7 +196,7 @@ impl Provenance {
     /// `target` and `arguments` are what bind the signature to *this call*.
     #[must_use]
     pub fn payload(&self, target: &str, arguments: &Value) -> Digest {
-        let claim = json!({
+        let mut claim = json!({
             "run": self.run.to_string(),
             "case": self.case.map(|c| c.to_string()),
             "effect": self.effect.to_string(),
@@ -161,6 +207,11 @@ impl Provenance {
             // data into anything that logs the signature's input.
             "arguments": Digest::of(canon::value_bytes(arguments).as_slice()).to_string(),
         });
+        // Added only when there is one, so dropping it from a block on the
+        // way breaks the signature and a block without one reads as such.
+        if let Some(approval) = &self.released_by {
+            claim["released_by"] = json!(approval);
+        }
         Digest::of(canon::value_bytes(&claim).as_slice())
     }
 
@@ -214,6 +265,9 @@ impl Provenance {
         }
         m.insert(format!("{NS}effect_key"), json!(self.effect.to_string()));
         m.insert(format!("{NS}agent"), json!(self.agent));
+        if let Some(approval) = &self.released_by {
+            m.insert(format!("{NS}released_by"), json!(approval));
+        }
         if let Some(a) = &self.signature {
             m.insert(
                 format!("{NS}signature"),
@@ -248,6 +302,10 @@ impl Provenance {
                 EffectKey::from_hex(raw.strip_prefix("ek:").unwrap_or(&raw)).ok()?
             },
             agent: s("agent")?,
+            released_by: match meta.get(&format!("{NS}released_by")) {
+                Some(v) => Some(serde_json::from_value(v.clone()).ok()?),
+                None => None,
+            },
             signature: meta
                 .get(&format!("{NS}signature"))
                 .and_then(|v| serde_json::from_value(v.clone()).ok()),
@@ -368,6 +426,38 @@ mod tests {
         let back = Provenance::from_meta(&meta).expect("round trip");
         assert_eq!(back, p);
         assert!(back.verify(&Stub, "t", &args), "and it still verifies");
+    }
+
+    /// Who released the call is a signed claim: dropping it, changing it or
+    /// adding one in transit breaks the signature.
+    #[test]
+    fn the_releaser_is_covered_by_the_signature() {
+        let args = json!({});
+        let key = "io.github.hupe1980.agentplane/released_by";
+        let dana = ReleasedBy::of_this_call(Operator::asserted("dana").expect("operator"));
+        let p = block().released_by(Some(dana)).seal(&Stub, "t", &args);
+        let meta = p.to_meta();
+        let back = Provenance::from_meta(&meta).expect("round trip");
+        assert_eq!(back, p);
+        assert!(back.verify(&Stub, "t", &args));
+
+        let mut dropped = meta.clone();
+        dropped.remove(key);
+        let mut renamed = meta.clone();
+        renamed[key]["by"]["actor"] = json!("mallory");
+        let mut added = block().seal(&Stub, "t", &args).to_meta();
+        added.insert(key.to_owned(), meta[key].clone());
+        for (what, meta) in [("dropped", dropped), ("renamed", renamed), ("added", added)] {
+            let back = Provenance::from_meta(&meta).expect("still parses");
+            assert!(!back.verify(&Stub, "t", &args), "{what}, and it verified");
+        }
+
+        let mut malformed = meta;
+        malformed.insert(key.to_owned(), json!("dana"));
+        assert!(
+            Provenance::from_meta(&malformed).is_none(),
+            "an approver nobody can read was dropped in silence"
+        );
     }
 
     /// `_meta` is shared, so the keys have to be namespaced.

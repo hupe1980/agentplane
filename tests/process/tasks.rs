@@ -586,13 +586,23 @@ async fn a_task_is_claimed_by_exactly_one_reviewer() {
         .unwrap();
     let task = f.store.queue(&officer(), 10).await.unwrap().pop().unwrap();
 
-    f.store.claim(task.id, "alice", &officer()).await.unwrap();
-    let err = f.store.claim(task.id, "bob", &officer()).await.unwrap_err();
+    f.store
+        .claim(task.id, "alice", &officer(), Timestamp::now_utc())
+        .await
+        .unwrap();
+    let err = f
+        .store
+        .claim(task.id, "bob", &officer(), Timestamp::now_utc())
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("alice"), "got: {err}");
 
     // Releasing puts it back on the queue.
     f.store.release(task.id, "alice").await.unwrap();
-    f.store.claim(task.id, "bob", &officer()).await.unwrap();
+    f.store
+        .claim(task.id, "bob", &officer(), Timestamp::now_utc())
+        .await
+        .unwrap();
 }
 
 /// The queue only shows work the claim would actually permit.
@@ -782,8 +792,12 @@ async fn an_escalating_task_is_escalated_once() {
     assert_eq!(second.tasks_escalated, 0, "escalating twice is a no-op");
 
     let task = f.store.queue(&officer(), 10).await.unwrap().pop().unwrap();
-    assert_eq!(task.state, TaskState::Escalated);
-    assert!(task.state.is_pending(), "escalation keeps it actionable");
+    assert!(task.escalated, "the row says its window closed");
+    assert_eq!(
+        task.state,
+        TaskState::Open,
+        "escalation keeps it actionable"
+    );
     assert_eq!(task.assignee, None, "the stale reservation is cleared");
     assert!(
         task.candidate_roles
@@ -2987,8 +3001,9 @@ impl TaskStore for Tampered {
         id: TaskId,
         actor: &str,
         roles: &[String],
+        now: Timestamp,
     ) -> Result<agentplane::core::Task, agentplane::core::ClaimError> {
-        self.0.claim(id, actor, roles).await
+        self.0.claim(id, actor, roles, now).await
     }
     async fn release(&self, id: TaskId, actor: &str) -> Result<(), agentplane::core::ClaimError> {
         self.0.release(id, actor).await
@@ -2999,8 +3014,9 @@ impl TaskStore for Tampered {
         from: &str,
         actor: &str,
         roles: &[String],
+        now: Timestamp,
     ) -> Result<agentplane::core::Task, agentplane::core::ClaimError> {
-        self.0.take_over(id, from, actor, roles).await
+        self.0.take_over(id, from, actor, roles, now).await
     }
     async fn set_state(
         &self,
@@ -3021,6 +3037,13 @@ impl TaskStore for Tampered {
         id: TaskId,
     ) -> Result<agentplane::core::Task, agentplane::core::StoreError> {
         self.0.escalate(id).await
+    }
+    async fn held(
+        &self,
+        actor: &str,
+        limit: usize,
+    ) -> Result<Vec<agentplane::core::Task>, agentplane::core::StoreError> {
+        self.0.held(actor, limit).await
     }
     async fn queue(
         &self,
@@ -3195,7 +3218,10 @@ async fn a_row_changed_under_the_claim_is_refused_and_released() {
 
     for held in [false, true] {
         if held {
-            store.claim(task.id, "alice", &officer()).await.unwrap();
+            store
+                .claim(task.id, "alice", &officer(), Timestamp::now_utc())
+                .await
+                .unwrap();
         }
         let refused = rt
             .decide_task_at(
@@ -3388,8 +3414,9 @@ impl TaskStore for Interrupted {
         id: TaskId,
         actor: &str,
         roles: &[String],
+        now: Timestamp,
     ) -> Result<agentplane::core::Task, agentplane::core::ClaimError> {
-        self.0.claim(id, actor, roles).await
+        self.0.claim(id, actor, roles, now).await
     }
     async fn release(&self, id: TaskId, actor: &str) -> Result<(), agentplane::core::ClaimError> {
         self.0.release(id, actor).await
@@ -3400,8 +3427,9 @@ impl TaskStore for Interrupted {
         from: &str,
         actor: &str,
         roles: &[String],
+        now: Timestamp,
     ) -> Result<agentplane::core::Task, agentplane::core::ClaimError> {
-        self.0.take_over(id, from, actor, roles).await
+        self.0.take_over(id, from, actor, roles, now).await
     }
     async fn set_state(
         &self,
@@ -3426,6 +3454,13 @@ impl TaskStore for Interrupted {
         id: TaskId,
     ) -> Result<agentplane::core::Task, agentplane::core::StoreError> {
         self.0.escalate(id).await
+    }
+    async fn held(
+        &self,
+        actor: &str,
+        limit: usize,
+    ) -> Result<Vec<agentplane::core::Task>, agentplane::core::StoreError> {
+        self.0.held(actor, limit).await
     }
     async fn queue(
         &self,
@@ -3476,10 +3511,11 @@ impl TaskStore for WithdrawnAfterClaim {
         id: TaskId,
         actor: &str,
         roles: &[String],
+        now: Timestamp,
     ) -> Result<agentplane::core::Task, agentplane::core::ClaimError> {
         // The decider's claim lands; then the run concludes, withdrawing the
         // task and retiring its waits, before the answer is delivered.
-        let claimed = self.0.claim(id, actor, roles).await?;
+        let claimed = self.0.claim(id, actor, roles, now).await?;
         self.0
             .withdraw_run(claimed.run, &[id])
             .await
@@ -3498,8 +3534,9 @@ impl TaskStore for WithdrawnAfterClaim {
         from: &str,
         actor: &str,
         roles: &[String],
+        now: Timestamp,
     ) -> Result<agentplane::core::Task, agentplane::core::ClaimError> {
-        self.0.take_over(id, from, actor, roles).await
+        self.0.take_over(id, from, actor, roles, now).await
     }
     async fn set_state(
         &self,
@@ -3520,6 +3557,13 @@ impl TaskStore for WithdrawnAfterClaim {
         id: TaskId,
     ) -> Result<agentplane::core::Task, agentplane::core::StoreError> {
         self.0.escalate(id).await
+    }
+    async fn held(
+        &self,
+        actor: &str,
+        limit: usize,
+    ) -> Result<Vec<agentplane::core::Task>, agentplane::core::StoreError> {
+        self.0.held(actor, limit).await
     }
     async fn queue(
         &self,
@@ -4124,4 +4168,191 @@ async fn a_resumed_skill_is_told_which_points_it_already_reached() {
         take().iter().all(|(_, replaying)| *replaying),
         "a strict replay reached nothing new"
     );
+}
+
+// ── The window ──────────────────────────────────────────────────────────────
+
+/// Every window ends this many seconds after it is asked for.
+#[derive(Debug)]
+struct EndsIn(u64);
+
+impl agentplane::core::Calendar for EndsIn {
+    fn resolve(
+        &self,
+        from: Timestamp,
+        _: &DeadlineSpec,
+    ) -> Result<Timestamp, agentplane::core::CalendarError> {
+        Ok(from + std::time::Duration::from_secs(self.0))
+    }
+    fn digest(&self) -> agentplane::core::Digest {
+        agentplane::core::Digest::of(b"ends-in")
+    }
+}
+
+/// A run waiting on a task whose window ends `seconds` from now.
+async fn closing_in(seconds: u64, on_expiry: Expiry) -> (Fixture, agentplane::core::Task) {
+    let store = Arc::new(RedbStore::open_in_memory().unwrap());
+    let rt = Runtime::builder_on(store.clone())
+        .calendar(Arc::new(EndsIn(seconds)))
+        .skill(ProposesRefund::new(on_expiry))
+        .build();
+    let out = rt
+        .start("demo.refund", Tainted::trusted(json!({})))
+        .terms(RunTerms::default().correlated("dispute", &[key("INV-WINDOW")]))
+        .run()
+        .await
+        .unwrap();
+    assert!(out.status.is_suspended(), "got {:?}", out.status);
+    let task = store.queue(&officer(), 10).await.unwrap().remove(0);
+    (Fixture { store, rt }, task)
+}
+
+/// Until the task's window has ended by this process's clock.
+async fn window_ends(task: &agentplane::core::Task) {
+    while !task.window_closed(Timestamp::now_utc()) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// What the run concluded, read by replaying its record; `None` while it waits.
+async fn approved(f: &Fixture, run: agentplane::core::RunId) -> Option<Value> {
+    f.rt.replay(run, agentplane::runtime::Mode::Strict)
+        .await
+        .expect("strict replay")
+        .output
+        .map(|out| out.peek()["approved"].clone())
+}
+
+/// **An approval after the deadline is refused, sweep or no sweep.**
+///
+/// The window is the plane's promise about when a decision can still count.
+/// A plane that enforces it only when its sweeper runs lets a stopped sweeper
+/// extend every window.
+#[tokio::test]
+async fn a_late_approval_is_refused_before_a_sweep() {
+    for on_expiry in [
+        Expiry::Deny,
+        Expiry::ProceedUnattended,
+        Expiry::escalate_to(["senior-compliance"]),
+    ] {
+        let (f, task) = closing_in(1, on_expiry.clone()).await;
+        window_ends(&task).await;
+
+        let late = Decision::approve(by("alice"), "confirmed");
+        match f.rt.decide_task(task.id, &late, &officer()).await {
+            Err(agentplane::core::RuntimeError::TaskClaim(
+                agentplane::core::ClaimError::WindowClosed {
+                    task: refused, due, ..
+                },
+            )) => {
+                assert_eq!(refused, task.id);
+                assert_eq!(Some(due), task.due_at);
+            }
+            other => panic!("{on_expiry:?}: a late approval was answered {other:?}"),
+        }
+        let after = f.store.task(task.id).await.unwrap().unwrap();
+        assert_eq!(after.state, TaskState::Open, "{on_expiry:?}");
+        assert_eq!(
+            after.assignee, None,
+            "{on_expiry:?}: a refusal keeps no claim"
+        );
+        assert!(
+            approved(&f, task.run).await.is_none(),
+            "{on_expiry:?}: the run went on with a refused approval"
+        );
+    }
+}
+
+/// **A person's refusal is never what makes an unattended plan proceed.**
+///
+/// The policy is to go ahead when nobody says no. Somebody said no before it
+/// did, so turning the refusal away as late would perform what they refused.
+#[tokio::test]
+async fn a_late_rejection_stops_an_unattended_proceed() {
+    let (f, task) = closing_in(1, Expiry::ProceedUnattended).await;
+    window_ends(&task).await;
+
+    f.rt.decide_task(
+        task.id,
+        &Decision::reject(by("alice"), "the meter was replaced"),
+        &officer(),
+    )
+    .await
+    .expect("a refusal counts until the policy has acted");
+    assert_eq!(approved(&f, task.run).await, Some(json!(false)));
+
+    let report =
+        f.rt.sweep(Timestamp::now_utc(), std::time::Duration::from_hours(8760))
+            .await
+            .unwrap();
+    assert_eq!(report.tasks_expired, 0, "the policy answered over a person");
+}
+
+/// **A decision given in time stays given.**
+///
+/// The response was lost and the reviewer sends it again after the deadline.
+/// It is on record, so it is acknowledged rather than refused as late; nobody
+/// else's is, and the run's history is the same on replay.
+#[tokio::test]
+async fn a_timely_answer_is_recovered_after_the_deadline() {
+    let (f, task) = closing_in(3, Expiry::Deny).await;
+    let decision = Decision::approve(by("alice"), "confirmed");
+    f.rt.decide_task(task.id, &decision, &officer())
+        .await
+        .expect("inside the window");
+    window_ends(&task).await;
+
+    assert_eq!(
+        f.rt.decide_task(task.id, &decision, &officer())
+            .await
+            .expect("the same person's answer is already on record"),
+        agentplane::core::Delivery::Duplicate
+    );
+    match f
+        .rt
+        .decide_task(task.id, &Decision::approve(by("bob"), "me too"), &officer())
+        .await
+    {
+        Err(agentplane::core::RuntimeError::TaskClaim(
+            agentplane::core::ClaimError::AlreadyAnswered { .. },
+        )) => {}
+        other => panic!("another reviewer was told {other:?} about alice's answer"),
+    }
+
+    assert_eq!(approved(&f, task.run).await, Some(json!(true)));
+}
+
+/// **The sweep leaves an escalated task to whoever claimed it.**
+///
+/// Escalation gives the task to a wider audience with no window left. A sweep
+/// that escalates it again on every tick takes each claim away before the
+/// reviewer can decide.
+#[tokio::test]
+async fn a_claim_on_an_escalated_task_survives_the_sweep() {
+    let (f, task) = closing_in(1, Expiry::escalate_to(["senior-compliance"])).await;
+    window_ends(&task).await;
+    let lead = vec!["senior-compliance".to_owned()];
+    let sweep = || {
+        f.rt.sweep(Timestamp::now_utc(), std::time::Duration::from_hours(8760))
+    };
+    assert_eq!(sweep().await.unwrap().tasks_escalated, 1);
+
+    f.store
+        .claim(task.id, "lena", &lead, Timestamp::now_utc())
+        .await
+        .expect("the wider audience may claim it");
+    for _ in 0..2 {
+        assert_eq!(sweep().await.unwrap().tasks_escalated, 0);
+        let held = f.store.held("lena", 10).await.unwrap();
+        assert_eq!(held.len(), 1, "the sweep took lena's claim away");
+    }
+
+    f.rt.decide_task(
+        task.id,
+        &Decision::approve(by("lena"), "checked with the field team"),
+        &lead,
+    )
+    .await
+    .expect("an escalated task takes a decision whenever it comes");
+    assert_eq!(approved(&f, task.run).await, Some(json!(true)));
 }

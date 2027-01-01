@@ -22,10 +22,10 @@ use crate::core::{CaseId, Digest, EffectKey, Operator, RunId, StoreError, Timest
 /// Why a claim was refused.
 ///
 /// Beside [`Task`] because it is the claim protocol's own vocabulary —
-/// [`Task::may_decide`] states the predicate, this names the refusals — and
-/// because [`RuntimeError`](crate::core::RuntimeError) carries it: "does not
-/// exist", "not yours to decide" and "held by somebody else" call for three
-/// different responses, and a class that flattens them teaches a caller to
+/// [`Task::admits`] states the rule, this names the refusals — and because
+/// [`RuntimeError`](crate::core::RuntimeError) carries it: "does not exist",
+/// "not yours to decide" and "held by somebody else" call for three different
+/// responses, and a class that flattens them teaches a caller to
 /// retry the permanent and abandon the transient.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -45,6 +45,20 @@ pub enum ClaimError {
 
     #[error("'{actor}' holds none of the roles this task requires")]
     WrongRole { actor: String },
+
+    /// The time to answer is over, and the declared policy takes it from here.
+    ///
+    /// Nothing was recorded. An escalating task can be claimed again once the
+    /// sweep has passed it on.
+    #[error(
+        "the window to answer task {task} closed at {due}; its `{}` policy applies at the next sweep",
+        policy.as_str()
+    )]
+    WindowClosed {
+        task: TaskId,
+        due: Timestamp,
+        policy: OnExpiry,
+    },
 
     /// A release from somebody who is not the holder.
     ///
@@ -150,8 +164,6 @@ pub enum TaskState {
     /// The window passed. What happens next was declared up front, not decided
     /// in the moment.
     Expired,
-    /// Passed to a wider or higher audience.
-    Escalated,
     /// Its run concluded closed before anybody answered, so there is nothing
     /// left to decide.
     Withdrawn,
@@ -165,7 +177,6 @@ impl TaskState {
             Self::Claimed => "claimed",
             Self::Completed => "completed",
             Self::Expired => "expired",
-            Self::Escalated => "escalated",
             Self::Withdrawn => "withdrawn",
         }
     }
@@ -180,12 +191,11 @@ impl TaskState {
     }
 
     /// Every state a task can be in.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::Open,
         Self::Claimed,
         Self::Completed,
         Self::Expired,
-        Self::Escalated,
         Self::Withdrawn,
     ];
 
@@ -198,35 +208,17 @@ impl TaskState {
     #[must_use]
     pub const fn is_pending(self) -> bool {
         match self {
-            Self::Open | Self::Claimed | Self::Escalated => true,
+            Self::Open | Self::Claimed => true,
             Self::Completed | Self::Expired | Self::Withdrawn => false,
         }
     }
 
     /// Whether the task is offered to a candidate who has not claimed it.
-    ///
-    /// An escalated task is queued again: escalation releases the claim and
-    /// widens the audience, which is only a remedy if somebody can then see it.
     #[must_use]
     pub const fn is_queued(self) -> bool {
         match self {
-            Self::Open | Self::Escalated => true,
+            Self::Open => true,
             Self::Claimed | Self::Completed | Self::Expired | Self::Withdrawn => false,
-        }
-    }
-
-    /// Whether the expiry sweep still owes this task anything.
-    ///
-    /// Narrower than [`is_pending`](Self::is_pending): an escalated task is
-    /// still claimable, but its expiry policy has already fired — see
-    /// [`TaskStore::overdue`] for what keeping it in that scan starves.
-    ///
-    /// [`TaskStore::overdue`]: crate::case::TaskStore::overdue
-    #[must_use]
-    pub const fn awaits_expiry(self) -> bool {
-        match self {
-            Self::Open | Self::Claimed => true,
-            Self::Completed | Self::Expired | Self::Escalated | Self::Withdrawn => false,
         }
     }
 }
@@ -734,6 +726,13 @@ pub struct Task {
     pub assignee: Option<String>,
     pub priority: Priority,
     pub state: TaskState,
+    /// Whether the window closed unanswered and the task went to its wider
+    /// audience.
+    ///
+    /// A fact beside the state and not one of its values: the state says who
+    /// may act, and a claim on an escalated task must not make it look like
+    /// one whose window is still to close.
+    pub escalated: bool,
     pub on_expiry: OnExpiry,
     /// Roles [`escalate`](Self::escalate) adds to the audience.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -742,7 +741,8 @@ pub struct Task {
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: Timestamp,
     /// When the window closes. Taken from the obligation that bounds the wait,
-    /// so the reviewer's deadline and the case's are the same fact.
+    /// so the reviewer's deadline and the case's are the same fact. Nobody
+    /// answers from this second on ([`window_closed`](Self::window_closed)).
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub due_at: Option<Timestamp>,
     /// Why this task's proposal cannot be shown, when it cannot.
@@ -959,15 +959,81 @@ impl Task {
         shown
     }
 
-    /// Whether `actor` is permitted to decide this.
+    /// Whether the expiry sweep still owes this task anything.
     ///
-    /// Two checks: the four-eyes exclusion, then role eligibility.
+    /// Narrower than [`TaskState::is_pending`]: an escalated task is waiting
+    /// for a person, and its expiry policy has already fired — see
+    /// [`TaskStore::overdue`](crate::case::TaskStore::overdue) for what
+    /// keeping it in that scan starves.
     #[must_use]
-    pub fn may_decide(&self, actor: &str, roles: &[String]) -> bool {
+    pub const fn awaits_expiry(&self) -> bool {
+        self.state.is_pending() && !self.escalated
+    }
+
+    /// Whether the time to answer is over at `now`.
+    ///
+    /// True from the second `due_at` falls in, which is the second the sweep
+    /// selects the task, and whether or not a sweep has run. An escalated task
+    /// has no window left to close: a person answers it or nobody does.
+    #[must_use]
+    pub fn window_closed(&self, now: Timestamp) -> bool {
+        !self.escalated
+            && self
+                .due_at
+                .is_some_and(|due| due.unix_timestamp() <= now.unix_timestamp())
+    }
+
+    /// Whether `actor`, holding `roles`, may act on this task at `now`.
+    ///
+    /// The refusals in the order a person should hear them: the permanent
+    /// ones first, because *held by Bob* sends somebody who may never decide
+    /// this back to wait for Bob. Every store applies this one ladder, and who
+    /// holds the task is the store's own last check.
+    ///
+    /// A task that proceeds unattended still admits people after its window:
+    /// until the sweep acts they may say no, and only that
+    /// ([`decide_task`](crate::runtime::Runtime::decide_task)).
+    ///
+    /// # Errors
+    ///
+    /// [`ClaimError::Excluded`], [`ClaimError::WrongRole`],
+    /// [`ClaimError::NotPending`] or [`ClaimError::WindowClosed`].
+    pub fn admits(&self, actor: &str, roles: &[String], now: Timestamp) -> Result<(), ClaimError> {
+        // Four eyes: whoever proposed the action does not approve it.
         if self.excluded_actors.iter().any(|a| a == actor) {
-            return false;
+            return Err(ClaimError::Excluded {
+                actor: actor.to_owned(),
+            });
         }
-        self.candidate_roles.is_empty() || self.candidate_roles.iter().any(|r| roles.contains(r))
+        if !self.candidate_roles.is_empty()
+            && !self.candidate_roles.iter().any(|r| roles.contains(r))
+        {
+            return Err(ClaimError::WrongRole {
+                actor: actor.to_owned(),
+            });
+        }
+        if !self.state.is_pending() {
+            return Err(ClaimError::NotPending {
+                task: self.id,
+                state: self.state,
+            });
+        }
+        if self.on_expiry != OnExpiry::Proceed {
+            self.in_window(now)?;
+        }
+        Ok(())
+    }
+
+    /// Refuse once the window has closed, saying when and what happens next.
+    pub(crate) fn in_window(&self, now: Timestamp) -> Result<(), ClaimError> {
+        match self.due_at {
+            Some(due) if self.window_closed(now) => Err(ClaimError::WindowClosed {
+                task: self.id,
+                due,
+                policy: self.on_expiry,
+            }),
+            _ => Ok(()),
+        }
     }
 
     /// Apply this task's declared escalation to its own fields.
@@ -976,11 +1042,12 @@ impl Task {
     /// [`TaskStore::escalate`](crate::case::TaskStore::escalate) backend so the
     /// semantics cannot drift per store. Three fields move together:
     ///
-    /// * the state becomes [`TaskState::Escalated`], so listings say what
-    ///   happened;
-    /// * the reservation is cleared — the claim belonged to the window that
-    ///   closed, and an escalation that leaves the task assigned to whoever sat
-    ///   on it has widened the audience to people who cannot claim the row;
+    /// * [`escalated`](Self::escalated) is set, so listings say what happened
+    ///   and the closed window no longer binds;
+    /// * the reservation is cleared and the task open again — the claim belonged
+    ///   to the window that closed, and an escalation that leaves the task
+    ///   assigned to whoever sat on it has widened the audience to people who
+    ///   cannot claim the row;
     /// * the audience is **widened** by [`escalate_to`](Self::escalate_to) —
     ///   a union, because the original reviewers remain eligible; replacing
     ///   them would make an escalation a reassignment wearing a wider name.
@@ -995,7 +1062,8 @@ impl Task {
     /// thin because nobody answered — the proposer is barred from the wider
     /// audience exactly as from the narrow one.
     pub fn escalate(&mut self) {
-        self.state = TaskState::Escalated;
+        self.escalated = true;
+        self.state = TaskState::Open;
         self.assignee = None;
         if !self.candidate_roles.is_empty() {
             for role in &self.escalate_to {

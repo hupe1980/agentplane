@@ -181,7 +181,7 @@ ceiling, the budget, and the approval gate when the grant asks for one. Input
 that does not validate against `spec.input` or the tool's declaration fails the
 run before any effect. Refused at parse:
 
-- not exactly one grant
+- not exactly one grant, apart from the read-only one that grant names as its `preview`
 - no `spec.input`, or one with an object lacking `additionalProperties: false`,
   because the input *is* the arguments
 - a `spec.models`, `spec.memory` or `spec.output` block, which nothing would read
@@ -614,6 +614,8 @@ exactly like one that replans without bound.
 | `arguments` | derived | JSON Schema. Omit it for a typed `Tool`: the schema comes from the Rust argument type, and stating it twice is refused because a second copy can only drift. |
 | `reviewed_authority` | none | The exact string the tool must declare in `_meta["x-mcp"]["level"]`. Nothing is wired until a complete listing verifies it: a missing, duplicate or changed declaration [refuses the start](@/docs/cookbook.md#discover-is-a-diff-not-a-source). Only an MCP server publishes a listing, so the pin is refused on `tool://agent/…` and on a server reached as an A2A peer. |
 | `requires_approval` | `false` | A person approves **this call**, seeing the exact tool and arguments, before it is dispatched, or approved its shape in advance ([standing approval](@/docs/cookbook.md#approve-a-kind-of-call-in-advance)). Needs `spec.oversight` and a kind that calls tools (`tool-calling`, `planned` or `call`); refused without either. See [approve with an amendment](#amendment). |
+| `preview` | none | A granted read-only tool called with the same arguments before the approval opens; its answer is shown to the reviewer and journaled. Needs `requires_approval`. [Show what will happen](@/docs/cookbook.md#show-a-reviewer-the-consequences-not-the-instruction). |
+| `disclose_approver` | `false` | Send the tool [who released the call](@/docs/security.md#who-released-the-call), inside the signed `_meta` block. Needs `requires_approval`; refused on `tool://agent/…`. |
 | `protected_fields` | none | See below. |
 | `rate_limit` | none | `{ count, window_seconds }`: at most `count` calls in any `window_seconds`, across every run of the tenant. See [rate ceilings](#rate-limit). |
 
@@ -621,8 +623,10 @@ exactly like one that replans without bound.
 
 A decision's `amendment` **is** the call. An approving reviewer's substitute
 arguments dispatch in the model's place, schema-checked and judged by every sink
-gate as the reviewer's own trusted value, with provenance
-`task:agent.approve_call`. `spec.oversight` supplies the approvers, the
+gate. A field the reviewer changed or added is their own trusted value, with
+provenance `task:agent.approve_call`. A field they left as it was keeps its
+label, so a rule on it still sees where the value came from.
+`spec.oversight` supplies the approvers, the
 obligation bounding the wait, and what happens when it closes.
 
 ### What `server` may be {#tool-refs}

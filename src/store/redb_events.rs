@@ -164,7 +164,7 @@ const PARKED: TableDefinition<(&str, &str, &str), i64> =
 /// a value, whatever its claim says.
 const EVENTS_ERASED: TableDefinition<(&str, &str), ()> = TableDefinition::new("inbound_erased");
 
-pub(super) fn create_tables(w: &redb::WriteTransaction) -> Result<(), StoreError> {
+pub(super) fn open_tables(w: &impl super::redb::Tables) -> Result<(), StoreError> {
     w.open_table(EVENTS_ERASED)
         .map_err(super::redb::table_error)?;
     w.open_table(EVENTS).map_err(super::redb::table_error)?;
