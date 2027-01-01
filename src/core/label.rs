@@ -1044,6 +1044,15 @@ impl<T> Tainted<T> {
 }
 
 impl Tainted<serde_json::Value> {
+    /// This value as the journal reads it back, every label kept: the rewrite
+    /// orders keys and respells numbers, so each path names what it named.
+    pub(crate) fn recorded(self) -> Self {
+        Self {
+            value: crate::core::canon::as_recorded(self.value),
+            ..self
+        }
+    }
+
     /// Build a JSON object without flattening the labels of its fields.
     pub fn object<K: Into<String>>(fields: impl IntoIterator<Item = (K, Self)>) -> Self {
         let mut value = serde_json::Map::new();
@@ -1345,6 +1354,29 @@ mod tests {
 
     fn src(s: &str) -> SourceId {
         SourceId::new(s)
+    }
+
+    /// **Respelling a value moves no label.**
+    #[test]
+    fn a_recorded_value_keeps_every_label() {
+        use serde_json::json;
+
+        let live = Tainted::object([
+            ("z", Tainted::from_source(json!(1.0), src("desk"))),
+            (
+                "a",
+                Tainted::from_source(json!({ "y": 2, "b": 1 }), src("web")),
+            ),
+        ]);
+        let recorded = live.clone().recorded();
+        assert_eq!(
+            recorded.peek()["z"],
+            json!(1),
+            "a whole double is an integer"
+        );
+        assert_eq!(recorded.label(), live.label());
+        assert!(recorded.field_labels().eq(live.field_labels()));
+        assert_eq!(recorded.label_at("/z"), live.label_at("/z"));
     }
 
     /// **A rewrite vouches for what it wrote and nothing else.**

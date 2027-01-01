@@ -3127,6 +3127,10 @@ async fn an_approval_of_an_edited_task_does_not_authorize_the_original() {
         reason.contains("approval does not name the task this run proposed"),
         "the run failed for some other reason: {reason}"
     );
+    assert!(
+        reason.contains("something the journal does not hold"),
+        "the refusal hides the cause a skill author can fix: {reason}"
+    );
 }
 
 /// **A decision naming a version of the task that is not the row's is refused,

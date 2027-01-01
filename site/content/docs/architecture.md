@@ -249,7 +249,20 @@ schema is not strict, content-rule hits — is sorted where it is built. Every
 JSON request body goes out as canonical bytes too, so a tool schema reaches a
 provider, and its prompt cache, in one order from every build.
 
-Three consequences:
+### A step reads the recorded value {#recorded-values}
+
+Canonical form respells two things: object keys are sorted, and a whole double
+such as `12.0` is written `12`. A step is handed that form on the live pass too.
+Its input, a plan constant, an effect's or probe's answer and an event all read
+the same the first time as on a replay, and the caller gets the answer the
+conclusion records. So a prompt or an approval built from `value.to_string()`
+keeps its identity when a run resumes.
+
+Key order and `12` against `12.0` therefore carry no meaning in a skill. Read a
+number with `as_f64`, because `is_f64` and `== json!(12.0)` are false for `12`.
+Send a string where the spelling matters, as for a decimal amount.
+
+What follows from canonical form:
 
 * **`tests/guards/layering.rs` does not look for `indexmap` in the lockfile.** That
   question is unanswerable once a legitimate dependency wants the feature. It

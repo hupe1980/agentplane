@@ -514,6 +514,10 @@ would retry after ~100 ms, three times, inside a window measured in tens of
 seconds — and then report the provider as down. The shipped model drivers do
 this for you.
 
+`Output` must survive a trip through JSON, because a step is always handed
+[the recorded value](@/docs/architecture.md#recorded-values). A field marked
+`#[serde(skip)]` never reaches the skill.
+
 `recovery` says what to do with a call that may have landed: `Retry` (safe to
 repeat), `Reconcile` (ask the provider what happened — implement `reconcile`),
 or `RequiresOperator`. A mutating effect that declares nothing gets

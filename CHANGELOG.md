@@ -4,6 +4,21 @@ Release notes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). P
 
 `Assurance` covers changes to verification. `Known` lists shipped limitations. Entries for 0.1.0–0.9.0 were reconstructed from tags and commit history.
 
+## [0.69.0] — 2027-01-01
+
+Records, effect keys and exports are unchanged, and a 0.68.0 store opens as it is. A task that was opened by an older build and shows a preview may still be refused after the upgrade. Start that call again.
+
+### Changed
+
+- **BREAKING** A step is handed every value as its record reads back, on the live pass too: object keys sorted, and a whole double such as `12.0` as `12`. This covers the run's input, plan constants, effect and probe answers, events and the returned answer. Read such a number with `as_f64` instead of comparing it with `json!(12.0)`. An `Effect::Output` that does not round-trip through JSON now fails on the run that produced it. [Recorded values](https://hupe1980.github.io/agentplane/docs/architecture/#recorded-values)
+- Admission policy and content rules judge the input in the form the record holds.
+
+### Fixed
+
+- An approved call with a `preview` was refused with "the approval does not name the task this run proposed" when the preview's keys were not in alphabetical order.
+- A run that rendered a received value into a prompt or call could be quarantined as non-deterministic when it resumed.
+- The refusal of an approval now also names a skill that builds its task from a clock, a random value or a hash map.
+
 ## [0.68.0] — 2027-01-01
 
 A redb file written by 0.67.0 or earlier is refused. Stop every process on it, export it with the old release, and restore the export into a new file. A PostgreSQL store is updated when it is opened; stop the old instances first. [Upgrading](https://hupe1980.github.io/agentplane/docs/upgrading/#embedded-store)

@@ -1558,3 +1558,146 @@ async fn a_second_run_shares_the_obligation_its_matter_already_owes() {
         "the second run journaled terms the matter's obligation does not carry"
     );
 }
+
+// ── One value on every pass ─────────────────────────────────────────────────
+
+/// Keys out of order and a whole double: the two things a record respells.
+fn unsorted(origin: &str) -> Value {
+    serde_json::from_str(&format!(
+        r#"{{"origin":"{origin}","amount":12.0,"lines":[{{"qty":3.0,"item":"a"}}]}}"#
+    ))
+    .expect("json")
+}
+
+/// Answers, or times out and has its probe find the answer.
+#[derive(Debug)]
+struct Answers {
+    times_out: bool,
+}
+
+#[async_trait::async_trait]
+impl agentplane::core::Effect for Answers {
+    type Output = Value;
+
+    fn descriptor(&self) -> agentplane::core::EffectDescriptor {
+        agentplane::core::EffectDescriptor::new("demo.answer", json!({ "probe": self.times_out }))
+    }
+
+    fn recovery(&self) -> agentplane::core::Recovery {
+        agentplane::core::Recovery::Reconcile
+    }
+
+    async fn perform(&self) -> Result<Value, agentplane::core::EffectError> {
+        if self.times_out {
+            return Err(agentplane::core::EffectError::Timeout {
+                driver: "demo".into(),
+                waited_ms: 1,
+            });
+        }
+        Ok(unsorted("effect"))
+    }
+
+    async fn reconcile(
+        &self,
+    ) -> Result<agentplane::core::Reconciliation<Value>, agentplane::core::EffectError> {
+        Ok(agentplane::core::Reconciliation::Landed(unsorted("probe")))
+    }
+}
+
+/// Writes down, as text, every value it is handed.
+#[derive(Debug)]
+struct WritesDown(Arc<std::sync::Mutex<Vec<String>>>);
+
+#[async_trait::async_trait]
+impl Skill for WritesDown {
+    fn descriptor(&self) -> SkillDescriptor {
+        SkillDescriptor::new("writes-down").provides("demo.write")
+    }
+
+    async fn invoke(
+        &self,
+        cx: &mut StepCtx<'_>,
+        input: Tainted<Value>,
+    ) -> Result<Outcome, SkillError> {
+        let effect = cx.effect(Answers { times_out: false }).await?;
+        let probe = cx.effect(Answers { times_out: true }).await?;
+        cx.deadline("reply", &DeadlineSpec::days(5), None).await?;
+        let event = cx
+            .await_event(&AwaitSpec::new("reply.received", "reply").correlate(key("SAME")))
+            .await?;
+        let text = [&input, &effect, &probe, &event]
+            .map(|value| value.peek().to_string())
+            .join("\n");
+        // The rendered text goes into the next effect's identity, as a prompt
+        // would: one that moved between passes is a divergence.
+        cx.sink(
+            agentplane::runtime::effects::Recorded::new(format!("say {text}")),
+            &Tainted::trusted(Value::Null),
+        )
+        .await?;
+        self.0.lock().expect("seen").push(text);
+        Ok(Outcome::done(Tainted::trusted(unsorted("answer"))))
+    }
+}
+
+/// **A skill reads live what every replay hands it.**
+///
+/// Input, plan constant, effect, probe and an event already waiting each reach
+/// the step through another door, and each used to arrive in the sender's key
+/// order with `12.0` still a double. A prompt built from one then moved the
+/// next effect's key, and a healthy run was stopped as non-deterministic.
+#[tokio::test]
+async fn a_skill_reads_live_what_a_replay_hands_it() {
+    use agentplane::core::{ArgSource, PlanIR, PlanNode};
+
+    let store = Arc::new(RedbStore::open_in_memory().unwrap());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rt = Runtime::builder(store.clone() as Arc<dyn JournalStore>)
+        .cases(store.clone() as Arc<dyn CaseStore>)
+        .events(store.clone() as Arc<dyn EventStore>)
+        .skill(WritesDown(Arc::clone(&seen)))
+        .build();
+    rt.deliver(&reply("EV-SAME", "SAME", unsorted("event")))
+        .await
+        .unwrap();
+
+    let out = rt
+        .start(
+            PlanIR::new(vec![
+                PlanNode::new(0, "demo.write")
+                    .arg("given", ArgSource::run_input())
+                    .arg("fixed", ArgSource::constant(unsorted("constant")))
+                    .terminal(),
+            ]),
+            Tainted::trusted(unsorted("input")),
+        )
+        .terms(RunTerms::default().correlated("matter", &[key("SAME")]))
+        .run()
+        .await
+        .unwrap();
+    assert_eq!(out.status, RunStatus::Succeeded);
+
+    let replayed = rt.replay(out.run_id, Mode::Strict).await.unwrap();
+    assert_eq!(replayed.status, RunStatus::Succeeded);
+
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "one live pass and one replay");
+    assert_eq!(seen[0], seen[1], "the live pass read another value");
+    for origin in ["input", "constant", "effect", "probe", "event"] {
+        assert!(seen[0].contains(origin), "{origin} never reached the skill");
+    }
+    assert!(!seen[0].contains("12.0"), "{}", seen[0]);
+    // The caller is handed the answer the conclusion records.
+    let records = store.read(out.run_id, 1).await.unwrap();
+    let recorded = records.iter().find_map(|r| match r.kind() {
+        RecordKind::RunConcluded {
+            output: Some(agentplane::journal::RecordedOutput::Returned(answer)),
+            ..
+        } => Some(answer),
+        _ => None,
+    });
+    assert_eq!(
+        out.output.expect("an answer").peek().to_string(),
+        recorded.expect("a recorded answer").to_string()
+    );
+}

@@ -22,6 +22,8 @@ use serde_json::{Value, json};
 /// Records every call and answers with what it was asked.
 #[derive(Debug, Default)]
 struct Recorder {
+    /// What the preview answers, when the test cares.
+    preview: Option<Value>,
     calls: Mutex<Vec<(String, Value)>>,
     told: Mutex<Vec<(String, Option<agentplane::core::Provenance>)>>,
 }
@@ -48,7 +50,10 @@ impl ToolClient for Recorder {
             .lock()
             .expect("calls")
             .push((tool.tool.clone(), arguments.clone()));
-        Ok(json!({ "found": arguments }))
+        match &self.preview {
+            Some(answer) if tool.tool == "fill_preview" => Ok(answer.clone()),
+            _ => Ok(json!({ "found": arguments })),
+        }
     }
 
     fn destination(&self, _tool: &ToolId) -> agentplane::tools::Destination {
@@ -591,10 +596,14 @@ struct Released {
 
 /// Runs `manifest` up to its approval.
 async fn proposed(manifest: &str) -> Released {
+    proposed_to(manifest, Recorder::default()).await
+}
+
+async fn proposed_to(manifest: &str, client: Recorder) -> Released {
     use agentplane::case::TaskStore;
 
     let manifest = Manifest::parse(manifest).expect("parse");
-    let client = Arc::new(Recorder::default());
+    let client = Arc::new(client);
     let store = Arc::new(agentplane::store::RedbStore::open_in_memory().expect("store"));
     let rt = Runtime::builder_on(Arc::clone(&store))
         .signing_as(Arc::new(agentplane::testkit::StubSigner::default()))
@@ -694,6 +703,25 @@ async fn a_call_shows_its_preview_before_it_is_released() {
 
     assert_eq!(proposed.decide(Value::Null).await, RunStatus::Succeeded);
     assert_eq!(proposed.sent(), vec![asked]);
+}
+
+/// **An approval holds for the preview the reviewer read.**
+///
+/// The dry run answers in its own key order, with a whole number written as a
+/// double. Both are respelled by the record, and the approval names a digest
+/// over the text the reviewer was shown.
+#[tokio::test]
+async fn an_approval_holds_when_the_preview_answers_out_of_order() {
+    let preview =
+        serde_json::from_str(r#"{"malo_id":"51238696781","generated_count":8.0,"summe":"12.5"}"#)
+            .expect("json");
+    let client = Recorder {
+        preview: Some(preview),
+        ..Recorder::default()
+    };
+    let proposed = proposed_to(CORRECTION, client).await;
+    assert_eq!(proposed.decide(Value::Null).await, RunStatus::Succeeded);
+    assert_eq!(proposed.sent().len(), 1, "the released call was not sent");
 }
 
 /// **Correcting one field vouches for that field.**

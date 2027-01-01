@@ -2501,7 +2501,8 @@ async fn a_replayed_run_reads_its_embedding_back_rather_than_asking_again() {
     assert_eq!(embedder.0.load(Ordering::SeqCst), 1);
     assert_eq!(
         live.output.as_ref().expect("an answer").peek()["embedding"],
-        json!([1.0, 0.0]),
+        json!([1, 0]),
+        "the answer is the one the conclusion records"
     );
 
     let replay = rt

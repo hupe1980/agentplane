@@ -129,6 +129,37 @@ pub fn value_bytes(value: &Value) -> Vec<u8> {
     out
 }
 
+/// `value` as it reads back from a record: keys in canonical order, and a whole
+/// double as the integer its canonical form spells.
+///
+/// What a run is handed live goes through this, so a skill that prints a value
+/// or asks its type gets one answer on every pass. Without it, text rendered
+/// from a live `{"b":1.0,"a":2}` differs from the replay's `{"a":2,"b":1}`.
+///
+/// Equal to parsing [`value_bytes`], without the bytes.
+#[must_use]
+pub(crate) fn as_recorded(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut members: Vec<(String, Value)> = map.into_iter().collect();
+            members.sort_unstable_by(|(a, _), (b, _)| utf16_order(a, b));
+            Value::Object(
+                members
+                    .into_iter()
+                    .map(|(key, member)| (key, as_recorded(member)))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(as_recorded).collect()),
+        Value::Number(number) if number.is_f64() => {
+            let mut text = Vec::new();
+            write_scalar(&Value::Number(number), &mut text);
+            serde_json::from_slice(&text).expect("a canonical number is JSON")
+        }
+        scalar => scalar,
+    }
+}
+
 /// One RFC 6901 reference token: `~` is `~0` and `/` is `~1`, in that order.
 #[must_use]
 pub(crate) fn pointer_token(token: &str) -> String {
@@ -403,6 +434,25 @@ mod tests {
             String::from_utf8(value_bytes(&a)).unwrap(),
             r#"{"a":2,"m":3,"z":1}"#
         );
+    }
+
+    /// The shortcut and the round trip it stands for agree, in text and in
+    /// type, for every shape canonical form changes.
+    #[test]
+    fn a_recorded_value_is_the_one_its_bytes_parse_to() {
+        for text in [
+            r#"{"z":1,"a":{"y":[{"d":1,"c":2}],"b":null}}"#,
+            r#"{"whole":100.0,"zero":-0.0,"half":4.5,"tiny":1e-7}"#,
+            r"[1e20,1e21,1e30,9007199254740993,18446744073709551615,-1.0]",
+            "{\"\u{ffff}\":1,\"\u{10000}\":2}",
+            r#""text""#,
+        ] {
+            let live: Value = serde_json::from_str(text).expect("json");
+            let read_back: Value = serde_json::from_slice(&value_bytes(&live)).expect("json");
+            let recorded = as_recorded(live);
+            assert_eq!(recorded, read_back, "{text}");
+            assert_eq!(recorded.to_string(), read_back.to_string(), "{text}");
+        }
     }
 
     /// Keys sort by UTF-16 code unit, which is what RFC 8785 requires.

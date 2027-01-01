@@ -264,8 +264,10 @@ pub enum CredentialBinding {
 /// [`StepCtx`](crate::runtime::StepCtx).
 #[async_trait]
 pub trait Effect: Send + Sync {
-    /// What comes back. Must round-trip through JSON: replay reconstructs it
-    /// from the journal rather than from the driver.
+    /// What comes back. Must round-trip through JSON: a step is always handed
+    /// the value read back from its record, on the live pass as on a replay.
+    /// So a field `serde` skips is gone at once, and a `Value` arrives with
+    /// sorted keys and `1.0` as `1`.
     type Output: Serialize + DeserializeOwned + Send;
 
     /// What this effect does. Hashed (with position) into the effect key.

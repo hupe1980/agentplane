@@ -2287,7 +2287,10 @@ impl<'a> StepCtx<'a> {
                 // bills one.
                 let spend = effect.spend(value);
                 self.bill_live(spend);
-                (Some(serde_json::to_value(value)?), spend)
+                (
+                    Some(canon::as_recorded(serde_json::to_value(value)?)),
+                    spend,
+                )
             }
             _ => (None, crate::core::Spend::default()),
         };
@@ -2309,7 +2312,7 @@ impl<'a> StepCtx<'a> {
                 declared: output
                     .is_some()
                     .then(|| crate::core::DeclaredOutput::of(effect)),
-                output,
+                output: output.clone(),
                 spend,
                 detail,
                 // The effect asked its own provider. Nobody asserted anything,
@@ -2322,7 +2325,10 @@ impl<'a> StepCtx<'a> {
         )
         .await?;
 
-        Ok(outcome)
+        Ok(match output {
+            Some(recorded) => Reconciliation::Landed(serde_json::from_value(recorded)?),
+            None => outcome,
+        })
     }
 
     /// What history says about a wait, if anything.
@@ -4984,7 +4990,7 @@ impl<'a> StepCtx<'a> {
                     detail,
                 };
                 let json = match serde_json::to_value(&output) {
-                    Ok(json) => json,
+                    Ok(json) => canon::as_recorded(json),
                     Err(e) => return Err(unrecorded(key, e.to_string())),
                 };
                 let spend = effect.spend(&output);
@@ -4994,7 +5000,7 @@ impl<'a> StepCtx<'a> {
                     .append_effect(
                         key,
                         RecordKind::EffectDone {
-                            output: json,
+                            output: json.clone(),
                             // Not an inbound event: only an awaited delivery has
                             // a sender to record, and only an operator-minted
                             // one has somebody to name.
@@ -5014,7 +5020,10 @@ impl<'a> StepCtx<'a> {
                 // refusal keeps it from the step, not from the journal.
                 self.arrival_refusal(content.as_ref())?;
                 self.source_raise = content.and_then(|c| c.sensitivity);
-                Ok(Ok(output))
+                // Read back rather than passed on, so the step holds what a
+                // replay will hand it and an output that does not round-trip
+                // fails on the run that produced it.
+                Ok(Ok(serde_json::from_value(json)?))
             }
             Err(e) => {
                 // A failed call still occupied a call, which is what lets
@@ -7008,9 +7017,11 @@ impl StepCtx<'_> {
             && decision.reviewed != Some(spec_digest)
         {
             return Err(StepError::Effect(crate::core::EffectError::refused(
-                "the approval does not name the task this run proposed — the task was \
-                 changed between proposal and decision, so what was approved is not \
-                 what would be dispatched",
+                "the approval does not name the task this run proposed, so what was \
+                 approved is not what would be dispatched — either the stored task was \
+                 changed before the decision, or the skill builds its task from \
+                 something the journal does not hold, such as a clock, a random value \
+                 or the order of a hash map",
             )));
         }
         Ok(decision)
@@ -7444,7 +7455,8 @@ impl StepCtx<'_> {
         // from then on — and the reverse order leaves a crash window in which
         // the payload exists nowhere: claimed and stripped in the buffer,
         // never journaled. The delivery worker orders these two the same way.
-        if let Some(buffered) = events.claim_for(&subscription, now).await? {
+        if let Some(mut buffered) = events.claim_for(&subscription, now).await? {
+            buffered.event.payload = canon::as_recorded(buffered.event.payload);
             let content = self.source_verdict(AWAIT_KIND, &buffered.event.payload);
             self.append_effect(
                 key,

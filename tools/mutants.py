@@ -2593,6 +2593,51 @@ pub struct Label {""",
             "ignored",
             "a second EffectStarted for one effect key was accepted.""",
     ),
+    # ── One value on every pass ─────────────────────────────────────────────
+    # Each way a live value enters a step, left in the sender's spelling. Text
+    # rendered from it moves on replay, so a healthy run is quarantined.
+    "AnEffectAnswersInTheSendersSpelling": (
+        "src/runtime/ctx.rs",
+        "a_skill_reads_live_what_a_replay_hands_it",
+        "an effect's live answer differs from its record",
+        'Ok(json) => canon::as_recorded(json),',
+        'Ok(json) => json,',
+    ),
+    "AProbeAnswersInTheSendersSpelling": (
+        "src/runtime/ctx.rs",
+        "a_skill_reads_live_what_a_replay_hands_it",
+        "a probe's live answer differs from its record",
+        'Some(canon::as_recorded(serde_json::to_value(value)?)),',
+        'Some(serde_json::to_value(value)?),',
+    ),
+    "AnEarlyEventKeepsTheSendersSpelling": (
+        "src/runtime/ctx.rs",
+        "a_skill_reads_live_what_a_replay_hands_it",
+        "an event already waiting differs from its record",
+        'buffered.event.payload = canon::as_recorded(buffered.event.payload);',
+        'buffered.event.payload = buffered.event.payload.clone();',
+    ),
+    "APlanConstantKeepsTheAuthorsSpelling": (
+        "src/runtime/executor.rs",
+        "a_skill_reads_live_what_a_replay_hands_it",
+        "a plan constant differs from its frozen record",
+        '        let plan = as_frozen(&plan)?;\n',
+        '',
+    ),
+    "AdmissionJudgesAnInputNobodyRecorded": (
+        "src/runtime/executor.rs",
+        "admission_judges_the_input_the_record_holds",
+        "the gate sees another value than the admission record holds",
+        '        let input = input.recorded();\n',
+        '',
+    ),
+    "AnAnswerDiffersFromItsConclusion": (
+        "src/runtime/executor.rs",
+        "a_skill_reads_live_what_a_replay_hands_it",
+        "the caller is handed another spelling than the conclusion records",
+        '        let output = output.map(Tainted::recorded);\n',
+        '',
+    ),
     # ── Canonical form ──────────────────────────────────────────────────────
     # Object keys unsorted. With `preserve_order` on — which cedar enables —
     # this makes an effect key depend on the order a caller happened to build a

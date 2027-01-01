@@ -5023,6 +5023,9 @@ impl Runtime {
         }
         crate::plan::validate(&plan, &self.contract())
             .map_err(|e| RuntimeError::PlanContract(e.to_string()))?;
+        // Before the gates, so a rule judges the input the record will hold.
+        let plan = as_frozen(&plan)?;
+        let input = input.recorded();
 
         let agent = plan
             .nodes
@@ -6838,7 +6841,7 @@ impl Runtime {
             BTreeMap::new()
         };
         let next = match self.successor(cx, outputs, completed, &started).await {
-            Ok(next) => next,
+            Ok(next) => as_frozen(&next)?,
             Err(refusal) => return Ok(Err(refusal)),
         };
         if journal.writing {
@@ -8294,6 +8297,8 @@ impl Runtime {
         live_spend: Spend,
         quota: &QuotaPass,
     ) -> Result<RunOutcome, RuntimeError> {
+        // The caller is answered with what `Runtime::output` reads later.
+        let output = output.map(Tainted::recorded);
         // Loud toward the operator, ordinary toward the caller. A failed run is
         // a conclusion a resume can honestly answer, so it is not an incident —
         // but without this event nothing says why one failed except the
@@ -10298,6 +10303,12 @@ fn ended_by_an_act(outcome: &str) -> bool {
             ASSESSED_OUTCOME,
         ]
         .contains(&outcome)
+}
+
+/// A plan as its `PlanFrozen` record reads back, so a constant reaches its step
+/// in one form on every pass.
+fn as_frozen(plan: &PlanIR) -> Result<PlanIR, serde_json::Error> {
+    serde_json::from_value(crate::core::canon::as_recorded(serde_json::to_value(plan)?))
 }
 
 /// The plan the run was admitted under, and each successor a replan produced,

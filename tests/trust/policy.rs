@@ -30,7 +30,7 @@ use agentplane::core::{
     ReleaseScope, RetryPolicy, RunId, RuntimeError, Skill, SkillDescriptor, SkillError, SourceId,
     Tainted,
 };
-use agentplane::journal::{Append, JournalStore, RecordKind};
+use agentplane::journal::{Append, JournalStore, Record, RecordKind};
 use agentplane::runtime::{Mode, RunStatus, RunTerms, Runtime, StepCtx};
 use agentplane::store::RedbStore;
 use serde_json::{Value, json};
@@ -2090,5 +2090,71 @@ async fn broken_and_late_guards_cannot_dispatch() {
         assert!(matches!(out.status, RunStatus::Failed(_)));
         assert!(world.lock().unwrap().is_empty());
         assert!(store.read(out.run_id,1).await.unwrap().iter().any(|r| matches!(r.kind(),RecordKind::PolicyDenied{reason,..} if reason.contains(if late {"timed out"} else {"bad rule"}))));
+    }
+}
+
+/// Keeps the input each admission was judged on.
+#[derive(Debug, Default)]
+struct SeesInput(std::sync::Mutex<Vec<Value>>);
+
+impl PolicyEngine for SeesInput {
+    fn authorize(&self, r: &PolicyRequest<'_>) -> PolicyDecision {
+        if r.action == agentplane::core::ACTION_ADMIT {
+            self.0
+                .lock()
+                .expect("seen")
+                .push(r.context["input"].clone());
+        }
+        PolicyDecision::Permit
+    }
+    fn bundle(&self) -> PolicyBundleIdentity {
+        test_bundle(b"sees-input")
+    }
+}
+
+/// **Admission judges the input the record holds.**
+///
+/// A record writes `100.0` as `100`, and a rule can tell the two apart. Judged
+/// before the respelling, the verdict would be about a value no auditor sees.
+#[tokio::test]
+async fn admission_judges_the_input_the_record_holds() {
+    let engine = Arc::new(SeesInput::default());
+    let store = Arc::new(RedbStore::open_in_memory().unwrap());
+    let rt = Runtime::builder(Arc::clone(&store) as Arc<dyn JournalStore>)
+        .policy(Arc::clone(&engine) as Arc<dyn PolicyEngine>)
+        .skill(Echoes)
+        .build();
+    let out = rt
+        .start("demo.echo", Tainted::trusted(json!({ "amount": 100.0 })))
+        .run()
+        .await
+        .unwrap();
+    let records = store.read(out.run_id, 1).await.unwrap();
+    let recorded = records
+        .iter()
+        .find_map(Record::admitted_input)
+        .expect("admitted");
+    assert_eq!(
+        engine.0.lock().unwrap().as_slice(),
+        [recorded.peek().clone()]
+    );
+}
+
+/// Answers with its input.
+#[derive(Debug)]
+struct Echoes;
+
+#[async_trait::async_trait]
+impl Skill for Echoes {
+    fn descriptor(&self) -> SkillDescriptor {
+        SkillDescriptor::new("echoes").provides("demo.echo")
+    }
+
+    async fn invoke(
+        &self,
+        _cx: &mut StepCtx<'_>,
+        input: Tainted<Value>,
+    ) -> Result<Outcome, agentplane::core::SkillError> {
+        Ok(Outcome::done(input))
     }
 }
